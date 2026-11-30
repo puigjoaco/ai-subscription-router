@@ -125,6 +125,11 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(statuses([watch])[0], 'sign_in_required', 'a selected watch cannot hide a gateway sign-in')
         account['_gateway_usage'].pop('auth_state')
         account['_gateway_usage']['auth_index'] = 'different-credential'
+        gateway['inventory'][0].update(status='error', unavailable=True)
+        for status in ('expired_token', 'missing_token'):
+            self.assertEqual(statuses([dict(watch, status=status)])[0], 'sign_in_required',
+                             'a signed-out watch with retained empty usage needs sign-in, not just a limit')
+        gateway['inventory'][0].update(status='active', unavailable=False)
         watch['windows'][0]['invalid_reset'] = True
         self.assertEqual(statuses([watch])[0], 'healthy')
         gateway['online'] = False

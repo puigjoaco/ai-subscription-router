@@ -459,7 +459,8 @@ def claude_health(account, runtime, watched, now):
     observed = usage_adapters.claude_observation(account, runtime, watched, now)
     # A selected watch reading must not hide the gateway's own (identity-checked) sign-in failure.
     gateway = usage_adapters.claude_observation(account, runtime, (), now)
-    if any(row.get('auth_state') == 'sign_in_required' for row in (account, observed, gateway)):
+    if any(row.get('auth_state') == 'sign_in_required' or row.get('status') in ('expired_token', 'missing_token')
+           for row in (account, observed, gateway)):
         return 'sign_in_required'
     if any(w.get('kind') in claude_warnings.PRIMARY and claude_warnings.left(w) == 0
            and usage_adapters.window_fresh(w, observed.get('checked_at'), now, primary=True)
