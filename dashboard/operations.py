@@ -450,7 +450,25 @@ def usage_health(probe, now):
             'collector_status_error': usage.get('collector_status_error')}
 
 
-def health(gateway, now=None, directory=OPS):
+def claude_health(account, runtime, watched, now):
+    """A required sign-in or a confirmed empty primary allowance; else None.
+
+    An empty allowance is "limited", not "unavailable": the router moves to another
+    account, so only a provider with no usable account needs attention. Model-only
+    limits and old readings leave the gateway's own status alone."""
+    observed = usage_adapters.claude_observation(account, runtime, watched, now)
+    # A selected watch reading must not hide the gateway's own (identity-checked) sign-in failure.
+    gateway = usage_adapters.claude_observation(account, runtime, (), now)
+    if any(row.get('auth_state') == 'sign_in_required' for row in (account, observed, gateway)):
+        return 'sign_in_required'
+    if any(w.get('kind') in claude_warnings.PRIMARY and claude_warnings.left(w) == 0
+           and usage_adapters.window_fresh(w, observed.get('checked_at'), now, primary=True)
+           for w in observed.get('windows', [])):
+        return 'limited'
+    return None
+
+
+def health(gateway, now=None, directory=OPS, watched=()):
     now = time.time() if now is None else now
     probe, backup = read_json(directory / 'health.json'), read_json(directory / 'backup.json')
     def server(entry):
@@ -482,6 +500,12 @@ def health(gateway, now=None, directory=OPS):
                   'intentionally_disabled' if file.get('disabled') or file.get('status') == 'disabled' else
                   'unavailable' if file.get('unavailable') or file.get('status') == 'error' else
                   'healthy' if file.get('status') == 'active' else 'unknown')
+        if file.get('type') == 'claude' and status in ('healthy', 'unavailable'):
+            runtime = gateway.get('claude_accounts', [])
+            matches = [a for a in runtime if a.get('key') == file.get('name')
+                       and a.get('auth_index') == file.get('auth_index')]
+            if len(matches) == 1:
+                status = claude_health(matches[0], runtime, watched, now) or status
         account_rows.append(dict(provider=file.get('type'), key=file.get('name'), email=file.get('email'),
                                  status=status, reason=None))
     # T3 is its own light beside the Codex server, present only where the probe found a T3 runtime.

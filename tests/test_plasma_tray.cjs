@@ -33,6 +33,16 @@ test('ok and local codex are ignored; a weekly-limited account is informational'
     assert.deepEqual(view.details, ['2 cuentas · 1 en su límite']);
     assert.equal(view.tooltip, 'Funcionando\n2 cuentas · 1 en su límite\nClic para abrir o cerrar el panel');
 });
+test('Claude primary quota exhaustion warns only when its whole provider is unavailable', () => {
+    const data = healthy();
+    data.health.accounts.push({provider: 'claude', email: 'claude-a@example.test', status: 'limited'},
+        {provider: 'claude', email: 'claude-b@example.test', status: 'healthy'});
+    assert.equal(describe(data).attention, false);
+    data.health.accounts.at(-1).status = 'limited';
+    assert.equal(describe(data).kind, 'warn');
+    assert.equal(describe(data).attention, true);
+    assert.ok(describe(data, 'en').details.includes('No Claude account available right now'));
+});
 test('dashboard failure has priority over gateway down, which has priority over warnings', () => {
     const data = healthy(); data.health.gateway.status = 'down'; data.health.backup.status = 'failed';
     const state = observe(data);
@@ -111,7 +121,7 @@ test('every status reads in English too, with the same structure', () => {
     const empty = healthy(); empty.health.accounts = [];
     assert.deepEqual(describe(empty, 'en').details, ['No accounts connected']);
     // Every key exists in both languages.
-    for (const key of ['checking', 'open', 'copy', 'switchLanguage', 'urlLabel', 'urlInvalid', 'click'])
+    for (const key of ['checking', 'open', 'copy', 'urlLabel', 'urlInvalid', 'click'])
         for (const lang of ['es', 'en']) assert.ok(status.text(lang, key) && !status.text(lang, key).includes('undefined'), key);
 });
 test('language follows a saved choice, else Spanish only for a Spanish system language', () => {
@@ -121,9 +131,6 @@ test('language follows a saved choice, else Spanish only for a Spanish system la
         assert.equal(status.language(configured, system), expected, `${configured} ${system}`);
     // Qt hands uiLanguages over as an array-like sequence.
     assert.equal(status.language('', {length: 1, 0: 'es-AR'}), 'es');
-    assert.equal(status.otherLanguage('es'), 'en'); assert.equal(status.otherLanguage('en'), 'es');
-    assert.equal(status.text('es', 'switchLanguage'), 'Switch to English');
-    assert.equal(status.text('en', 'switchLanguage'), 'Cambiar a español');
     assert.equal(status.describe(status.initial(now), now, 'xx').statusLine, 'Checking status…');
 });
 test('the dashboard address is configurable but must stay on this computer', () => {

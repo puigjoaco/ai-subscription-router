@@ -56,7 +56,7 @@ def main():
     app.billing_records = lambda: {}
     app.usage_summary = lambda *_: {'available': True, 'since': app.utcnow(), 'last_collected_at': app.utcnow(),
                                   'accounts': [], 'recent': [], 'hours': [], 'models': []}
-    app.health = lambda gateway: {'gateway': {'status': 'healthy'}, 'codex': {'status': 'healthy'},
+    app.health = lambda gateway, **kw: {'gateway': {'status': 'healthy'}, 'codex': {'status': 'healthy'},
         'backup': {'status': 'healthy'}, 'usage_collection': {'status': 'healthy'},
         'accounts': [{'email': a['email'], 'status': operations.account_health(a, gateway, time.time())}
                      for a in gateway['accounts']]}

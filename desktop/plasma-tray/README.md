@@ -3,7 +3,7 @@
 A read-only tray widget for the local account router. Left click opens the
 dashboard (`http://127.0.0.1:8320` by default) in its own **Personal Router**
 window; hover shows its health. The context menu can open the dashboard, copy
-its address or switch the language. Middle click does nothing. It polls `/api/health` every 30 seconds with a five-second timeout and
+its address. Middle click does nothing. It polls `/api/health` every 30 seconds with a five-second timeout and
 never sends notifications or changes router settings.
 
 From the desktop user's Plasma 6 session, without sudo:
@@ -41,9 +41,24 @@ sets `background_mode.enabled=false` atomically in this profile's `Local State`
 while Chrome is stopped, which prevents Chrome's background tray icon. A private
 `--remote-debugging-pipe` keeps the process alive with `--no-startup-window`;
 there is no debugging TCP port, extension, extra tray item, or idle notification.
-The supervisor sends no debugging commands. `--disable-features=Translate` and
-`--disable-notifications` apply only to this dedicated instance. The dashboard
-HTML and normal Chrome preferences are unchanged.
+Account billing and sign-in links open ordinary Chrome windows in persistent,
+separate account profiles inside the panel's own user-data directory. Sign in
+once in each account's window; its cookies are remembered independently. Adding
+a new account opens a clean temporary context, discarded after its last tab is
+closed. Generic links (such as provider status) use the panel's default profile.
+No links are handed to the user's normal browser.
+
+The supervisor uses only browser-level target commands. Ordinary clicks carry
+an opaque SHA-256 account marker in a temporary dashboard-origin popup; the
+original external URL is passed unchanged to Chrome, including OAuth callbacks.
+The popup closes after routing. Existing dashboard targets are always protected.
+Copy-link, middle-click and modified clicks retain the plain external link and
+use the current panel profile. If the warm supervisor is unavailable, an ordinary
+click falls back to that same profile after two seconds; per-account isolation
+requires the warm service. The warm instance disables Blink's
+`AutomationControlled` feature so its private debugging pipe does not advertise
+`navigator.webdriver`. `--disable-features=Translate` and
+`--disable-notifications` apply only to this dedicated instance.
 
 If the service is unavailable, the helper still supports cold app-window launches.
 If a dedicated browser is already running when the service starts, the service
@@ -54,6 +69,17 @@ tray click then uses a cold start. Uninstall disables/stops the service and
 removes its unit before deleting the dedicated profile.
 
 The dashboard window is hidden from the taskbar and Alt+Tab. The installer adds
+KWin's **Remember** rules for size and maximization: the first opening is a normal,
+non-maximized window at 90% of the current screen's available width and height,
+leaving a visible margin. The installer queries KWin's logical workarea, respecting
+panels and display scaling, with Qt's available geometry as fallback. If neither
+can be queried, it uses a conservative 1152 × 720 logical size. Resize or maximize
+it normally; KWin remembers that choice across closes within the running session.
+The installer preserves saved normal sizes that fit inside the workarea, and
+clears the previous installer's maximized default on upgrade.
+KWin 6.6.7 was observed to retain these choices only within the running session;
+after a new session or rule reload it may return to the normal initial size.
+No size or position is forced, and ordinary Chrome windows are unaffected. The installer also adds
 one KWin window rule, `router-personal-dashboard`, that matches only the exact
 app id of the dashboard window, `chrome-127.0.0.1__-Default` for the default
 address; KWin applies it before the task manager sees the window, so it never
@@ -105,8 +131,8 @@ copying and the dashboard window. Changing it checks the new address
 immediately.
 
 The widget speaks Spanish when the system language is Spanish and English
-otherwise. **Switch to English** / **Cambiar a español** in the context menu
-changes it and saves the choice in the widget's configuration. The installer's
+otherwise; a `language` value (`es` or `en`) in the widget's configuration
+overrides that. The installer's
 messages follow `LC_ALL`, `LC_MESSAGES` or `LANG` the same way.
 
 The icon follows Plasma's text colour with the approved 16/22 px symbolic mark.

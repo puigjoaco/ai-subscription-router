@@ -85,6 +85,51 @@ class OperationsTests(unittest.TestCase):
         (self.path / 'health.json').write_text(json.dumps({
             'checked_at': checked_at or self.stamp, 'usage_collection': self.usage}))
 
+    def test_claude_health_marks_only_sign_in_and_confirmed_primary_exhaustion(self):
+        from tests.test_claude_warnings import fixture, remaining, window
+        gateway = fixture(self.now)
+        gateway['inventory'] = [dict(type='claude', name=a['key'], auth_index=a['auth_index'],
+                                     email=a['email'], status='active') for a in gateway['claude_accounts']]
+        def statuses(watched=()):
+            return [a['status'] for a in ops.health(gateway, self.now, self.path, watched)['accounts']]
+        self.assertEqual(statuses(), ['healthy', 'healthy'])
+        remaining(gateway, 0, kind='weekly_model')
+        self.assertEqual(statuses(), ['healthy', 'healthy'], 'model-specific exhaustion is not provider exhaustion')
+        remaining(gateway, 0, kind='seven_day')
+        self.assertEqual(statuses(), ['limited', 'healthy'])
+        # The gateway marks an exhausted account unavailable; that is still only a limit.
+        gateway['inventory'][0].update(status='error', unavailable=True)
+        self.assertEqual(statuses(), ['limited', 'healthy'])
+        remaining(gateway, 0, account=1, kind='seven_day')
+        self.assertEqual(statuses(), ['limited', 'limited'])
+        window(gateway, kind='seven_day')['resets_at'] = self.now - 1
+        self.assertEqual(statuses()[0], 'unavailable', 'an elapsed reset leaves the gateway status')
+        gateway['inventory'][0].update(status='active', unavailable=False)
+        self.assertEqual(statuses()[0], 'healthy', 'old readings do not raise a warning')
+        account = gateway['claude_accounts'][0]
+        account['_gateway_usage']['auth_state'] = 'sign_in_required'
+        self.assertEqual(statuses()[0], 'sign_in_required')
+        account['_gateway_usage'].pop('auth_state')
+        account['routing_enabled'] = False
+        self.assertEqual(statuses()[0], 'healthy', 'switching routing off is not a warning')
+        gateway['inventory'][0]['disabled'] = True
+        self.assertEqual(statuses()[0], 'intentionally_disabled')
+        gateway['inventory'][0]['disabled'] = False
+        account['_gateway_usage']['auth_index'] = 'different-credential'
+        self.assertEqual(statuses()[0], 'healthy')
+        watch = dict(provider='claude', email=account['email'], status='ok', checked_at=self.stamp,
+                     windows=[dict(kind='seven_day', remaining=0, resets_at=self.now + 60)])
+        self.assertEqual(statuses([watch])[0], 'limited', 'local watch observations use the same projection')
+        account['_gateway_usage']['auth_index'] = account['auth_index']
+        account['_gateway_usage']['auth_state'] = 'sign_in_required'
+        self.assertEqual(statuses([watch])[0], 'sign_in_required', 'a selected watch cannot hide a gateway sign-in')
+        account['_gateway_usage'].pop('auth_state')
+        account['_gateway_usage']['auth_index'] = 'different-credential'
+        watch['windows'][0]['invalid_reset'] = True
+        self.assertEqual(statuses([watch])[0], 'healthy')
+        gateway['online'] = False
+        self.assertEqual(statuses(), ['stale', 'stale'])
+
     def test_usage_health_healthy_failed_inactive_stale_and_spool_warning(self):
         self.write_usage()
         self.assertEqual(ops.health(self.gateway, self.now, self.path)['usage_collection']['status'], 'healthy')
@@ -246,7 +291,8 @@ class OperationsTests(unittest.TestCase):
             with self.subTest(failed=failed):
                 self.usage['last_run_failed'] = failed
                 self.write_usage()
-                with patch.object(app, 'health', side_effect=lambda gateway: ops.health(gateway, self.now, self.path)):
+                with patch.object(app, 'watch_accounts', return_value=[]), patch.object(
+                        app, 'health', side_effect=lambda gateway, **kw: ops.health(gateway, self.now, self.path, **kw)):
                     handler.do_GET()
                 code, body = handler.send.call_args.args
                 self.assertEqual(code, 200)

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Toggle only the tray's dedicated Chrome window; nonzero requests URL fallback."""
 from contextlib import contextmanager
+import base64
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 DEFAULT_URL = 'http://127.0.0.1:8320'
 HERE = Path(__file__).resolve().parent
@@ -43,9 +45,188 @@ def chrome_app_id(url):
     return re.sub(r'["*/:<>?\\|]', '_', f'chrome-{host}_/-Default')
 
 
-def browser_arguments(profile, url=None):
+def browser_arguments(profile, url=None, profile_directory='Default'):
+    # Name the profile explicitly: account windows change Chrome's last-used
+    # profile, and the dashboard window (KWin app id "...-Default") must stay in Default.
     return [f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
-            '--disable-features=Translate', '--disable-notifications'] + ([f'--app={url}'] if url else [])
+            '--disable-features=Translate', '--disable-notifications',
+            f'--profile-directory={profile_directory}'] + ([f'--app={url}'] if url else [])
+
+
+def pipe_browser_arguments(profile):
+    return browser_arguments(profile) + ['--remote-debugging-pipe', '--no-startup-window',
+                                         '--disable-blink-features=AutomationControlled']
+
+
+def page_url_kind(url):
+    """Dashboard origins allow paths; only other HTTP(S) pages leave this profile."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.port == 0:
+            return 'ignored'
+        origin = parsed.scheme + '://' + parsed.netloc
+        return 'dashboard' if normalize_url(origin) else 'external'
+    except (TypeError, ValueError):
+        return 'ignored'
+
+
+def devtools_messages(stream):
+    """Drain NUL-framed messages, retaining partial reads until a frame or EOF."""
+    pending = b''
+    while chunk := stream.read1(65536):
+        pending += chunk
+        while b'\0' in pending:
+            frame, pending = pending.split(b'\0', 1)
+            try:
+                message = json.loads(frame)
+            except (ValueError, UnicodeError):
+                print('Se ignoró un mensaje DevTools inválido', file=sys.stderr)
+                continue
+            if isinstance(message, dict):
+                yield message
+
+
+def open_page_marker(url):
+    """An exact local root marker, never a fragment added to an OAuth URL."""
+    try:
+        parsed = urlsplit(url)
+        if (not normalize_url(parsed.scheme + '://' + parsed.netloc) or
+                parsed.path != '/' or parsed.query or not parsed.fragment.startswith('router-open=')):
+            return None
+        encoded = parsed.fragment[len('router-open='):]
+        if len(encoded) > 16384 or not re.fullmatch(r'[A-Za-z0-9_-]+', encoded):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
+        if not isinstance(data, dict) or set(data) != {'profile', 'url'}:
+            return None
+        profile, target = data['profile'], data['url']
+        if not isinstance(profile, str) or not (profile == 'new' or re.fullmatch(r'[a-f0-9]{64}', profile)):
+            return None
+        # Preserve the original URL byte-for-byte, including legitimate provider fragments.
+        if not isinstance(target, str) or any(ord(c) <= 32 or ord(c) == 127 for c in target):
+            return None
+        target.encode()  # Unpaired surrogates cannot reach argv; UnicodeError rejects them.
+        external = urlsplit(target)
+        if (page_url_kind(target) != 'external' or external.username is not None or
+                external.password is not None or '\\' in target):
+            return None
+        return data
+    except (TypeError, ValueError, UnicodeError):
+        return None
+
+
+class ExternalPages:
+    def __init__(self, send, browser, profile):
+        self.send, self.browser, self.profile = send, browser, profile
+        self.dashboard_targets = set()
+        self.handled_targets = set()
+        self.openers = []
+        self.pending = {}
+        self.contexts = {}
+
+    def request(self, method, params, action):
+        self.pending[self.send(method, params)] = action
+
+    def handle(self, message):
+        self.openers = [process for process in self.openers if process.poll() is None]
+        if 'id' in message:
+            action = self.pending.pop(message['id'], None)
+            if not action:
+                return
+            kind, marker, value = action
+            result = message.get('result', {})
+            if kind == 'context':
+                context = result.get('browserContextId')
+                if context:
+                    self.contexts[context] = set()
+                    self.request('Target.createTarget', {'url': value, 'newWindow': True,
+                                 'browserContextId': context}, ('target', marker, context))
+            elif kind == 'target':
+                target = result.get('targetId')
+                if target:
+                    self.contexts[value].add(target)
+                    self.send('Target.closeTarget', {'targetId': marker})
+                else:
+                    self.contexts.pop(value, None)
+                    self.send('Target.disposeBrowserContext', {'browserContextId': value})
+            return
+        method, params = message.get('method'), message.get('params', {})
+        if method == 'Target.targetDestroyed':
+            target = params.get('targetId')
+            self.dashboard_targets.discard(target)
+            self.handled_targets.discard(target)
+            for context, targets in list(self.contexts.items()):
+                if target in targets:
+                    targets.remove(target)
+                    if not targets:
+                        del self.contexts[context]
+                        self.send('Target.disposeBrowserContext', {'browserContextId': context})
+            return
+        if method not in ('Target.targetCreated', 'Target.targetInfoChanged'):
+            return
+        info = params.get('targetInfo', {})
+        target = info.get('targetId')
+        if info.get('type') != 'page' or not target:
+            return
+        context = info.get('browserContextId')
+        if context in self.contexts:
+            self.contexts[context].add(target)
+        # Only fresh marker popups may be closed; existing dashboard targets remain protected.
+        if target in self.dashboard_targets or target in self.handled_targets:
+            return
+        marker = open_page_marker(info.get('url', ''))
+        if marker is None:
+            if page_url_kind(info.get('url', '')) == 'dashboard':
+                self.dashboard_targets.add(target)
+            return
+        self.handled_targets.add(target)
+        if marker['profile'] == 'new':
+            self.request('Target.createBrowserContext', {'disposeOnDetach': True},
+                         ('context', target, marker['url']))
+            return
+        try:
+            process = subprocess.Popen([self.browser] + browser_arguments(
+                                           self.profile, profile_directory='Router-' + marker['profile']) +
+                                       ['--new-window', marker['url']], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       start_new_session=True)
+        except OSError as error:
+            print(f'No se pudo abrir el enlace en el perfil de la cuenta: {error}', file=sys.stderr)
+            return  # Leave the marker open for the frontend's plain-URL fallback.
+        self.openers.append(process)
+        self.send('Target.closeTarget', {'targetId': target})
+
+
+def supervise_browser(child, browser, profile):
+    sequence = 0
+    writable = True
+
+    def send(method, params):
+        nonlocal sequence, writable
+        if not writable:
+            return
+        sequence += 1
+        try:
+            child.stdin.write(json.dumps({'id': sequence, 'method': method, 'params': params}).encode() + b'\0')
+            child.stdin.flush()
+        except BrokenPipeError:
+            # Keep draining stdout even if Chrome has stopped accepting commands.
+            writable = False
+        return sequence
+
+    try:
+        send('Target.setDiscoverTargets', {'discover': True})
+        external = ExternalPages(send, browser, profile)
+        for message in devtools_messages(child.stdout):
+            external.handle(message)
+        if child.wait() != 0:
+            raise RuntimeError('El navegador en segundo plano terminó con un error')
+    finally:
+        try:
+            child.stdin.close()
+        except BrokenPipeError:
+            pass
+        child.stdout.close()
 
 
 def browser_pid(profile):
@@ -193,7 +374,7 @@ def warm_browser():
     """Keep Chrome windowless using private pipes, never a TCP debugging port.
 
     Background mode alone creates a tray icon. With it disabled, Chrome's
-    DevTools pipe owns the keepalive instead. No commands are sent to the pipe.
+    DevTools pipe owns the keepalive and routes marked account links internally.
     systemd stops this supervisor and its dedicated browser together at logout.
     """
     browser, directory, profile = browser_context()
@@ -234,12 +415,7 @@ def warm_browser():
             child.stdin.close()
             child.stdout.close()
             raise
-    try:
-        if child.wait() != 0:
-            raise RuntimeError('El navegador en segundo plano terminó con un error')
-    finally:
-        child.stdin.close()
-        child.stdout.close()
+    supervise_browser(child, browser, profile)
 
 
 def open_dashboard(url=DEFAULT_URL):
@@ -293,9 +469,7 @@ if __name__ == '__main__':
         # This exec child receives two anonymous pipes from the supervisor.
         os.dup2(0, 3, inheritable=True)
         os.dup2(1, 4, inheritable=True)
-        arguments = browser_arguments(Path(sys.argv[3]))
-        os.execv(sys.argv[2], [sys.argv[2]] + arguments +
-                 ['--remote-debugging-pipe', '--no-startup-window'])
+        os.execv(sys.argv[2], [sys.argv[2]] + pipe_browser_arguments(Path(sys.argv[3])))
     if len(sys.argv) == 6 and sys.argv[1] == '--launch-browser':
         fd = int(sys.argv[2])
         ready = os.read(fd, 1) == b'1'

@@ -29,7 +29,6 @@ var STRINGS = {
         open: 'Abrir panel del router',
         copy: 'Copiar dirección del panel',
         // Written in the language it switches to, so either reader finds it.
-        switchLanguage: 'Switch to English',
         urlLabel: 'Dirección del panel:',
         urlInvalid: 'Usa una dirección http o https de este equipo, por ejemplo http://127.0.0.1:8320. Mientras tanto se usa esa.'
     },
@@ -57,7 +56,6 @@ var STRINGS = {
         click: 'Click to open or close the dashboard',
         open: 'Open router dashboard',
         copy: 'Copy dashboard address',
-        switchLanguage: 'Cambiar a español',
         urlLabel: 'Dashboard address:',
         urlInvalid: 'Use an http or https address on this computer, such as http://127.0.0.1:8320. Until then, that address is used.'
     }
@@ -71,10 +69,6 @@ function language(configured, systemLanguages) {
         : systemLanguages && systemLanguages.length ? systemLanguages[0] : '';
     first = String(first || '').toLowerCase();
     return /^es(?:[-_@.]|$)/.test(first) ? 'es' : 'en';
-}
-
-function otherLanguage(lang) {
-    return lang === 'es' ? 'en' : 'es';
 }
 
 function text(lang, key, values) {
@@ -217,4 +211,4 @@ function describe(state, now, lang, url) {
 
 if (typeof module !== 'undefined') module.exports = {DEFAULT_URL: DEFAULT_URL, initial: initial,
     validPayload: validPayload, receive: receive, describe: describe, language: language,
-    otherLanguage: otherLanguage, text: text, normalizeUrl: normalizeUrl, dashboardUrl: dashboardUrl};
+    text: text, normalizeUrl: normalizeUrl, dashboardUrl: dashboardUrl};

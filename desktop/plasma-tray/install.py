@@ -73,6 +73,73 @@ def remove_browser_profile(data_home):
 
 
 RULE = 'router-personal-dashboard'
+GEOMETRY_DEFAULTS = {'sizerule': '4', 'maximizehoriz': 'false', 'maximizehorizrule': '4',
+                     'maximizevert': 'false', 'maximizevertrule': '4'}
+
+# Query KWin, because Qt's Wayland availableGeometry may include Plasma panels.
+# Run Qt in a child so an unavailable display/plugin cannot abort the installer.
+WORKAREA_QUERY = r'''
+import os, tempfile
+from pathlib import Path
+from PyQt6.QtCore import QEventLoop, QObject, QTimer, pyqtClassInfo, pyqtSlot
+from PyQt6.QtGui import QGuiApplication, QCursor
+from PyQt6.QtDBus import QDBusConnection
+app = QGuiApplication([])
+screen = app.screenAt(QCursor.pos()) or app.primaryScreen()
+area = screen.availableGeometry()
+result = [area.width(), area.height()]
+loop = QEventLoop()
+@pyqtClassInfo('D-Bus Interface', 'org.kde.routerpersonal.Workarea')
+class Reply(QObject):
+    @pyqtSlot(int, int)
+    def size(self, width, height):
+        result[:] = [width, height]
+        loop.quit()
+receiver = Reply()
+bus = QDBusConnection.sessionBus()
+name = 'org.kde.routerpersonal.Workarea.p' + str(os.getpid())
+script_id = -1
+import subprocess
+def call(*args):
+    return subprocess.check_output(['qdbus6', 'org.kde.KWin', *args], text=True, timeout=2).strip()
+try:
+    if not bus.registerService(name) or not bus.registerObject('/Workarea', receiver, QDBusConnection.RegisterOption.ExportAllSlots):
+        raise RuntimeError('Cannot register workarea callback')
+    with tempfile.TemporaryDirectory(prefix='router-personal-workarea-') as temp:
+        script = Path(temp) / 'workarea.js'
+        script.write_text('var a = workspace.clientArea(KWin.MaximizeArea, workspace.activeScreen, workspace.currentDesktop);'
+            'callDBus("' + name + '", "/Workarea", "org.kde.routerpersonal.Workarea", "size", Math.floor(a.width), Math.floor(a.height));')
+        script_id = int(call('/Scripting', 'org.kde.kwin.Scripting.loadScript', str(script), name))
+        if script_id < 0:
+            raise RuntimeError('Cannot load workarea query')
+        call('/Scripting/Script' + str(script_id), 'org.kde.kwin.Script.run')
+        QTimer.singleShot(2000, loop.quit)
+        loop.exec()
+except Exception:
+    pass  # Qt's logical available geometry is the fallback if KWin cannot answer.
+finally:
+    if script_id >= 0:
+        try:
+            call('/Scripting', 'org.kde.kwin.Scripting.unloadScript', name)
+        except Exception:
+            pass
+    bus.unregisterObject('/Workarea')
+    bus.unregisterService(name)
+print(str(result[0]) + ',' + str(result[1]))
+'''
+
+
+def available_size():
+    try:
+        result = subprocess.run(['/usr/bin/python3', '-c', WORKAREA_QUERY], check=True,
+                                text=True, capture_output=True, timeout=12)
+        width, height = map(int, result.stdout.strip().split(','))
+        if width > 0 and height > 0:
+            return width, height
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    # Conservative logical reference area when no display information is available.
+    return 1280, 800
 
 
 def rule_keys(url):
@@ -81,7 +148,8 @@ def rule_keys(url):
     # from the dashboard's host (not its port): see launcher.chrome_app_id.
     return {'Description': 'Router personal: dashboard window', 'wmclass': launcher.chrome_app_id(url),
             'wmclassmatch': '1', 'wmclasscomplete': 'false', 'skiptaskbar': 'true', 'skiptaskbarrule': '2',
-            'skipswitcher': 'true', 'skipswitcherrule': '2', 'skippager': 'true', 'skippagerrule': '2'}
+            'skipswitcher': 'true', 'skipswitcherrule': '2', 'skippager': 'true', 'skippagerrule': '2',
+            **GEOMETRY_DEFAULTS}
 
 
 def set_window_rule(remove, url=launcher.DEFAULT_URL):
@@ -89,8 +157,20 @@ def set_window_rule(remove, url=launcher.DEFAULT_URL):
     names = [n for n in run('kreadconfig6', *config, '--group', 'General', '--key', 'rules').split(',')
              if n and n != RULE]
     keys = rule_keys(url)
+    # Remember (4) allows later manual changes. Do not preserve the old installer's
+    # maximized default; saved normal sizes inside the current workarea survive.
+    if not remove:
+        width, height = available_size()
+        keys['size'] = f'{round(width * .9)},{round(height * .9)}'
+        saved = run('kreadconfig6', *config, '--group', RULE, '--key', 'size')
+        try:
+            w, h = map(int, saved.split(','))
+            if min(640, round(width * .9)) <= w < width and min(480, round(height * .9)) <= h < height:
+                keys['size'] = saved
+        except ValueError:
+            pass
     # Clear the whole group first, so a changed host never leaves stale keys.
-    for key in keys:
+    for key in dict.fromkeys([*keys, 'size']):
         run('kwriteconfig6', *config, '--group', RULE, '--key', key, '--delete')
     if not remove:
         for key, value in keys.items():

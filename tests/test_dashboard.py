@@ -591,7 +591,7 @@ class DashboardTests(unittest.TestCase):
                     patch.object(app, 'billing_records', return_value={}), \
                     patch.object(app, 'preference_status', return_value=None), \
                     patch.object(app, 'usage_summary', return_value={}), \
-                    patch.object(app, 'health', side_effect=lambda gateway: health(gateway, now, root)):
+                    patch.object(app, 'health', side_effect=lambda gateway, **kw: health(gateway, now, root, **kw)):
                 handler.path = '/api/overview'
                 handler.do_GET()
                 result = json.loads(handler.send.call_args.args[1])
@@ -609,9 +609,12 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(notices.rows, {})
                 self.assertNotIn('claude', json.dumps(result['notifications']))
                 handler.path = '/api/health'
-                with patch.object(app, 'watch_accounts', side_effect=AssertionError('health read Claude')):
+                with patch.object(app, 'watch_accounts', return_value=result['watch_accounts']) as watched:
                     handler.do_GET()
-                self.assertTrue(json.loads(handler.send.call_args.args[1])['ok'])
+                watched.assert_called_once_with()
+                status = json.loads(handler.send.call_args.args[1])
+                self.assertTrue(status['ok'])
+                self.assertNotIn('claude', json.dumps(status['health']), 'unmatched watchers are not routed accounts')
 
     def test_timer_save_and_reset_agree_on_exhausted_preferred_account_and_patch(self):
         policy = app.routing_policy
@@ -883,8 +886,9 @@ done.catch(error=>{process.stderr.write(String(error));process.exitCode=1;});
             for status in ('held', 'fallback', 'disabled'):
                 gateway = {'online':True, 'checked_at':stamp, 'preference':{'status':status}}
                 handler.server.state.snapshot.return_value = gateway
-                with self.subTest(status=status), patch.object(app, 'health', side_effect=lambda gateway:
-                                                           health(gateway, now, root)):
+                with self.subTest(status=status), patch.object(app, 'watch_accounts', return_value=[]), \
+                        patch.object(app, 'health', side_effect=lambda gateway, **kw:
+                                     health(gateway, now, root, **kw)):
                     handler.do_GET()
                 code, body = handler.send.call_args.args
                 self.assertEqual(code, 200)

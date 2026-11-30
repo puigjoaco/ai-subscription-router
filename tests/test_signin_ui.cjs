@@ -38,7 +38,7 @@ for(const [plan,label] of [['prolite','Pro 100'],['future_super_plan','Future Su
   const account=context.fixture.gateway.accounts[0];
   Object.assign(account,{plan_type:plan,plan:label,billing:{renewal_date:'2026-11-17',confirmed:false}});
   context.renderAccounts(context.fixture.gateway);
-  assert.ok(html().includes(`<a class="small-badge plan-badge" href="https://chatgpt.com/#settings/Billing" target="_blank" rel="noreferrer" data-access-focus="a:plan" title="Open ChatGPT billing · Check the signed-in account before changing your subscription." aria-label="${label} · Billing">${label}<svg`));
+  assert.ok(html().includes(`<a class="small-badge plan-badge" href="https://chatgpt.com/#settings/Billing" target="_blank" rel="noreferrer" data-access-focus="a:plan" data-router-provider="codex" data-router-account="a" title="Open ChatGPT billing · Check the signed-in account before changing your subscription." aria-label="${label} · Billing">${label}<svg`));
   assert.match(html(),/>Expected renewal<\/span><strong>17 Nov 2026/);
   assert.doesNotMatch(html(),/>Renews<|14 Oct 2026|Plan ended/);
 }
@@ -55,6 +55,7 @@ const session={handle:'opaque-handle-32-characters-long',state:'pending',user_co
   expected_email:'one@example.com',expires_at:Date.now()/1000+900,started_at:Date.now()/1000};
 let a=context.fixture.gateway.accounts[0];a.signin.session=session;
 context.renderAccounts(context.fixture.gateway);
+assert.match(html(),/data-signin-open="a" data-router-provider="codex" data-router-account="a"/);
 assert.match(html(),/signin-panel/);assert.doesNotMatch(html(),/quota-label|Sign in required/);
 assert.match(html(),/aria-label="Code A B C D - E F G H"/);
 assert.match(html(),/Waiting for approval/);

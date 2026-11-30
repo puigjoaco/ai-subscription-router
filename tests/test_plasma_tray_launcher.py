@@ -1,4 +1,5 @@
 """Focused launcher/profile and installer checks, without touching the desktop."""
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -92,6 +93,7 @@ class LauncherTests(unittest.TestCase):
             state.write_text(json.dumps({'existing': {'value': 42}, 'background_mode': {'other': True}}))
             child = MagicMock(pid=1234)
             child.wait.return_value = 0
+            child.stdout.read1.return_value = b''
             with patch.object(launcher, 'browser_context', return_value=('/chrome', directory, profile)), patch.object(
                 launcher, 'browser_pid', side_effect=[None, None, 1234]), patch.object(
                 launcher.subprocess, 'Popen', return_value=child) as launch:
@@ -157,6 +159,200 @@ class LauncherTests(unittest.TestCase):
                     launcher.shutil, 'which', return_value='/chrome'):
                 with self.assertRaisesRegex(RuntimeError, 'enlace'):
                     launcher.browser_context()
+
+
+class ExternalPageTests(unittest.TestCase):
+    def event(self, target, url, method='Target.targetCreated', kind='page'):
+        return {'method': method, 'params': {'targetInfo': {
+            'targetId': target, 'url': url, 'type': kind}}}
+
+    def test_url_classification_preserves_dashboard_paths_only_on_allowed_origins(self):
+        for url in ('http://127.0.0.1:8320/api/health?x=1', 'https://LOCALHOST:9000/x#y',
+                    'http://router.localhost/dashboard'):
+            self.assertEqual(launcher.page_url_kind(url), 'dashboard', url)
+        for url in ('https://claude.ai/settings/billing', 'https://status.openai.com',
+                    'http://127.0.0.2:8320/api/health', 'http://localhost.example.org/',
+                    'https://example.org/http://localhost:8320'):
+            self.assertEqual(launcher.page_url_kind(url), 'external', url)
+        for url in ('about:blank', 'chrome://settings', 'devtools://x', 'chrome-extension://id/x',
+                    'data:text/html,hi', 'blob:https://example.org/id', 'file:///tmp/test.html',
+                    'ftp://example.org', '', None, 'https:///missing', 'https://example.org:99999',
+                    'https://example.org:0', 'https://[broken'):
+            self.assertEqual(launcher.page_url_kind(url), 'ignored', url)
+
+    def marker(self, profile='a' * 64, url='https://claude.ai/settings/billing'):
+        payload = base64.urlsafe_b64encode(json.dumps({'profile': profile, 'url': url}).encode()).decode().rstrip('=')
+        return 'http://127.0.0.1:8320/#router-open=' + payload
+
+    def handler(self):
+        self.sequence = 0
+        def send(method, params):
+            self.sequence += 1
+            return self.sequence
+        self.send = MagicMock(side_effect=send)
+        return launcher.ExternalPages(self.send, '/chrome', Path('/panel'))
+
+    def test_marker_validation_and_preservation_of_provider_fragments(self):
+        url = 'https://chatgpt.com/#settings/Billing'
+        self.assertEqual(launcher.open_page_marker(self.marker(url=url)), {'profile': 'a' * 64, 'url': url})
+        self.assertEqual(launcher.open_page_marker(self.marker(profile='new'))['profile'], 'new')
+        for url in ('file:///tmp/x', 'javascript:alert(1)', 'about:blank', 'http://localhost:8320/',
+                    'http://127.0.0.1:8320/api/x', 'https://user:pass@example.org/',
+                    'https://example.org:99999/', 'https://example.org/\nhi', 'https://example.org/\\hi'):
+            self.assertIsNone(launcher.open_page_marker(self.marker(url=url)), url)
+        for profile in ('../../Default', 'Router-x', 'A' * 64, '', None, 1):
+            self.assertIsNone(launcher.open_page_marker(self.marker(profile=profile)))
+        valid = self.marker()
+        for url in (valid.replace('/#', '/api/#'), valid.replace('/#', '/?x=1#'),
+                    valid.replace('127.0.0.1', 'example.org'), valid + '=',
+                    'http://localhost:8320/#router-open=bad',
+                    'http://localhost:8320/#router-open=' + 'x' * 16385):
+            self.assertIsNone(launcher.open_page_marker(url), url[:100])
+        for value in ([], {'profile': 'new'}, {'profile': 'new', 'url': 'https://example.org', 'extra': 1}):
+            encoded = base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip('=')
+            self.assertIsNone(launcher.open_page_marker('http://localhost/#router-open=' + encoded))
+
+    def test_account_markers_forward_once_to_distinct_persistent_profiles(self):
+        handler = self.handler()
+        with patch.object(launcher.subprocess, 'Popen') as launch:
+            for account in ('a', 'b'):
+                marker = self.marker(profile=account * 64)
+                handler.handle(self.event(account, 'about:blank'))
+                handler.handle(self.event(account, marker, 'Target.targetInfoChanged'))
+                handler.handle(self.event(account, marker, 'Target.targetInfoChanged'))
+            self.assertEqual(launch.call_count, 2)
+            for account, call in zip(('a', 'b'), launch.call_args_list):
+                self.assertEqual(call.args[0], ['/chrome'] + launcher.browser_arguments(
+                    Path('/panel'), profile_directory='Router-' + account * 64) +
+                                 ['--new-window', 'https://claude.ai/settings/billing'])
+                self.assertEqual(sum(arg.startswith('--profile-directory=') for arg in call.args[0]), 1)
+                self.assertEqual(call.kwargs, dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL, start_new_session=True))
+        self.assertEqual([c.args for c in self.send.call_args_list], [
+            ('Target.closeTarget', {'targetId': 'a'}), ('Target.closeTarget', {'targetId': 'b'})])
+
+    def test_generic_links_and_dashboard_targets_are_never_closed(self):
+        handler = self.handler()
+        with patch.object(launcher.subprocess, 'Popen') as launch:
+            handler.handle(self.event('generic', 'https://status.openai.com'))
+            for target, url in [('dashboard', 'http://127.0.0.1:8320/'),
+                                ('api', 'http://127.0.0.1:8320/api/x'),
+                                ('bad-marker', 'http://127.0.0.1:8320/#router-open=bad')]:
+                handler.handle(self.event(target, url))
+                handler.handle(self.event(target, self.marker(), 'Target.targetInfoChanged'))
+                handler.handle(self.event(target, 'https://example.org', 'Target.targetInfoChanged'))
+            handler.handle(self.event('worker', self.marker(), kind='service_worker'))
+        launch.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_unspawnable_account_launcher_leaves_marker_for_fallback(self):
+        handler = self.handler()
+        with patch.object(launcher.subprocess, 'Popen', side_effect=OSError('missing')) as launch, patch('sys.stderr'):
+            handler.handle(self.event('popup', self.marker()))
+            handler.handle(self.event('popup', self.marker(), 'Target.targetInfoChanged'))
+        launch.assert_called_once()
+        self.send.assert_not_called()
+
+    def test_new_account_uses_clean_context_and_disposes_after_last_tab(self):
+        handler = self.handler()
+        handler.handle(self.event('marker', self.marker(profile='new')))
+        self.send.assert_called_once_with('Target.createBrowserContext', {'disposeOnDetach': True})
+        handler.handle({'id': 1, 'result': {'browserContextId': 'clean'}})
+        self.send.assert_called_with('Target.createTarget', {'url': 'https://claude.ai/settings/billing',
+                                                          'newWindow': True, 'browserContextId': 'clean'})
+        info = self.event('first', 'https://claude.ai/settings/billing')
+        info['params']['targetInfo']['browserContextId'] = 'clean'
+        handler.handle(info)
+        handler.handle({'id': 2, 'result': {'targetId': 'first'}})
+        self.send.assert_called_with('Target.closeTarget', {'targetId': 'marker'})
+        info['params']['targetInfo']['targetId'] = 'second'
+        handler.handle(info)
+        handler.handle({'method': 'Target.targetDestroyed', 'params': {'targetId': 'first'}})
+        self.assertIn('clean', handler.contexts)
+        handler.handle({'method': 'Target.targetDestroyed', 'params': {'targetId': 'second'}})
+        self.send.assert_called_with('Target.disposeBrowserContext', {'browserContextId': 'clean'})
+        self.assertFalse(handler.contexts)
+
+    def test_failed_clean_context_or_target_leaves_marker_and_cleans_context(self):
+        for failure in ('context', 'target'):
+            handler = self.handler()
+            handler.handle(self.event('marker', self.marker(profile='new')))
+            if failure == 'context':
+                handler.handle({'id': 1, 'error': {'message': 'failed'}})
+                self.assertEqual(self.send.call_count, 1)
+            else:
+                handler.handle({'id': 1, 'result': {'browserContextId': 'clean'}})
+                handler.handle({'id': 2, 'error': {'message': 'failed'}})
+                self.send.assert_called_with('Target.disposeBrowserContext', {'browserContextId': 'clean'})
+            self.assertFalse(handler.contexts)
+            self.assertNotIn('Target.closeTarget', [c.args[0] for c in self.send.call_args_list])
+
+    def test_pipe_handles_partial_reads_multiple_frames_and_eof(self):
+        stream = MagicMock()
+        first = {'method': 'Target.targetCreated', 'params': {'title': 'á'}}
+        second = {'id': 2, 'result': {}}
+        encoded = json.dumps(first, ensure_ascii=False).encode()
+        split = encoded.index('á'.encode()) + 1
+        stream.read1.side_effect = [encoded[:split], encoded[split:] + b'\0' +
+                                   json.dumps(second).encode() + b'\0{"incomplete":', b'']
+        self.assertEqual(list(launcher.devtools_messages(stream)), [first, second])
+        self.assertEqual(stream.read1.call_count, 3)
+
+    def test_bad_frames_do_not_stop_pipe_drain(self):
+        stream = MagicMock()
+        stream.read1.side_effect = [b'bad\0[]\0\xff\0{"id":1}\0', b'']
+        with patch('sys.stderr'):
+            self.assertEqual(list(launcher.devtools_messages(stream)), [{'id': 1}])
+
+    def test_supervisor_drains_events_waits_and_closes_pipes_on_both_exit_codes(self):
+        for status in (0, 3):
+            with self.subTest(status=status):
+                child = MagicMock()
+                child.stdout.read1.side_effect = [json.dumps(self.event('p', 'https://example.org')).encode() + b'\0', b'']
+                child.wait.return_value = status
+                with patch.object(launcher.subprocess, 'Popen') as launch:
+                    if status:
+                        with self.assertRaisesRegex(RuntimeError, 'terminó con un error'):
+                            launcher.supervise_browser(child, '/chrome', Path('/panel'))
+                    else:
+                        launcher.supervise_browser(child, '/chrome', Path('/panel'))
+                commands = [json.loads(call.args[0].rstrip(b'\0')) for call in child.stdin.write.call_args_list]
+                self.assertEqual(commands, [
+                    {'id': 1, 'method': 'Target.setDiscoverTargets', 'params': {'discover': True}}])
+                self.assertEqual(launch.call_count, 0)
+                self.assertEqual(child.stdout.read1.call_count, 2)
+                child.wait.assert_called_once_with()
+                child.stdin.close.assert_called_once_with()
+                child.stdout.close.assert_called_once_with()
+
+    def test_broken_input_pipe_still_drains_output_and_preserves_exit_code(self):
+        child = MagicMock()
+        child.stdin.write.side_effect = BrokenPipeError()
+        child.stdin.close.side_effect = BrokenPipeError()
+        child.stdout.read1.side_effect = [b'{"id":1}\0', b'{"id":2}\0', b'']
+        child.wait.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, 'terminó con un error'):
+            launcher.supervise_browser(child, '/chrome', Path('/panel'))
+        self.assertEqual(child.stdout.read1.call_count, 3)
+        child.stdout.close.assert_called_once_with()
+
+    def test_automation_controlled_flag_applies_only_to_the_pipe_launch(self):
+        profile = Path('/tmp/fake-profile')
+        self.assertIn('--disable-blink-features=AutomationControlled', launcher.pipe_browser_arguments(profile))
+        self.assertIn('--remote-debugging-pipe', launcher.pipe_browser_arguments(profile))
+        self.assertNotIn('--disable-blink-features=AutomationControlled',
+                         launcher.browser_arguments(profile, launcher.DEFAULT_URL))
+
+    def test_dashboard_and_warm_launches_pin_the_default_profile(self):
+        # Account windows change Chrome's last-used profile; the panel must not follow it.
+        profile = Path('/tmp/fake-profile')
+        for arguments in (launcher.browser_arguments(profile, launcher.DEFAULT_URL),
+                          launcher.pipe_browser_arguments(profile)):
+            self.assertEqual([a for a in arguments if a.startswith('--profile-directory=')],
+                             ['--profile-directory=Default'])
+
+    def test_marker_rejects_destinations_that_cannot_be_encoded(self):
+        self.assertIsNone(launcher.open_page_marker(self.marker(url='https://example.org/\ud800')))
 
 
 class ProfileRemovalTests(unittest.TestCase):
@@ -237,6 +433,7 @@ class FakeDesktop:
 
     def __enter__(self):
         self.patches = [patch.object(installer, 'run', side_effect=self.run),
+                        patch.object(installer, 'available_size', return_value=(1920, 1156)),
                         patch.object(installer.shutil, 'which', side_effect=self.which)]
         for item in self.patches:
             item.start()
@@ -382,15 +579,20 @@ class WarmServiceTests(unittest.TestCase):
 class WindowRuleTests(unittest.TestCase):
     """KWin rule install/remove with every KDE command faked; never runs kreadconfig6 or kwriteconfig6."""
 
-    def apply(self, existing, remove, url='http://127.0.0.1:8320'):
+    def apply(self, existing, remove, url='http://127.0.0.1:8320', remembered=None, workarea=(1920, 1156)):
         calls = []
 
         def fake_run(*args):
             calls.append(args)
-            return existing if args[0] == 'kreadconfig6' else ''
+            if args[0] == 'kreadconfig6':
+                return existing if args[args.index('--group') + 1] == 'General' else (remembered or {}).get(args[-1], '')
+            return ''
 
-        with patch.object(installer, 'run', side_effect=fake_run):
+        with patch.object(installer, 'run', side_effect=fake_run), patch.object(
+                installer, 'available_size', return_value=workarea) as area:
             installer.set_window_rule(remove, url)
+            if remove:
+                area.assert_not_called()
         general = {args[args.index('--key') + 1]: args[-1] for args in calls
                    if args[0] == 'kwriteconfig6' and args[args.index('--group') + 1] == 'General'}
         rule = [args for args in calls if args[0] == 'kwriteconfig6' and args[args.index('--group') + 1] == installer.RULE]
@@ -401,17 +603,51 @@ class WindowRuleTests(unittest.TestCase):
         general, rule = self.apply('whatsapp-companion-tray-only', remove=False)
         self.assertEqual(general, {'rules': 'whatsapp-companion-tray-only,' + installer.RULE, 'count': '2'})
         self.assertEqual({args[-2]: args[-1] for args in rule if args[-1] != '--delete'},
-                         installer.rule_keys('http://127.0.0.1:8320'))
+                         {**installer.rule_keys('http://127.0.0.1:8320'), 'size': '1728,1040'})
         self.assertEqual(installer.rule_keys('http://127.0.0.1:8320')['wmclass'], 'chrome-127.0.0.1__-Default')
 
     def test_reinstall_does_not_duplicate_the_rule(self):
         general, _ = self.apply('whatsapp-companion-tray-only,' + installer.RULE, remove=False)
         self.assertEqual(general, {'rules': 'whatsapp-companion-tray-only,' + installer.RULE, 'count': '2'})
 
+    def test_remember_rules_start_normal_and_preserve_a_manual_resize_on_upgrade(self):
+        defaults = installer.rule_keys(installer.launcher.DEFAULT_URL)
+        self.assertEqual([defaults[k] for k in ('sizerule', 'maximizehorizrule', 'maximizevertrule')], ['4'] * 3)
+        self.assertEqual([defaults[k] for k in ('maximizehoriz', 'maximizevert')], ['false'] * 2)
+        remembered = dict(size='1180,760', maximizehoriz='false', maximizevert='false')
+        _, rule = self.apply(installer.RULE, remove=False, remembered=remembered)
+        written = {args[-2]: args[-1] for args in rule if args[-1] != '--delete'}
+        self.assertEqual({key: written[key] for key in remembered}, remembered)
+
+    def test_upgrade_clears_old_maximized_default_and_replaces_invalid_sizes(self):
+        for size in ('', 'garbage', '-1,760', '0,760', '1,1', '1920,1156', '9999,9999'):
+            _, rule = self.apply(installer.RULE, remove=False,
+                                 remembered=dict(size=size, maximizehoriz='true', maximizevert='true'))
+            written = {args[-2]: args[-1] for args in rule if args[-1] != '--delete'}
+            self.assertEqual(written['size'], '1728,1040', size)
+            self.assertEqual(written['maximizehoriz'], 'false')
+            self.assertEqual(written['maximizevert'], 'false')
+
+    def test_fractional_scale_workarea_sets_a_proportional_normal_size(self):
+        _, rule = self.apply('', remove=False, workarea=(2057, 1204))
+        written = {args[-2]: args[-1] for args in rule if args[-1] != '--delete'}
+        self.assertEqual(written['size'], '1851,1084')
+
+    def test_workarea_query_uses_logical_dimensions_and_has_a_bounded_fallback(self):
+        with patch.object(installer.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, '2057,1204\n', '')) as query:
+            self.assertEqual(installer.available_size(), (2057, 1204))
+            self.assertEqual(query.call_args.kwargs['timeout'], 12)
+        for output in ('', '0,1204', '2057,-1', 'not geometry'):
+            with patch.object(installer.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, output, '')):
+                self.assertEqual(installer.available_size(), (1280, 800))
+        with patch.object(installer.subprocess, 'run', side_effect=subprocess.TimeoutExpired('query', 12)):
+            self.assertEqual(installer.available_size(), (1280, 800))
+
     def test_uninstall_deletes_only_the_dedicated_rule(self):
         general, rule = self.apply(installer.RULE + ',whatsapp-companion-tray-only', remove=True)
         self.assertEqual(general, {'rules': 'whatsapp-companion-tray-only', 'count': '1'})
-        self.assertEqual(sorted(args[-2] for args in rule), sorted(installer.rule_keys(installer.launcher.DEFAULT_URL)))
+        self.assertEqual(sorted(args[-2] for args in rule), sorted([*installer.rule_keys(installer.launcher.DEFAULT_URL), 'size']))
         self.assertTrue(all(args[-1] == '--delete' for args in rule))
 
     def test_a_changed_host_replaces_the_rule_without_duplicates(self):
@@ -437,7 +673,8 @@ class PackageTests(unittest.TestCase):
         qml = (self.PACKAGE / 'contents/ui/main.qml').read_text()
         self.assertIn('RouterStatus.dashboardUrl(Plasmoid.configuration.dashboardUrl)', qml)
         self.assertIn('" --url " + quote(dashboardUrl)', qml)
-        self.assertIn('Plasmoid.configuration.language = RouterStatus.otherLanguage(root.language)', qml)
+        self.assertIn('RouterStatus.language(Plasmoid.configuration.language, Qt.locale().uiLanguages)', qml)
+        self.assertNotIn('switchLanguage', qml)
         self.assertIn('String(window.resourceClass) === expectedClass',
                       (self.PACKAGE / 'contents/code/activate.js').read_text())
 

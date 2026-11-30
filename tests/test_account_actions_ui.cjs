@@ -808,5 +808,16 @@ const expires=minutes=>new FakeDate(clock+minutes*60000).toISOString();
   assert.deepEqual(calls.at(-1).body,{key:'codex-0.json',auth_index:'codex-0',renewal_date:null});
   assert.equal(dialog.open,false);
   m=openMenu('xai-api-key','xai-key','xai-key-index');assert.deepEqual(menuItems(),['Disconnect…']);c.closeCardMenu();unmount(m);
+  // Add and reauth dialogs keep plain external hrefs, with separate routing metadata.
+  reset();
+  for(const flow of ['device','browser']) {
+    const f={kind:'add',provider:'claude',view:'pending',flow,url:'https://claude.ai/login?state=oauth',auto:false};
+    const added=c.accountDialogHtml(f), reauth=c.accountDialogHtml({...f,reauth:'claude-1.json'});
+    assert.match(added,/href="https:\/\/claude\.ai\/login\?state=oauth" target="_blank" rel="noreferrer" data-router-new="true" data-add-open/);
+    assert.match(reauth,/data-router-provider="claude" data-router-account="claude-1\.json" data-add-open/);
+    assert.doesNotMatch(reauth,/data-router-new/);
+  }
+  const billing=c.subscriptionHtml({key:'claude-1.json',id:'watch-b',plan:'Pro'});
+  assert.match(billing,/data-router-provider="claude" data-router-account="claude-1\.json"/);
   console.log('Account actions UI: S1–S4 regressions; add (code, browser, automatic callback, paste fallback, invalid address, busy, expiry, cancel on close), API keys, gateway versions, card menu, typed disconnect, API-key cards without models, generic routing, and user-set renewal dates and plans passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

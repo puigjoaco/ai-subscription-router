@@ -2134,7 +2134,7 @@ class Handler(BaseHTTPRequestHandler):
                     'watch_accounts': watched,
                     'read_only': self.headers.get('X-Router-Read-Only') == '1',
                     'access_transport': 'tailscale' if self.headers.get('X-Router-Transport') == 'tailscale' else 'local',
-                    'health': health(gateway), 'notifications': self.server.state.notices.view(),
+                    'health': health(gateway, watched=watched), 'notifications': self.server.state.notices.view(),
                     'usage': usage, 'providers': providers.groups(gateway, watched, usage, billing_records()),
                     'add_providers': [dict(row, kind='oauth') for row in account_add.catalog(gateway.get('gateway_version'))] + api_keys.catalog(gateway.get('gateway_version')),
                     'gateway_compat': account_add.gateway_compat(gateway.get('gateway_version')), 'machine': socket.gethostname()}
@@ -2144,7 +2144,7 @@ class Handler(BaseHTTPRequestHandler):
             data['layout'] = layout_view(data['providers'])
             return self.send(200, json.dumps(data, allow_nan=False).encode())
         if url.path == '/api/health':
-            status = health(self.server.state.snapshot())
+            status = health(self.server.state.snapshot(), watched=watch_accounts())
             return self.send(200, json.dumps({'ok': status['usage_collection']['status'] == 'healthy',
                                              'health': status}, allow_nan=False).encode())
         filename = 'index.html' if url.path == '/' else url.path.lstrip('/')

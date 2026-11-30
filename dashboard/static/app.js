@@ -11,6 +11,32 @@ const compact = n => n == null ? '—' : new Intl.NumberFormat(undefined, {notat
 const number = n => n == null ? '—' : new Intl.NumberFormat().format(n);
 const percent = n => n == null ? '—' : `${new Intl.NumberFormat(undefined,{maximumFractionDigits:1}).format(n)}%`;
 const dateTime = value => value ? new Date(value).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : '—';
+// Real hrefs stay plain for copying/middle-click. Only ordinary activations use the
+// local marker; provider URLs (especially OAuth callbacks) never receive it.
+function accountBrowserAttrs(provider, account) {
+  const identity=account?.key || account?.id;
+  return identity ? `data-router-provider="${esc(provider)}" data-router-account="${esc(identity)}"` : 'data-router-new="true"';
+}
+async function openAccountPage(event) {
+  const link=event.target.closest?.('a[data-router-account],a[data-router-new]');
+  if(!link || event.defaultPrevented || event.button>0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || link.getAttribute('aria-disabled')==='true')return;
+  const url=link.href;
+  if(!/^https?:\/\//i.test(url))return;
+  const popup=window.open('about:blank','_blank');
+  if(!popup)return; // Keep native navigation if a popup blocker refused us.
+  event.preventDefault();
+  popup.opener=null;
+  try {
+    const identity=JSON.stringify([link.dataset.routerProvider,link.dataset.routerAccount]);
+    const profile=link.dataset.routerNew ? 'new' : Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(identity))),b=>b.toString(16).padStart(2,'0')).join('');
+    const marker=btoa(Array.from(new TextEncoder().encode(JSON.stringify({profile,url})),b=>String.fromCharCode(b)).join('')).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+    if(!popup.closed)popup.location.replace(window.location.origin+'/#router-open='+marker);
+    // A cold browser has no supervisor. Replace the entire URL so no marker
+    // fragment can be inherited by the provider's HTTP redirects.
+    setTimeout(()=>{if(!popup.closed)popup.location.replace(url);},2000);
+  } catch (_) {if(!popup.closed)popup.location.replace(url);}
+}
+accountEvents.addEventListener('click',openAccountPage,true);
 function reasoningCell(value) {
   if (typeof value !== 'string' || !value.trim()) return '<span class="mono" title="Reasoning effort was not recorded" aria-label="Reasoning effort not recorded">—</span>';
   const effort = value.trim();
@@ -223,10 +249,10 @@ const isKeyAccount = a => a?.kind==='api_key';
 // allowance reset, and the state after the facts.
 // The badge links to the provider's billing page; a subscription problem takes the plan's place in amber or red.
 // attrs carry the grid's focus key, so a focused badge keeps focus across re-renders.
-function planBadge(text, {href='', tone='', title='', label='', attrs=''}={}) {
+function planBadge(text, {href='', tone='', title='', label='', attrs='', browser=''}={}) {
   if(!text)return '';
   const tip=title ? ` title="${esc(title)}"` : '';
-  return href ? `<a class="small-badge plan-badge${tone ? ' '+tone : ''}" href="${esc(href)}" target="_blank" rel="noreferrer"${attrs ? ' '+attrs : ''}${tip} aria-label="${esc(label || text)}">${esc(text)}${icon('arrow')}</a>`
+  return href ? `<a class="small-badge plan-badge${tone ? ' '+tone : ''}" href="${esc(href)}" target="_blank" rel="noreferrer"${attrs ? ' '+attrs : ''}${browser ? ' '+browser : ''}${tip} aria-label="${esc(label || text)}">${esc(text)}${icon('arrow')}</a>`
     : `<span class="small-badge"${tip}>${esc(text)}</span>`;
 }
 // Who set the date and when to review it stay in the tooltip; an urgent date turns amber.
@@ -807,7 +833,7 @@ const billingCheck='Check the signed-in account before changing your subscriptio
 // ended (or paused). Status, provenance and a recent plan change are in the tooltip.
 function subscriptionHtml(a) {
   const s=a.subscription, plan=a.plan ? claudePlanName(a.plan) : '', href='https://claude.ai/settings/billing';
-  const attrs=a.id ? `id="plan-${esc(a.id)}"` : '';
+  const attrs=(a.id ? `id="plan-${esc(a.id)}" ` : '')+accountBrowserAttrs('claude',a);
   if(!s)return planBadge(plan,{href,attrs,label:`${plan} · Billing`,title:`Open Claude billing · ${billingCheck}`});
   const age=Date.now()-Date.parse(s.checked_at), current=s.current && age>=0 && age<=90000000 && !failed;
   const ended=s.state==='ended' || ['canceled','cancelled','expired','incomplete_expired'].includes(s.subscription_status) || (!['active','trialing'].includes(s.subscription_status) && s.entitled===false);
@@ -1627,7 +1653,7 @@ function signinPanel(a, view, gateway) {
   return `<div class="signin-panel${finishing?' finishing':''}" data-signin-handle="${esc(s.handle)}" role="group" aria-label="Sign in to ${esc(a.email)}">
     <div class="signin-as">Sign in as <b>${cardName(s.expected_email)}</b></div>
     <div class="signin-code"><code tabindex="0" ${focus('code')} data-signin-code="${esc(a.id)}" aria-label="Code ${esc(s.user_code.split('').join(' '))}">${esc(s.user_code)}</code><button type="button" class="resets-button" data-signin-copy="${esc(a.id)}" ${focus('copy')} ${disabled?'disabled':''}>${copiedCodes.get(s.handle)>Date.now()?icon('check')+'Copied':'Copy'}</button></div>
-    <div class="signin-actions"><a class="signin-open" data-signin-open="${esc(a.id)}" ${focus('open')} href="${esc(s.verification_url)}" target="_blank" rel="noreferrer"${dis}>Open sign-in page ${icon('arrow')}</a>${finishing?'':`<button type="button" class="reset-cancel" data-signin-cancel="${esc(a.id)}" ${focus('cancel')} ${signinBusy.has(a.id)||current?.read_only?'disabled':''}>Cancel</button>`}</div>
+    <div class="signin-actions"><a class="signin-open" data-signin-open="${esc(a.id)}" ${accountBrowserAttrs('codex',a)} ${focus('open')} href="${esc(s.verification_url)}" target="_blank" rel="noreferrer"${dis}>Open sign-in page ${icon('arrow')}</a>${finishing?'':`<button type="button" class="reset-cancel" data-signin-cancel="${esc(a.id)}" ${focus('cancel')} ${signinBusy.has(a.id)||current?.read_only?'disabled':''}>Cancel</button>`}</div>
     <div class="signin-status${failed||error||(!finishing&&remaining<120)?' warn':''}" role="status"><i aria-hidden="true"></i>${esc(status)}</div>
   </div>`;
 }
@@ -2112,7 +2138,7 @@ function renderAccountsContent(gateway) {
     if(pausedState){shownState=pausedState.text;tone=pausedState.tone;}
     const verified = a.billing?.verified_at ? `Checked ${dateTime(a.billing.verified_at)} against ${a.billing.source==='user_confirmed'?'your confirmation':'ChatGPT billing'}. Recheck billing if you cancel or change plans.` : 'The account reports access through this date; the next charge has not been confirmed.';
     return `<article data-provider="codex" data-account-key="${esc(a.key || a.id)}" class="account-card codex-card${off?' is-off':''}${codexOut?' is-out':''}" data-cardid="${esc(a.id)}" data-access-focus="${esc(a.id+':card')}" tabindex="-1">
-      <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(accountName(a))}">${esc(shortName(accountName(a)))}</span></div></div>${planBadge(a.plan,{href:'https://chatgpt.com/#settings/Billing',label:`${a.plan} · Billing`,title:`Open ChatGPT billing · ${billingCheck}`,attrs:`data-access-focus="${esc(a.id+':plan')}"`})}${cardMenuButton('codex',a,accountName(a),`data-access-focus="${esc(a.id+':menu')}"`)}</div>
+      <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(accountName(a))}">${esc(shortName(accountName(a)))}</span></div></div>${planBadge(a.plan,{href:'https://chatgpt.com/#settings/Billing',label:`${a.plan} · Billing`,title:`Open ChatGPT billing · ${billingCheck}`,attrs:`data-access-focus="${esc(a.id+':plan')}"`,browser:accountBrowserAttrs('codex',a)})}${cardMenuButton('codex',a,accountName(a),`data-access-focus="${esc(a.id+':menu')}"`)}</div>
       <div class="account-body">${session?signinPanel(a,view,gateway):`<div class="account-hero"><div class="quota-label" title="${esc((a.usage_source==='headers'?'Headers · ':'')+'As of '+dateTime(a.usage_checked_at || a.checked_at || a.quota_checked_at))}">${esc(w?.label || 'Subscription')} allowance${stale && remaining!=null ? ' · last known' : ''}</div>
       <div class="quota-value">${remaining == null ? '—' : esc(number(remaining))}${remaining==null?'':'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
       <div class="quota-track${p ? ' has-pace' : ''}" role="progressbar" aria-label="Codex · ${esc(accountName(a))} ${esc(w?.label || '')} allowance remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null?'':`aria-valuenow="${remaining}"`}${paceValueText(p, remaining, f)}${heroTitle(f,p)}><span style="width:${remaining ?? 0}%"></span>${paceBar(p)}</div>
@@ -2439,7 +2465,7 @@ function genericCard(p, a, gateway) {
   const facts=u ? `<div class="reset-block allowance-reset"><span>${u.credits ? 'Credits reset' : 'Resets'}</span><strong class="countdown" data-reset="${u.w.resets_at || ''}" title="${u.w.resets_at ? esc(dateTime(u.w.resets_at*1000)) : ''}">${countdown(u.w.resets_at)}</strong></div>${renews || `<div class="reset-block"><span>Success today</span><strong>${esc(success ?? '—')}</strong></div>`}`
     : `<div class="reset-block"><span>Last request</span><strong>${esc(lastRequest(t.last_request_at))}</strong></div>${renews}${host ? `<div class="reset-block endpoint"><span>Endpoint</span><strong title="${esc(a.base_url)}">${esc(host)}</strong></div>` : ''}`;
   return `<article class="account-card generic-card ${providerAccent(p)}-card${a.disabled || rejected ? ' is-off' : ''}" data-provider="${esc(p.id)}" data-account-key="${esc(a.key)}"${key && a.auth_index ? ` data-auth-index="${esc(a.auth_index)}"` : ''}>
-      <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${planBadge(badge,{href:googlePlan ? 'https://one.google.com/' : '',title:planTitle})}${cardMenuButton(p.id,a,name,focus('menu'))}</div>
+      <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${planBadge(badge,{href:googlePlan ? 'https://one.google.com/' : '',title:planTitle,browser:accountBrowserAttrs(p.id,a)})}${cardMenuButton(p.id,a,name,focus('menu'))}</div>
       <div class="account-body">${hero}
       <div class="account-side">${u?.others.length ? `<div class="limit-rows">${u.others.map(w=>limitRow(w.label || 'Usage window',w,false,paced,a.fresh_until)).join('')}</div>` : ''}
       ${signin ? `<div class="account-access critical"><div class="account-access-row"><span>${icon('alert')}Sign in required</span>${reauth ? `<button type="button" class="resets-button" id="${esc(`signin-${p.id}-${a.key}`)}" data-add-provider="${esc(p.id)}" data-add-key="${esc(a.key)}" aria-haspopup="dialog">Sign in</button>` : ''}</div></div>` : ''}
@@ -2984,12 +3010,13 @@ function accountDialogHtml(f) {
     return `${dialogHead(p,title)}${f.code ? codeBox(f,true) : ''}<div class="dialog-actions"><button type="button" class="reset-primary confirm" data-add-restart data-autofocus>${again}</button></div><div class="signin-status bad" role="status"><i aria-hidden="true"></i><span>${esc(text)}</span></div>${dialogCancel('Close')}`;
   }
   const status=addStatus(f), line=`<div class="signin-status${status.tone ? ' '+status.tone : ''}" role="status" data-add-status><i aria-hidden="true"></i><span>${esc(status.text)}</span></div>`;
-  if(f.flow==='device')return `${dialogHead(p,title)}${f.code ? codeBox(f,false) : ''}<a class="signin-open" href="${esc(f.url)}" target="_blank" rel="noreferrer" data-add-open data-autofocus>Open sign-in page ${icon('arrow')}</a>${line}${dialogCancel()}`;
+  const browser=f.reauth ? accountBrowserAttrs(f.provider,{key:f.reauth}) : 'data-router-new="true"';
+  if(f.flow==='device')return `${dialogHead(p,title)}${f.code ? codeBox(f,false) : ''}<a class="signin-open" href="${esc(f.url)}" target="_blank" rel="noreferrer" ${browser} data-add-open data-autofocus>Open sign-in page ${icon('arrow')}</a>${line}${dialogCancel()}`;
   // With an automatic callback the sign-in finishes by itself; pasting the address is a fallback for a browser
   // that can't reach this computer's localhost, one link away.
   const finishing=f.view==='finishing', opened=f.opened || !!f.pasted, again=(!f.auto || f.manual) && opened;
   const typing=!finishing && (f.auto ? !!f.manual : opened);
-  const open=`<a class="signin-open${again ? ' secondary' : ''}" href="${esc(f.url)}" target="_blank" rel="noreferrer" data-add-open ${finishing ? 'aria-disabled="true" tabindex="-1"' : typing ? '' : 'data-autofocus'}>${again ? 'Open sign-in page again' : 'Open sign-in page'} ${icon('arrow')}</a>`;
+  const open=`<a class="signin-open${again ? ' secondary' : ''}" href="${esc(f.url)}" target="_blank" rel="noreferrer" ${browser} data-add-open ${finishing ? 'aria-disabled="true" tabindex="-1"' : typing ? '' : 'data-autofocus'}>${again ? 'Open sign-in page again' : 'Open sign-in page'} ${icon('arrow')}</a>`;
   const paste=`<div class="paste-step"><label for="add-callback">After approving, copy the address of the page that can't load and paste it here.</label>
     <input id="add-callback" class="paste-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="${esc(p.callback_example || 'http://localhost/…')}" value="${esc(f.pasted)}" ${f.error ? 'aria-invalid="true" aria-describedby="add-callback-error"' : ''} ${finishing ? 'readonly' : typing ? 'data-autofocus' : ''}>
     <p class="paste-error" id="add-callback-error" role="alert"${f.error ? '' : ' hidden'}>${esc(f.error)}</p>

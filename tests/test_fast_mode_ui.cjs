@@ -103,7 +103,7 @@ assert.equal(modeContext.modeCell({service_tier:'<script>',response_service_tier
 assert.equal(modeContext.modeCell({service_tier:'priority',forwarded_service_tier:'priority',fast_mode_level:'ultrafast',model:'<m>'}),
   '<span class="mono tier-fast" title="Asked for fast · &lt;m> has no Ultrafast">Fast</span>');
 // The shared request table names the column Speed.
-const recentContext=vm.createContext({document:{getElementById:()=>({})},providerChip:(provider,id)=>id});
+const recentContext=vm.createContext({document:{getElementById:()=>({}),addEventListener(){}},providerChip:(provider,id)=>id});
 vm.runInContext(source.slice(0,source.indexOf('let current'))+source.slice(source.indexOf('function table('),source.indexOf('function renderSystem(')),recentContext);
 const recentHTML=recentContext.requestTable(modeCases.slice(0,6).map(([asked,ran,allowed,forwarded])=>({auth_index:'one',model:'gpt-5.4',reasoning_effort:'xhigh',service_tier:asked,response_service_tier:ran,fast_mode_allowed:allowed,forwarded_service_tier:forwarded,total_tokens:100,timestamp:'2026-10-02T18:12:00Z'})),false);
 assert.match(recentHTML,/<th role="columnheader">Reasoning<\/th><th role="columnheader">Speed<\/th><th role="columnheader">Tokens<\/th>/);

@@ -294,7 +294,7 @@ class RefreshHTTPTests(unittest.TestCase):
                                   (server, 'preference_status', lambda *a, **kw: {}),
                                   (server.routing_policy, 'routing_linked', lambda: False),
                                   (server, 'usage_summary', lambda *a: {}),
-                                  (server, 'health', lambda *a: {})):
+                                  (server, 'health', lambda *a, **kw: {})):
             change = patch.object(obj, name, value)
             change.start()
             self.addCleanup(change.stop)

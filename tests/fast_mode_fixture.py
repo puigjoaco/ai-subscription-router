@@ -92,7 +92,7 @@ def build_state(directory):
     app.PREFERENCE = directory / 'routing/status.json'
     app.CLAUDE_USAGE = directory / 'watch/claude.json'
     claude_fixture = claude_routing(app, directory)
-    app.health = lambda _: {'gateway': {'status': 'healthy'}, 'accounts': [],
+    app.health = lambda _, **kw: {'gateway': {'status': 'healthy'}, 'accounts': [],
                             'usage_collection': {'status': 'healthy'}}
     fast.enforcement = lambda *args: 'active'
     fast.plugin_schema = lambda *args: 2
@@ -253,7 +253,7 @@ def build_overview(directory):
     app.watch_accounts = watch
     app.preference_status = lambda accounts=None, provider='codex': routing_view(
         provider, fixture[provider], fixture['scenario'])
-    app.health = lambda _: {'codex': {'status': 'healthy'}, 'gateway': {'status': 'healthy'}, 'accounts': [],
+    app.health = lambda _, **kw: {'codex': {'status': 'healthy'}, 'gateway': {'status': 'healthy'}, 'accounts': [],
                             'usage_collection': {'status': 'healthy'},
                             'backup': {'status': 'healthy', 'last_success_at': fast.stamp(now - 14 * 3600)}}
     original = state.snapshot

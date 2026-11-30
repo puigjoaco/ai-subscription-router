@@ -120,12 +120,6 @@ PlasmoidItem {
                 clipboard.copy();
                 clipboard.deselect();
             }
-        },
-        PlasmaCore.Action {
-            // Saved in the widget's configuration; replaces following the system language.
-            text: RouterStatus.text(root.language, "switchLanguage")
-            icon.name: "languages"
-            onTriggered: Plasmoid.configuration.language = RouterStatus.otherLanguage(root.language)
         }
     ]
 

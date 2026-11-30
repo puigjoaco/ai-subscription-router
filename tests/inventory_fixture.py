@@ -34,7 +34,7 @@ def main():
     rows=inventory(xai=args.xai)
     rows[0]['id_token']={'plan_type':'pro','chatgpt_account_id':'fixture-workspace'}
     app.routing_policy.reconcile=lambda *a,**kw: {'status':'active'}
-    app.health=lambda _: {'gateway':{'status':'healthy'},'codex':{'status':'healthy'},'accounts':[]}
+    app.health=lambda _, **kw: {'gateway':{'status':'healthy'},'codex':{'status':'healthy'},'accounts':[]}
     fast_mode.enforcement=lambda *a:'active'
     class Gateway(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
