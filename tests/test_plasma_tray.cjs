@@ -225,6 +225,18 @@ test('toggle really closes an existing window without activating it, including w
         assert.equal(result.callbacks.length, 1);
     }
 });
+test('toggle closes every duplicate dedicated window and confirms after the last one goes', () => {
+    const first = dashboardWindow(), second = {...dashboardWindow(), internalId: 'duplicate'};
+    let closes = 0;
+    first.closeWindow = second.closeWindow = () => { closes++; };
+    const result = activator([first, second], {waitForWindow: false, toggleExisting: true});
+    assert.equal(closes, 2);
+    assert.equal(result.ready.length, 0);
+    result.remove(first);
+    assert.equal(result.callbacks.length, 0, 'one duplicate is still open');
+    result.remove(second);
+    assert.equal(result.callbacks[0].at(-2), 'closed');
+});
 test('a delayed Chrome app id is hidden immediately and activated when its class becomes ready', () => {
     const callbacks = new Set();
     const window = dashboardWindow();

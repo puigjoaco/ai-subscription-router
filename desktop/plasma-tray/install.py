@@ -201,10 +201,12 @@ def set_warm_service(config_home, data_home, package, remove):
     unit.parent.mkdir(parents=True, exist_ok=True)
     unit.write_text('[Unit]\nDescription=Router personal windowless browser\n'
                     'PartOf=graphical-session.target\nAfter=graphical-session.target\n'
-                    'StartLimitIntervalSec=60\nStartLimitBurst=3\n\n'
+                    'StartLimitIntervalSec=300\nStartLimitBurst=20\n\n'
                     '[Service]\nType=exec\nEnvironment=' + quote('XDG_DATA_HOME=' + str(data_home)) + '\n'
                     'ExecStart=/usr/bin/python3 ' + quoted + ' --warm-browser\n'
-                    'Restart=on-failure\nRestartSec=10\nKillMode=control-group\nTimeoutStopSec=10\n\n'
+                    # Chrome can exit cleanly after a Wayland protocol error; always bring the
+                    # windowless browser back so the next click opens instantly.
+                    'Restart=always\nRestartSec=2\nKillMode=control-group\nTimeoutStopSec=10\n\n'
                     '[Install]\nWantedBy=graphical-session.target\n')
     run('systemctl', '--user', 'daemon-reload')
     run('systemctl', '--user', 'enable', '--now', WARM_SERVICE)

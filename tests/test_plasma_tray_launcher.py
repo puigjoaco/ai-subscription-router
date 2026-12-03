@@ -65,10 +65,58 @@ class LauncherTests(unittest.TestCase):
                 self.assertTrue(control.call_args.args[2])
                 launch.assert_not_called()
 
+    def test_browser_that_dies_mid_click_is_retried_once_with_a_fresh_launch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            calls = []
+
+            def toggle(browser, profile, url, pid, toggle):
+                calls.append((pid, toggle))
+                return ('activated', lambda: True) if pid is None else (None, lambda: False)
+            with patch.object(launcher, 'browser_context', return_value=('/chrome', directory, directory / 'browser')), patch.object(
+                launcher, 'browser_pid', side_effect=[1234, None]), patch.object(launcher, 'toggle_window', side_effect=toggle):
+                launcher.open_dashboard()
+            self.assertEqual(calls, [(1234, True), (None, False)], 'the retry must open, never close')
+
+    def test_live_browser_failure_is_not_retried_and_never_doubles_windows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            with patch.object(launcher, 'browser_context', return_value=('/chrome', directory, directory / 'browser')), patch.object(
+                launcher, 'browser_pid', return_value=1234), patch.object(
+                launcher, 'toggle_window', return_value=('failed', lambda: True)) as toggle:
+                with self.assertRaises(RuntimeError):
+                    launcher.open_dashboard()
+            self.assertEqual(toggle.call_count, 1)
+
+    def test_retry_activates_a_replacement_window_instead_of_closing_it(self):
+        with patch.object(launcher, 'control_window', return_value='activated') as control:
+            launcher.toggle_window('/chrome', Path('/profile'), 'http://127.0.0.1:8320', 5678, False)
+        self.assertFalse(control.call_args.args[5])
+
+    def test_warm_browser_that_exits_during_activation_reports_a_retryable_failure(self):
+        with patch.object(launcher, 'control_window', side_effect=RuntimeError('timeout')), patch.object(
+                launcher.Path, 'exists', return_value=False):
+            result, alive = launcher.toggle_window('/chrome', Path('/profile'), 'http://127.0.0.1:8320', 1234)
+        self.assertIsNone(result)
+        self.assertFalse(alive())
+        with patch.object(launcher, 'control_window', side_effect=RuntimeError('timeout')), patch.object(
+                launcher.Path, 'exists', return_value=True):
+            with self.assertRaises(RuntimeError):
+                launcher.toggle_window('/chrome', Path('/profile'), 'http://127.0.0.1:8320', 1234)
+
+    def test_applet_request_number_is_accepted_without_changing_the_address(self):
+        script = ROOT / 'desktop/plasma-tray/package/contents/code/open_dashboard.py'
+        # An empty PATH means no browser can launch even if parsing fell through.
+        with tempfile.TemporaryDirectory() as temp:
+            done = subprocess.run(['/usr/bin/python3', str(script), '--url', 'http://evil.test', '--request', '7'],
+                                  env={'PATH': '', 'XDG_DATA_HOME': temp}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('no es local', done.stderr, 'the --url value must be the one validated')
+
     def test_warm_launch_disables_translation_in_its_dedicated_profile(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            def activate(pid, profile, wait, url, launch):
+            def activate(pid, profile, wait, url, launch, toggle):
                 self.assertEqual(url, 'http://localhost:9000')
                 launch()
                 return 'activated'
@@ -567,6 +615,7 @@ class WarmServiceTests(unittest.TestCase):
                 self.assertIn('Environment="XDG_DATA_HOME=' + str(Path(temp)).replace('%', '%%') + '"', text)
                 self.assertIn('PartOf=graphical-session.target', text)
                 self.assertIn('KillMode=control-group', text)
+                self.assertIn('Restart=always\n', text, 'a clean Chrome exit must not leave the tray cold')
                 run.assert_called_with('systemctl', '--user', 'enable', '--now', installer.WARM_SERVICE)
                 installer.set_warm_service(config, Path(temp), package, True)
                 self.assertFalse(unit.exists())

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Toggle only the tray's dedicated Chrome window; nonzero requests URL fallback."""
+"""Toggle only the tray's dedicated Chrome window; nonzero exits are logged by the applet."""
 from contextlib import contextmanager
 import base64
 import fcntl
@@ -247,8 +247,8 @@ def browser_pid(profile):
     return None
 
 
-def control_window(pid, profile, wait, url, launch=None):
-    # Optional at runtime: missing QtDBus is a normal fallback to the default browser.
+def control_window(pid, profile, wait, url, launch=None, toggle=True):
+    # Optional at runtime: missing QtDBus fails the click with a logged error.
     from PyQt6.QtCore import QCoreApplication, QEventLoop, QObject, QTimer, pyqtClassInfo, pyqtSlot
     from PyQt6.QtDBus import QDBus, QDBusConnection, QDBusMessage
 
@@ -299,7 +299,7 @@ def control_window(pid, profile, wait, url, launch=None):
               str(int(time.time() * 1000) + timeout_ms) + ';\nvar callbackService = ' +
               json.dumps(service) + ';\nvar waitForWindow = ' + json.dumps(wait) + ';\n' +
               'var expectedClass = ' + json.dumps(chrome_app_id(url)) + ';\n' +
-              'var toggleExisting = true;\n' +
+              'var toggleExisting = ' + json.dumps(toggle) + ';\n' +
               (HERE / 'activate.js').read_text())
     timer = QTimer()
     timer.setSingleShot(True)
@@ -418,6 +418,46 @@ def warm_browser():
     supervise_browser(child, browser, profile)
 
 
+def toggle_window(browser, profile, url, pid, toggle=True):
+    """One attempt: (KWin result, callable telling whether its browser still runs).
+
+    With toggle=False an existing dedicated window is activated, never closed.
+    """
+    if pid is not None:
+        def launch():
+            subprocess.Popen([browser] + browser_arguments(profile, url), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        alive = lambda: Path(f'/proc/{pid}').exists()  # noqa: E731
+        try:
+            return control_window(pid, profile, True, url, launch, toggle), alive
+        except RuntimeError:
+            if alive():
+                raise
+            return None, alive
+    # Gate exec until KWin is listening, so skipTaskbar/skipSwitcher are
+    # applied at window creation, before any attention request can flash.
+    read_fd, write_fd = os.pipe()
+    child = None
+    try:
+        child = subprocess.Popen(['/usr/bin/python3', str(HERE / 'open_dashboard.py'),
+                                  '--launch-browser', str(read_fd), browser, str(profile), url],
+                                 pass_fds=(read_fd,), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        os.close(read_fd)
+        read_fd = None
+        return control_window(child.pid, profile, True, url, lambda: os.write(write_fd, b'1'), toggle), \
+            lambda: child.poll() is None
+    except RuntimeError:
+        if child is None or child.poll() is None:
+            raise
+        return None, lambda: False
+    finally:
+        if read_fd is not None:
+            os.close(read_fd)
+        os.close(write_fd)
+
+
 def open_dashboard(url=DEFAULT_URL):
     if normalize_url(url) is None:
         raise RuntimeError('La dirección del panel no es local')
@@ -426,29 +466,23 @@ def open_dashboard(url=DEFAULT_URL):
     # Serialize requests, including rapid clicks during browser startup.
     with profile_lock(directory):
         ensure_profile(profile)
-        pid = browser_pid(profile)
-        if pid is not None:
-            def launch():
-                subprocess.Popen([browser] + browser_arguments(profile, url), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            result = control_window(pid, profile, True, url, launch)
-        else:
-            # Gate exec until KWin is listening, so skipTaskbar/skipSwitcher are
-            # applied at window creation, before any attention request can flash.
-            read_fd, write_fd = os.pipe()
+        for attempt in (1, 2):
+            pid = browser_pid(profile)
             try:
-                child = subprocess.Popen(['/usr/bin/python3', str(HERE / 'open_dashboard.py'),
-                                          '--launch-browser', str(read_fd), browser, str(profile), url],
-                                         pass_fds=(read_fd,), stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         start_new_session=True)
-                os.close(read_fd)
-                read_fd = None
-                result = control_window(child.pid, profile, True, url, lambda: os.write(write_fd, b'1'))
-            finally:
-                if read_fd is not None:
-                    os.close(read_fd)
-                os.close(write_fd)
+                # A retry keeps the opening intent: a launch that outlived the dead
+                # browser may already have opened a replacement, which must stay open.
+                result, browser_alive = toggle_window(browser, profile, url, pid, attempt == 1)
+                failure = None
+            except RuntimeError as error:
+                result, browser_alive, failure = None, None, error
+            # Chrome on Wayland can exit mid-click after a protocol error. Retry
+            # once with a fresh browser; a live but slow browser is never doubled.
+            if (result in ('activated', 'closed') or attempt == 2 or
+                    browser_alive is None or browser_alive()):
+                break
+            print('El navegador del panel se cerró durante el clic; se reintenta', file=sys.stderr)
+        if failure is not None:
+            raise failure
         if result == 'closed' and pid is not None:
             try:
                 warm = b'--remote-debugging-pipe' in Path(f'/proc/{pid}/cmdline').read_bytes()
@@ -480,11 +514,12 @@ if __name__ == '__main__':
     try:
         if sys.argv[1:] == ['--warm-browser']:
             warm_browser()
-        elif len(sys.argv) == 3 and sys.argv[1] == '--url':
+        # The applet appends "--request N" so every click is a distinct command.
+        elif len(sys.argv) in (3, 5) and sys.argv[1] == '--url' and sys.argv[3:4] in ([], ['--request']):
             open_dashboard(sys.argv[2])
         else:
             open_dashboard()
     except Exception as error:
         print(str(error), file=sys.stderr)
-        # The applet uses Qt.openUrlExternally on a nonzero exit.
+        # The applet logs a nonzero exit; it never opens the ordinary browser.
         sys.exit(1)

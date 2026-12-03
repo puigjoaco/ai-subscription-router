@@ -17,6 +17,7 @@ PlasmoidItem {
     property var view: RouterStatus.describe(observation, Date.now(), language, dashboardUrl)
     property var request: null
     property bool openingDashboard: false
+    property int openRequest: 0
     readonly property url iconUrl: Qt.resolvedUrl("../icons/router-" + view.kind + "-22.svg")
 
     // Always shown next to the clock; NeedsAttention would make Plasma pulse the icon.
@@ -40,8 +41,13 @@ PlasmoidItem {
         // Quote the installed path, including spaces or apostrophes in XDG_DATA_HOME.
         // dashboardUrl is a validated loopback address; quote it anyway.
         var quote = function (value) { return "'" + value.replace(/'/g, "'\\''") + "'"; };
-        var command = "/usr/bin/python3 " + quote(path) + " --url " + quote(dashboardUrl);
+        // A distinct command per click: the executable engine ignores a source
+        // that is still connected, which would swallow clicks after a hang.
+        openRequest += 1;
+        var command = "/usr/bin/python3 " + quote(path) + " --url " + quote(dashboardUrl) +
+            " --request " + openRequest;
         launcher.connectSource(command);
+        openWatchdog.restart();
     }
 
     Plasma5Support.DataSource {
@@ -50,9 +56,18 @@ PlasmoidItem {
         connectedSources: []
         onNewData: function(source, data) {
             disconnectSource(source);
+            openWatchdog.stop();
             root.openingDashboard = false;
-            if (data["exit status"] !== 0 || data["exit code"] !== 0) Qt.openUrlExternally(root.dashboardUrl);
+            // Only the dedicated window may open; never fall back to ordinary Chrome.
+            if (data["exit status"] !== 0 || data["exit code"] !== 0)
+                console.warn("Router personal: no se pudo abrir el panel:", data["stderr"]);
         }
+    }
+    // The helper is bounded well below this; never leave the icon unresponsive.
+    Timer {
+        id: openWatchdog
+        interval: 60000
+        onTriggered: root.openingDashboard = false
     }
 
     function refreshView() {

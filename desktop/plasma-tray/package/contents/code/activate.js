@@ -2,7 +2,8 @@
 // Both the PID and app id must match: normal Chrome windows are never targets. The app id
 // follows the configured dashboard host (open_dashboard.py chrome_app_id).
 var finished = false;
-var closing = null;
+// Every existing dedicated window closes, so one click never leaves a duplicate open.
+var closing = [];
 var watched = [];
 function matches(window) {
     return Number(window.pid) === expectedPid &&
@@ -26,8 +27,8 @@ function activate(window) {
     window.skipSwitcher = true;
     window.demandsAttention = false;
     if (toggleExisting) {
-        if (closing) return;
-        closing = window;
+        if (closing.indexOf(window) >= 0) return;
+        closing.push(window);
         window.closeWindow();
         return;
     }
@@ -55,7 +56,10 @@ function removed(window) {
         item.window.windowClassChanged.disconnect(item.changed);
         return false;
     });
-    if (!finished && Date.now() <= expiresAt && window === closing) finish('closed', window);
+    var index = closing.indexOf(window);
+    if (index < 0) return;
+    closing.splice(index, 1);
+    if (!finished && Date.now() <= expiresAt && closing.length === 0) finish('closed', window);
 }
 workspace.windowAdded.connect(added);
 workspace.windowRemoved.connect(removed);
@@ -64,7 +68,7 @@ workspace.windowRemoved.connect(removed);
 workspace.windowList().forEach(activate);
 // Only the initial lookup toggles: a newly launched window must be activated.
 toggleExisting = false;
-if (!finished && !closing && Date.now() <= expiresAt) {
+if (!finished && closing.length === 0 && Date.now() <= expiresAt) {
     if (waitForWindow) {
         // Stay subscribed while the helper launches a window. Existing windows
         // close in this same script, so warm toggles need only one load/run.

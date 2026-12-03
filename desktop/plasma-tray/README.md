@@ -101,8 +101,11 @@ so the window is hidden before activation. No application launcher is installed:
 the tray icon is the entry point.
 
 Activation needs `/usr/bin/python3` with PyQt6 QtDBus (`python3-pyqt6` on Kubuntu).
-If the browser is missing or window control fails, the applet opens the URL in
-the default browser instead. Normal Chrome's profile and focus policy are
+The applet never opens the dashboard in the default browser: if Chrome is
+missing or window control fails, it logs the helper's error to the Plasma
+journal. If the windowless browser exits mid-click (Chrome on Wayland can quit
+after a protocol error), the helper retries once with a fresh browser, and the
+user service always restarts it. Normal Chrome's profile and focus policy are
 unchanged. The helper creates the dedicated profile directory itself and marks
 it with `.router-personal-tray-profile`. Uninstall deletes the profile only with
 that marker, never through a symbolic link, and only after the service has
