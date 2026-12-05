@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install/remove the current user's Plasma 6 tray applet, without restarting Plasma."""
+"""Install/remove the current user's Plasma 6 tray applet; an upgrade restarts Plasma's shell."""
 import argparse
 import datetime as dt
 import importlib.util
@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 PLUGIN = 'org.kde.plasma.routerpersonal'
 HERE = Path(__file__).resolve().parent
@@ -256,6 +257,35 @@ def update_trays(remove):
     return int(count)
 
 
+PLASMA_SERVICE = 'plasma-plasmashell.service'
+
+
+def reload_plasma():
+    """Restart the shell after an upgrade; return False when systemd does not run it.
+
+    A package upgraded under a running Plasma can stay half-loaded: the old QML keeps
+    running, or the applet stops reacting to clicks until the next login."""
+    try:
+        run('systemctl', '--user', '--quiet', 'is-active', PLASMA_SERVICE)
+    except subprocess.CalledProcessError:
+        return False
+    run('systemctl', '--user', 'restart', PLASMA_SERVICE)
+    return True
+
+
+def wait_for_trays(attempts=60):
+    """update_trays() once the restarted shell has loaded its panels (up to ~30 s)."""
+    for _ in range(attempts - 1):
+        try:
+            count = update_trays(False)
+            if count:
+                return count
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError):
+            pass
+        time.sleep(0.5)
+    return update_trays(False)
+
+
 def backup_config(config_home, state_home):
     config = config_home / 'plasma-org.kde.plasma.desktop-appletsrc'
     backup_dir = state_home / 'router-personal-tray/plasma-backup'
@@ -275,7 +305,10 @@ def install(config_home, data_home, url):
     package = data_home / 'plasma/plasmoids' / PLUGIN
     action = '--upgrade' if package.exists() else '--install'
     print(run('kpackagetool6', '--type', 'Plasma/Applet', action, str(HERE / 'package')))
-    if not update_trays(False):
+    reloaded = action == '--upgrade' and reload_plasma()
+    if reloaded:
+        print(say('Plasma reiniciado para cargar la versión nueva.', 'Plasma restarted to load the new version.'))
+    if not (wait_for_trays() if reloaded else update_trays(False)):
         raise RuntimeError(say('No se encontró una bandeja del sistema; añade una al panel.',
                                'No system tray was found; add one to a panel.'))
     set_window_rule(False, url)

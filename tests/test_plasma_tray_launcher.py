@@ -550,6 +550,7 @@ class FakeDesktop:
 
     def __enter__(self):
         self.patches = [patch.object(installer, 'run', side_effect=self.run),
+                        patch.object(installer.time, 'sleep'),
                         patch.object(installer, 'available_size', return_value=(1920, 1156)),
                         patch.object(installer.shutil, 'which', side_effect=self.which)]
         for item in self.patches:
@@ -653,6 +654,44 @@ class InstallerFlowTests(unittest.TestCase):
             installer.install(self.config, self.data, 'http://localhost:9000')
         self.assertTrue(desktop.ran('kwriteconfig6', '--file', 'kwinrulesrc', '--group', installer.RULE,
                                     '--key', 'wmclass', 'chrome-localhost__-Default'))
+
+    def test_upgrade_restarts_plasma_so_the_new_applet_runs(self):
+        with FakeDesktop() as desktop:
+            installer.install(self.config, self.data, installer.launcher.DEFAULT_URL)
+        restart = ('systemctl', '--user', 'restart', installer.PLASMA_SERVICE)
+        self.assertIn(restart, desktop.calls)
+        scripts = [i for i, args in enumerate(desktop.calls) if args[0] == 'qdbus6' and 'evaluateScript' in args[3]]
+        self.assertGreater(scripts[0], desktop.calls.index(restart), 'trays are updated in the restarted shell')
+
+    def test_upgrade_waits_for_the_restarted_shell(self):
+        answers = iter([subprocess.CalledProcessError(1, 'qdbus6', stderr='no shell'), 'TRAYS=0', 'TRAYS=1'])
+
+        def evaluate(*args):
+            if args[0] == 'qdbus6' and 'evaluateScript' in args[3]:
+                answer = next(answers)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            return ''
+        with FakeDesktop() as desktop, patch.object(installer, 'run', side_effect=evaluate):
+            installer.install(self.config, self.data, installer.launcher.DEFAULT_URL)
+        self.assertIsNone(next(answers, None))
+
+    def test_upgrade_without_systemd_plasma_does_not_restart(self):
+        with FakeDesktop() as desktop:
+            def run(*args):
+                if args[:4] == ('systemctl', '--user', '--quiet', 'is-active'):
+                    raise subprocess.CalledProcessError(3, 'systemctl')
+                return desktop.run(*args)
+            with patch.object(installer, 'run', side_effect=run):
+                installer.install(self.config, self.data, installer.launcher.DEFAULT_URL)
+        self.assertFalse(desktop.ran('systemctl', '--user', 'restart', installer.PLASMA_SERVICE))
+
+    def test_first_install_does_not_restart_plasma(self):
+        installer.shutil.rmtree(self.data / 'plasma/plasmoids' / installer.PLUGIN)
+        with FakeDesktop() as desktop:
+            installer.install(self.config, self.data, installer.launcher.DEFAULT_URL)
+        self.assertFalse(desktop.ran('systemctl', '--user', 'restart', installer.PLASMA_SERVICE))
 
     def test_install_without_a_tray_fails_before_window_changes(self):
         with FakeDesktop(trays='0') as desktop, self.assertRaises(RuntimeError):

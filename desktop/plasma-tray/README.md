@@ -15,15 +15,15 @@ python3 desktop/plasma-tray/install.py
 The installer uses `kpackagetool6` and Plasma's live scripting API to enable the
 applet and keep it visible in the system tray. It preserves other tray items.
 It backs up `~/.config/plasma-org.kde.plasma.desktop-appletsrc` before changes to
-`~/.local/state/router-personal-tray/plasma-backup/`. Plasma is never
-restarted. Run the same command after updating the package; Plasma may keep the previous QML in memory until the next login. If an upgrade
-keeps the previous behaviour, log out and back in when convenient; the installer
-never does this automatically. A new installation loads immediately.
+`~/.local/state/router-personal-tray/plasma-backup/`. A new installation loads
+immediately. Run the same command after updating the package: an upgrade restarts
+`plasma-plasmashell.service` (the panel blinks for a few seconds), because a
+package replaced under a running Plasma can keep the old applet or stop reacting
+to clicks. Without a systemd-managed Plasma, log out and back in after upgrading.
 
 Close the dashboard before installing or updating. The installer also enables and
 starts `router-personal-browser.service` in the current user's systemd instance.
-It starts at graphical login and stops with the graphical session; it never
-restarts Plasma. The unit is written to
+It starts at graphical login and stops with the graphical session. The unit is written to
 `$XDG_CONFIG_HOME/systemd/user/router-personal-browser.service` (normally
 `~/.config/systemd/user/router-personal-browser.service`).
 
