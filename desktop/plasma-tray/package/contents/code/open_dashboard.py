@@ -247,7 +247,7 @@ def browser_pid(profile):
     return None
 
 
-def control_window(pid, profile, wait, url, launch=None, toggle=True):
+def control_window(pid, profile, wait, url, launch=None, toggle=True, alive=None):
     # Optional at runtime: missing QtDBus fails the click with a logged error.
     from PyQt6.QtCore import QCoreApplication, QEventLoop, QObject, QTimer, pyqtClassInfo, pyqtSlot
     from PyQt6.QtDBus import QDBus, QDBusConnection, QDBusMessage
@@ -271,6 +271,11 @@ def control_window(pid, profile, wait, url, launch=None, toggle=True):
                     self.error = error
                     self.result = 'failed'
                     loop.quit()
+                    return
+                # 'ready' means nothing is closing, so an exited browser can only be
+                # a failed opening. A closing browser exits before its 'closed' reply.
+                if alive is not None:
+                    monitor.start(50)
                 return
             self.result = result
             print(f'{result}: pid={pid}, window={window_id}', flush=True)
@@ -304,6 +309,14 @@ def control_window(pid, profile, wait, url, launch=None, toggle=True):
     timer = QTimer()
     timer.setSingleShot(True)
     timer.timeout.connect(loop.quit)
+    # A browser that exits cannot produce a KWin window. Do not hold the click
+    # guard for the full activation timeout before the caller can retry it.
+    monitor = QTimer()
+    def check_browser():
+        if alive is not None and not alive():
+            receiver.error = RuntimeError('El navegador del panel se cerró durante la activación')
+            loop.quit()
+    monitor.timeout.connect(check_browser)
     try:
         # Also dispose of a script left behind by a previous helper/session crash.
         call('/Scripting', scripting, 'unloadScript', [name])
@@ -318,6 +331,7 @@ def control_window(pid, profile, wait, url, launch=None, toggle=True):
                 timer.start(timeout_ms)
                 loop.exec()
     finally:
+        monitor.stop()
         timer.stop()
         try:
             call('/Scripting', scripting, 'unloadScript', [name])
@@ -429,7 +443,7 @@ def toggle_window(browser, profile, url, pid, toggle=True):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         alive = lambda: Path(f'/proc/{pid}').exists()  # noqa: E731
         try:
-            return control_window(pid, profile, True, url, launch, toggle), alive
+            return control_window(pid, profile, True, url, launch, toggle, alive=alive), alive
         except RuntimeError:
             if alive():
                 raise
@@ -446,8 +460,9 @@ def toggle_window(browser, profile, url, pid, toggle=True):
                                  start_new_session=True)
         os.close(read_fd)
         read_fd = None
-        return control_window(child.pid, profile, True, url, lambda: os.write(write_fd, b'1'), toggle), \
-            lambda: child.poll() is None
+        alive = lambda: child.poll() is None  # noqa: E731
+        return control_window(child.pid, profile, True, url, lambda: os.write(write_fd, b'1'),
+                              toggle, alive=alive), alive
     except RuntimeError:
         if child is None or child.poll() is None:
             raise

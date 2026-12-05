@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -104,6 +105,74 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 launcher.toggle_window('/chrome', Path('/profile'), 'http://127.0.0.1:8320', 1234)
 
+    def test_browser_exit_ends_the_kwin_wait_promptly_and_cleans_up(self):
+        try:
+            from PyQt6.QtCore import QTimer
+            from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+        except ImportError:
+            self.skipTest('QtDBus is an optional desktop runtime dependency')
+        # Run the real Qt event loop/timers against a fake bus, without loading a
+        # script into the desktop or opening a browser. The browser dies at 100ms.
+        bus = MagicMock()
+        browser_running = [True]
+        def call(message, *args):
+            if message.member() == 'run':
+                receiver = bus.registerObject.call_args.args[1]
+                QTimer.singleShot(0, lambda: receiver.finished('ready', ''))
+                QTimer.singleShot(100, lambda: browser_running.__setitem__(0, False))
+            reply = MagicMock()
+            reply.type.return_value = QDBusMessage.MessageType.ReplyMessage
+            reply.arguments.return_value = [1] if message.member() == 'loadScript' else []
+            return reply
+        bus.call.side_effect = call
+        started = time.monotonic()
+        with patch.object(QDBusConnection, 'sessionBus', return_value=bus):
+            with self.assertRaisesRegex(RuntimeError, 'se cerró durante la activación'):
+                launcher.control_window(1234, Path('/profile'), True, launcher.DEFAULT_URL,
+                                        launch=lambda: None, alive=lambda: browser_running[0])
+        self.assertLess(time.monotonic() - started, 1, 'must not wait the eight-second KWin deadline')
+        self.assertEqual([c.args[0].member() for c in bus.call.call_args_list],
+                         ['unloadScript', 'loadScript', 'run', 'unloadScript'])
+        bus.unregisterObject.assert_called_once_with('/Activation')
+        bus.unregisterService.assert_called_once()
+
+    def test_browser_exit_while_closing_keeps_the_close(self):
+        try:
+            from PyQt6.QtCore import QTimer
+            from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+        except ImportError:
+            self.skipTest('QtDBus is an optional desktop runtime dependency')
+        # A cold browser exits when its last window closes, before KWin's 'closed'
+        # reply arrives. That must stay a close, never an error that reopens it.
+        bus = MagicMock()
+        browser_running = [True]
+        def call(message, *args):
+            if message.member() == 'run':
+                receiver = bus.registerObject.call_args.args[1]
+                QTimer.singleShot(50, lambda: browser_running.__setitem__(0, False))
+                QTimer.singleShot(200, lambda: receiver.finished('closed', '7'))
+            reply = MagicMock()
+            reply.type.return_value = QDBusMessage.MessageType.ReplyMessage
+            reply.arguments.return_value = [1] if message.member() == 'loadScript' else []
+            return reply
+        bus.call.side_effect = call
+        with patch.object(QDBusConnection, 'sessionBus', return_value=bus):
+            result = launcher.control_window(1234, Path('/profile'), True, launcher.DEFAULT_URL,
+                                             launch=lambda: None, alive=lambda: browser_running[0])
+        self.assertEqual(result, 'closed')
+
+    def test_cold_browser_exit_is_observed_and_reported_as_retryable(self):
+        child = MagicMock(pid=1234)
+        child.poll.return_value = 1
+        def control(*args, alive, **kwargs):
+            self.assertFalse(alive(), 'poll must reap even a zombie child')
+            raise RuntimeError('browser exited')
+        with patch.object(launcher.subprocess, 'Popen', return_value=child), patch.object(
+                launcher, 'control_window', side_effect=control):
+            result, alive = launcher.toggle_window('/chrome', Path('/profile'), launcher.DEFAULT_URL, None)
+        self.assertIsNone(result)
+        self.assertFalse(alive())
+
     def test_applet_request_number_is_accepted_without_changing_the_address(self):
         script = ROOT / 'desktop/plasma-tray/package/contents/code/open_dashboard.py'
         # An empty PATH means no browser can launch even if parsing fell through.
@@ -116,7 +185,7 @@ class LauncherTests(unittest.TestCase):
     def test_warm_launch_disables_translation_in_its_dedicated_profile(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            def activate(pid, profile, wait, url, launch, toggle):
+            def activate(pid, profile, wait, url, launch, toggle, alive=None):
                 self.assertEqual(url, 'http://localhost:9000')
                 launch()
                 return 'activated'
