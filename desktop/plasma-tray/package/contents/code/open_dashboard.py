@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -247,6 +248,10 @@ def browser_pid(profile):
     return None
 
 
+class WindowNeverAppeared(RuntimeError):
+    """The browser was asked to open the dashboard and KWin never saw the window."""
+
+
 def control_window(pid, profile, wait, url, launch=None, toggle=True, alive=None):
     # Optional at runtime: missing QtDBus fails the click with a logged error.
     from PyQt6.QtCore import QCoreApplication, QEventLoop, QObject, QTimer, pyqtClassInfo, pyqtSlot
@@ -261,6 +266,7 @@ def control_window(pid, profile, wait, url, launch=None, toggle=True, alive=None
     class Reply(QObject):
         result = None
         error = None
+        launched = False
 
         @pyqtSlot(str, str)
         def finished(self, result, window_id):
@@ -272,6 +278,7 @@ def control_window(pid, profile, wait, url, launch=None, toggle=True, alive=None
                     self.result = 'failed'
                     loop.quit()
                     return
+                self.launched = True
                 # 'ready' means nothing is closing, so an exited browser can only be
                 # a failed opening. A closing browser exits before its 'closed' reply.
                 if alive is not None:
@@ -341,6 +348,8 @@ def control_window(pid, profile, wait, url, launch=None, toggle=True, alive=None
     if receiver.error is not None:
         raise receiver.error
     if receiver.result is None:
+        if receiver.launched:
+            raise WindowNeverAppeared('KWin no confirmó la activación a tiempo')
         raise RuntimeError('KWin no confirmó la activación a tiempo')
     return receiver.result
 
@@ -372,7 +381,9 @@ def ensure_profile(profile):
 def profile_lock(directory):
     # Serialize requests, including rapid clicks during browser startup.
     with (directory / 'open.lock').open('a') as lock:
-        end = time.monotonic() + 15
+        # Longer than one click's worst case: an 8 s activation, stopping a wedged
+        # browser (up to 5 s) and the 8 s retry.
+        end = time.monotonic() + 30
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -430,6 +441,31 @@ def warm_browser():
             child.stdout.close()
             raise
     supervise_browser(child, browser, profile)
+
+
+def running(pid):
+    """True while the process exists and is not a zombie waiting to be reaped."""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    except (OSError, IndexError):
+        return False
+
+
+def stop_browser(profile, pid):
+    """Stop this profile's browser; return True once it is gone."""
+    for sig, seconds in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+        if browser_pid(profile) != pid:
+            return not running(pid)
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return True
+        end = time.monotonic() + seconds
+        while running(pid) and time.monotonic() < end:
+            time.sleep(0.05)
+        if not running(pid):
+            return True
+    return False
 
 
 def toggle_window(browser, profile, url, pid, toggle=True):
@@ -490,6 +526,13 @@ def open_dashboard(url=DEFAULT_URL):
                 failure = None
             except RuntimeError as error:
                 result, browser_alive, failure = None, None, error
+                # A running browser that never shows the window it was asked for is
+                # wedged (seen after days of uptime on a laptop) and would fail every
+                # click. Restart it once; the retry opens with a fresh browser.
+                if (isinstance(error, WindowNeverAppeared) and attempt == 1 and pid is not None
+                        and stop_browser(profile, pid)):
+                    print('El navegador del panel no respondió; se reinicia', file=sys.stderr)
+                    continue
             # Chrome on Wayland can exit mid-click after a protocol error. Retry
             # once with a fresh browser; a live but slow browser is never doubled.
             if (result in ('activated', 'closed') or attempt == 2 or

@@ -79,6 +79,52 @@ class LauncherTests(unittest.TestCase):
                 launcher.open_dashboard()
             self.assertEqual(calls, [(1234, True), (None, False)], 'the retry must open, never close')
 
+    def test_wedged_browser_is_restarted_once_and_the_retry_opens(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            calls = []
+
+            def toggle(browser, profile, url, pid, toggle):
+                calls.append((pid, toggle))
+                if pid == 1234:
+                    raise launcher.WindowNeverAppeared('timeout')
+                return 'activated', lambda: True
+            with patch.object(launcher, 'browser_context', return_value=('/chrome', directory, directory / 'browser')), patch.object(
+                launcher, 'browser_pid', side_effect=[1234, None]), patch.object(launcher, 'toggle_window', side_effect=toggle), patch.object(
+                launcher, 'stop_browser', return_value=True) as stop:
+                launcher.open_dashboard()
+            stop.assert_called_once_with(directory / 'browser', 1234)
+            self.assertEqual(calls, [(1234, True), (None, False)])
+
+    def test_other_failures_and_unstoppable_browsers_are_not_restarted(self):
+        for error, stopped in ((RuntimeError('KWin script failed'), True),
+                               (launcher.WindowNeverAppeared('timeout'), False)):
+            with tempfile.TemporaryDirectory() as temp, self.subTest(error=error):
+                directory = Path(temp)
+                with patch.object(launcher, 'browser_context', return_value=('/chrome', directory, directory / 'browser')), patch.object(
+                    launcher, 'browser_pid', return_value=1234), patch.object(
+                    launcher, 'toggle_window', side_effect=error) as toggle, patch.object(
+                    launcher, 'stop_browser', return_value=stopped) as stop, self.assertRaises(RuntimeError):
+                    launcher.open_dashboard()
+                self.assertEqual(toggle.call_count, 1)
+                self.assertEqual(stop.called, isinstance(error, launcher.WindowNeverAppeared))
+
+    def test_stop_browser_signals_only_this_profiles_browser(self):
+        with patch.object(launcher, 'browser_pid', return_value=99), patch.object(launcher.os, 'kill') as kill:
+            self.assertFalse(launcher.stop_browser(Path('/profile'), 1234) and kill.called)
+            kill.assert_not_called()
+        states = iter([True, False])
+        with patch.object(launcher, 'browser_pid', return_value=1234), patch.object(
+                launcher, 'running', side_effect=lambda pid: next(states, False)), patch.object(launcher.os, 'kill') as kill:
+            self.assertTrue(launcher.stop_browser(Path('/profile'), 1234))
+        kill.assert_called_once_with(1234, launcher.signal.SIGTERM)
+
+    def test_a_zombie_browser_counts_as_stopped(self):
+        with patch.object(launcher.Path, 'read_text', return_value='1234 (chrome) Z 1 2'):
+            self.assertFalse(launcher.running(1234))
+        with patch.object(launcher.Path, 'read_text', return_value='1234 (chro me) S 1 2'):
+            self.assertTrue(launcher.running(1234))
+
     def test_live_browser_failure_is_not_retried_and_never_doubles_windows(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -135,6 +181,30 @@ class LauncherTests(unittest.TestCase):
                          ['unloadScript', 'loadScript', 'run', 'unloadScript'])
         bus.unregisterObject.assert_called_once_with('/Activation')
         bus.unregisterService.assert_called_once()
+
+    def test_only_a_launched_window_that_never_appears_is_a_wedged_browser(self):
+        try:
+            from PyQt6.QtCore import QTimer
+            from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+        except ImportError:
+            self.skipTest('QtDBus is an optional desktop runtime dependency')
+        for ready in (True, False):
+            bus = MagicMock()
+            def call(message, *args):
+                if message.member() == 'run' and ready:
+                    receiver = bus.registerObject.call_args.args[1]
+                    QTimer.singleShot(0, lambda: receiver.finished('ready', ''))
+                reply = MagicMock()
+                reply.type.return_value = QDBusMessage.MessageType.ReplyMessage
+                reply.arguments.return_value = [1] if message.member() == 'loadScript' else []
+                return reply
+            bus.call.side_effect = call
+            with self.subTest(ready=ready), patch.object(QDBusConnection, 'sessionBus', return_value=bus):
+                with self.assertRaisesRegex(RuntimeError, 'a tiempo') as caught:
+                    # wait=False keeps KWin's deadline at two seconds.
+                    launcher.control_window(1234, Path('/profile'), False, launcher.DEFAULT_URL,
+                                            launch=lambda: None, alive=lambda: True)
+                self.assertEqual(isinstance(caught.exception, launcher.WindowNeverAppeared), ready)
 
     def test_browser_exit_while_closing_keeps_the_close(self):
         try:
