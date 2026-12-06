@@ -101,6 +101,7 @@ assert.match(off,/generic-card xai-card is-off/);
 assert.match(off,pill('','off','Disabled','Updated 3m ago'));
 // The state pill matches Codex and Claude: a state that needs attention is amber with an alert.
 assert.match(card({availability:{state:'quota_exhausted'}}),pill('warn','alert','Quota exhausted'));
+assert.match(card({availability:{state:'on_credits'}}),pill('ok','check','On credits'));
 const signin=card({availability:{state:'auth_required'},windows:[monthly],usage_checked_at:ago(180)});
 assert.match(signin,/Sign in required/);assert.doesNotMatch(signin,/account-state/);assert.match(signin,/64<span class="percent">/);
 // Google fractions are rendered from the reported observation, including a true

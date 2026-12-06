@@ -113,7 +113,7 @@ function harness(){
     assert.match(sub,new RegExp(`title="Max · ${label} · last known`));
   }
   const active=h.c.subscriptionHtml({plan:'Max (5x)',subscription:{subscription_status:'active'}});
-  assert.match(active,/^<a class="small-badge plan-badge" [^>]*>Max<svg/);assert.doesNotMatch(active,/Payment due|Subscription ended/);
+  assert.match(active,/^<a class="small-badge plan-badge" [^>]*>Max · 5×<svg/);assert.doesNotMatch(active,/Payment due|Subscription ended/);
   // #5: a primary exhaustion mutes even a nonempty weekly hero.
   h=harness();h.data.watch_accounts=[{...own,windows:lowWindows.map(w=>({...w,remaining:w.kind==='five_hour'?0:80,used:w.kind==='five_hour'?100:20}))}];
   h.c.renderWatch(h.data);assert.match(h.get('watch-grid').innerHTML,/claude-card is-out/);

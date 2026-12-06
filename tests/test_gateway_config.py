@@ -110,6 +110,37 @@ class GatewayConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unexpected KV settings'):
             config.remove_local_kv(raw)
 
+    def test_server_id_preset_and_rollback_removal_retain_everything_else(self):
+        sid = '3bb3f8d7-f3b2-4ab6-8c00-1229aeb60756'
+        raw = ('# header\nconfig-version: 8\nserver:\n  # server comment\n'
+               '  host: "" # keep host\n  kv-store:\n    disabled: true\nrouting:\n  strategy: round-robin\n').encode()
+        candidate = config.set_server_id(raw, sid)
+        expected = yaml.safe_load(raw)
+        expected['server']['server-id'] = sid
+        self.assertEqual(yaml.safe_load(candidate), expected)
+        self.assertEqual(candidate.replace(f'  server-id: "{sid}"\n'.encode(), b'', 1), raw)
+        self.assertEqual(config.set_server_id(candidate, sid), candidate)
+        with self.assertRaisesRegex(ValueError, 'different server identity'):
+            config.set_server_id(candidate, sid.replace('3', '4'))
+        self.assertEqual(config.remove_server_id(candidate), raw)
+        self.assertEqual(config.remove_server_id(raw), raw)
+        # The gateway's own unquoted rewrite is removed the same way.
+        written = raw.replace(b'  kv-store:', f'  server-id: {sid}\n  kv-store:'.encode())
+        self.assertEqual(config.remove_server_id(written), raw)
+
+    def test_server_id_edits_refuse_unsafe_input(self):
+        raw = b'config-version: 8\nserver:\n  host: ""\n'
+        for bad in ('3BB3F8D7-F3B2-4AB6-8C00-1229AEB60756', '00000000-0000-0000-0000-000000000000', 'synthetic', ''):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'canonical'):
+                config.set_server_id(raw, bad)
+        for text in (b'config-version: 8\nserver: {host: ""}\n', b'host: ""\n'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                config.set_server_id(text, '3bb3f8d7-f3b2-4ab6-8c00-1229aeb60756')
+        for text in (b'config-version: 8\nserver:\n  server-id: not-a-uuid\n  host: ""\n',
+                     b'config-version: 8\nserver:\n  server-id:\n    nested: 1\n  host: ""\n'):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'Unexpected server identity'):
+                config.remove_server_id(text)
+
     def test_fixture_provenance_and_every_accessor(self):
         provenance = json.loads((FIXTURES / 'config-provenance.json').read_text())
         self.assertEqual(provenance['patch_count'], 1)

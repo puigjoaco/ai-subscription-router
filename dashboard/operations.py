@@ -304,6 +304,8 @@ def account_health(account, gateway, now):
         return 'intentionally_disabled'
     if account.get('auth_state') == 'sign_in_required' and not signin_superseded(account):
         return 'sign_in_required'
+    if can_serve(account, gateway, now) and (account.get('availability') or {}).get('state') == 'on_credits':
+        return 'healthy'
     if not account.get('active'):
         return 'unavailable'
     if account.get('quota_error') or account.get('auth_state') != 'authenticated':
@@ -344,8 +346,10 @@ def can_serve(account, gateway, now):
             or account.get('quota_error') or not usage_adapters.observation_fresh(account, now, 'quota_checked_at')):
         return False
     availability = account.get('availability') or {}
-    if availability.get('scope', 'account') != 'account' or availability.get('state') != 'ready':
+    if availability.get('scope', 'account') != 'account' or availability.get('state') not in ('ready', 'on_credits'):
         return False
+    if availability.get('state') == 'on_credits':
+        return True
     windows = account.get('windows') or []
     return bool(windows) and all(type(w.get('remaining')) in (int, float)
                                 and math.isfinite(w['remaining']) and 0 < w['remaining'] <= 100
@@ -383,7 +387,8 @@ def exhaustion_candidates(accounts, gateway, now):
            for email, w in windows.items()):
         return {}
     exhausted = [accounts[email] for email in accounts
-                 if windows[email] is not None and windows[email]['remaining'] == 0]
+                 if windows[email] is not None and windows[email]['remaining'] == 0
+                 and not can_serve(accounts[email], gateway, now)]
     if not exhausted:
         return {}
     both = len(accounts) > 1 and len(exhausted) == len(accounts)
@@ -670,7 +675,8 @@ class NoticeStore:
                         row['urgency'] = 'critical'
                     emails = tuple(accounts) if key == 'exhausted:pool' else (row['email'],)
                     if any((w := weekly_allowance(accounts.get(email), gateway, now)) is not None
-                           and w['remaining'] > 0 for email in emails) or (
+                           and (w['remaining'] > 0 or can_serve(accounts.get(email), gateway, now))
+                           for email in emails) or (
                             gateway.get('online') is True and fresh(gateway.get('checked_at'), now)
                             and any(accounts.get(email) and not can_resume(accounts[email]) for email in emails)):
                         row['active'] = False

@@ -141,7 +141,7 @@ def ineligible_reason(account):
     if availability.get('scope', 'account') != 'model' and state in (
             'quota_exhausted', 'rate_limited', 'provider_unavailable'):
         return state
-    if not account.get('active') and state != 'ready' and availability.get('scope') != 'model':
+    if not account.get('active') and state not in ('ready', 'on_credits') and availability.get('scope') != 'model':
         return 'inactive'
     return None
 
@@ -305,10 +305,13 @@ def eligible_accounts(overview, now, provider='codex', inventory=None, model_spe
         spent = [w for w in windows if w['remaining'] <= 0]
         if model_spent_ok and provider == 'claude':
             spent = [w for w in spent if w.get('kind') != 'weekly_model']
-        if reason or spent:
+        on_credits = provider == 'codex' and (account.get('availability') or {}).get('state') == 'on_credits'
+        if reason or (spent and not on_credits):
             excluded[email] = reason or 'no remaining allowance'
             continue
         candidates[email] = {'remaining': ranked['remaining'], 'reset': reset, 'secondary': secondary}
+        if on_credits:
+            candidates[email]['on_credits'] = True
         if provider == 'claude':
             candidates[email]['near_limit'] = bool(usage_adapters.claude_near_limit_windows(account, now))
     return candidates, excluded
@@ -329,6 +332,8 @@ def choose(overview, now, mode='earliest-weekly-reset', current=None, provider='
     candidates, _ = eligible_accounts(overview, now, provider, inventory, model_spent_ok=True)
     if not candidates:
         raise Hold('No account currently reports available allowance')
+    # Spend included allowance before paid credits in automatic modes.
+    candidates = {e: c for e, c in candidates.items() if not c.get('on_credits')} or candidates
     # Never compare a weekly percentage with a longer window's percentage.
     candidates = {e: c for e, c in candidates.items() if not c['secondary']} or candidates
     quota = mode == 'highest-remaining-quota'

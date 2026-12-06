@@ -422,6 +422,26 @@ class APIAndLifecycleTests(unittest.TestCase):
                                                              credit_spending=self.guard))
         self.assertFalse(self.row['disabled'])
 
+    def test_last_ready_and_disconnect_checks_count_enabled_credit_spending(self):
+        other = record('b')
+        a, b = observed(self.row), observed(other, ('weekly',))
+        b['usage_credits'] = {'balance': 10}
+        def call(path, body=None, method=None, **kw):
+            if path == '/auth-files':
+                return {'files': [copy.deepcopy(self.row), copy.deepcopy(other)]}
+            return self.call(path, body, method, **kw)
+        def fetch(file, credit_spending=None, **kw):
+            account = copy.deepcopy(a if file['auth_index'] == 'a' else b)
+            account['credit_spending'] = credit_spending.view(file)
+            account['availability'] = availability.classify(file, account, NOW)
+            return account
+        with patch.object(server, 'api', side_effect=call), patch.object(server, 'fetch_account', side_effect=fetch):
+            self.assertTrue(self.state.other_ready_accounts([self.row, other], 'codex', self.row['name'], call,
+                                                            credit_spending=self.guard))
+            self.assertEqual(self.state.set_routing_enabled('a', self.identity, False), {'enabled': False})
+        self.assertTrue(self.row['disabled'])
+        self.assertFalse(other['disabled'])
+
     def test_routing_on_reconciles_cached_allowance_before_returning(self):
         self.guard.update(self.row['email'], spend_credits=False)
         self.row['disabled'] = True

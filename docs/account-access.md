@@ -337,7 +337,7 @@ failed still gets the **Needs a new sign-in** desktop notification when a check 
 sign-in reports that it needs one. Once approval enters `finishing`, cancel returns a fixed
 `already_finishing` conflict; pending sessions remain cancellable.
 
-**Version gate.** `signin.TESTED_GATEWAYS` (`8.0.30`, `8.0.43`, `8.0.47` and `8.0.79` in this checkout) lists the
+**Version gate.** `signin.TESTED_GATEWAYS` (`8.0.30`, `8.0.43`, `8.0.47`, `8.0.79` and `8.1.12` in this checkout) lists the
 builds validated with `tests/gateway_replace_integration.py`. The version comes
 from the `X-CPA-VERSION` header on the start preflight's `GET /config`. An
 untested build fails closed at start, before the user approves anything, and
@@ -347,7 +347,7 @@ Start also checks that the dashboard can write the auth dir, failing with
 Legacy 8.0.7 is excluded on purpose: it has no Codex file lock, and
 the harness showed an in-flight refresh overwriting the new tokens (12 of 12
 in-flight races). After any gateway upgrade, re-run the harness against the new
-binary and extend the allowlist only if it passes. The [8.0.79 upgrade](gateway-upgrade-8.0.79-2026-11-19.md) passed this gate and the separate move gate; 8.0.79 has been live since 2026-11-20 with the extended allowlists deployed. Account-add also marks 8.0.79 tested after the source/API and synthetic compatibility assessment; real provider sign-in remains unverified.
+binary and extend the allowlist only if it passes. The [8.0.79 upgrade](gateway-upgrade-8.0.79-2026-11-19.md) passed this gate and the separate move gate; 8.0.79 has been live since 2026-11-20 with the extended allowlists deployed. Account-add also marks 8.0.79 tested after the source/API and synthetic compatibility assessment; real provider sign-in remains unverified. The prepared [8.1.12 upgrade](gateway-upgrade-8.1.12-2026-12-02.md) passed both gates (50/50 randomized, 12/12 in-flight races; move TTL pin release for both providers), so the sign-in and move allowlists add 8.1.12; account-add does not, because neither gate covers its OAuth endpoints. It is not live until that cutover deploys them.
 
 8.0.47 is the rollback target; local KV is disabled on 8.0.79, keeping session/date-pin/replay state in memory as on 8.0.47. 8.0.7 is historical.
 

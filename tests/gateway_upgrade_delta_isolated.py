@@ -96,7 +96,7 @@ def run(lab):
         lab.check(label + ' downstream gzip negotiated', encoding == 'gzip')
     lab.check('upstream request compression defaults off',
               len(lab.mock.records) == 2 and all(not r['content_encoding'] for r in lab.mock.records))
-    if lab.version == '8.0.79':
+    if lab.version in ('8.0.79', '8.1.12'):
         run_879(lab, raw)
 
 

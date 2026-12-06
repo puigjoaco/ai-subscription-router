@@ -60,7 +60,7 @@ DB = Path('/var/lib/personal-codex-router/usage.sqlite3')
 PREFERENCE = Path('/var/lib/personal-codex-router-routing/status.json')
 # Builds where a TTL change was verified to replace the selector and release every pin; separate from
 # sign-in's TESTED_GATEWAYS, whose check never touches affinity. See docs/move-conversations-2026-10-17.md.
-MOVE_TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79')
+MOVE_TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12')
 MOVE_REQUEST_DIR = Path('/run/personal-codex-router-move-request')
 MOVE_RESULT = Path('/run/personal-codex-router-move/result.json')
 MOVE_HELPER = Path('/opt/personal-codex-router/move-conversations.py')
@@ -1024,7 +1024,7 @@ class GatewayState:
                 account = fetch_account(record, call=call, cache=cache, credit_spending=credit_spending)
                 if credit_spending is not None:
                     credit_spending.project(record, account)
-                if account.get('availability', {}).get('state') == 'ready':
+                if account.get('availability', {}).get('state') in ('ready', 'on_credits'):
                     return True
             return False
         if provider == 'claude':
@@ -1147,7 +1147,9 @@ class GatewayState:
                 for file, account in zip(files, accounts):
                     self.credit_spending.project(file, account)
                 deadline.timeout(LOCK_WAIT_SECONDS)
-                ready = {a['id'] for a in accounts if a.get('active') and a.get('availability', {}).get('state') == 'ready'}
+                ready = {a['id'] for a in accounts if not a.get('disabled')
+                         and (a.get('availability', {}).get('state') == 'on_credits'
+                              or a.get('active') and a.get('availability', {}).get('state') == 'ready')}
                 if not ready - {account_id}:
                     raise signin.AccessError('last_ready')
             # Re-read after usage checks; a replacement must never receive this PATCH.

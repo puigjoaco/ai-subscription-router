@@ -194,6 +194,73 @@ def remove_local_kv(original):
     return candidate
 
 
+SERVER_ID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+
+
+def _server_block(text, expected):
+    if layout(expected) != 'v8':
+        raise ValueError('Server identity edit requires nested-v8 configuration')
+    server = _mapping_child(yaml.compose(text), 'server')
+    if not isinstance(server, yaml.MappingNode) or server.flow_style or not server.value:
+        raise ValueError('Expected a nonempty server block mapping')
+    return server
+
+
+def set_server_id(original, server_id):
+    """Pre-set 8.1's server.server-id so its startup rewrite is a no-op.
+
+    8.1.x otherwise re-encodes the whole file once to add a random identity.
+    The value must be the canonical lowercase UUID the gateway would keep.
+    An existing different identity is never replaced.
+    """
+    if not SERVER_ID.fullmatch(server_id) or server_id.strip('0-') == '':
+        raise ValueError('Expected a canonical nonzero lowercase UUID')
+    text = original.decode()
+    expected = yaml.safe_load(text)
+    server = _server_block(text, expected)
+    current = _mapping_child(server, 'server-id')
+    if current is not None:
+        if expected['server']['server-id'] == server_id:
+            return original
+        raise ValueError('A different server identity is already set; inspect privately')
+    first = server.value[0][0].start_mark
+    start = first.index - first.column
+    candidate = (text[:start] + ' ' * first.column + f'server-id: "{server_id}"\n' + text[start:]).encode()
+    expected['server']['server-id'] = server_id
+    try:
+        actual = yaml.safe_load(candidate)
+    except yaml.YAMLError:
+        raise ValueError('Unexpected configuration change') from None
+    if actual != expected:
+        raise ValueError('Unexpected configuration change')
+    return candidate
+
+
+def remove_server_id(original):
+    """Remove only 8.1's server.server-id line before rolling back to 8.0.79."""
+    text = original.decode()
+    expected = yaml.safe_load(text)
+    server = _server_block(text, expected)
+    node = _mapping_child(server, 'server-id')
+    if node is None:
+        return original
+    value = expected['server']['server-id']
+    key = next(key for key, item in server.value if key.value == 'server-id')
+    if (not isinstance(node, yaml.ScalarNode) or not isinstance(value, str)
+            or not SERVER_ID.fullmatch(value) or node.end_mark.line != key.start_mark.line):
+        raise ValueError('Unexpected server identity; inspect privately before rollback')
+    lines = text.splitlines(keepends=True)
+    candidate = ''.join(line for index, line in enumerate(lines) if index != key.start_mark.line).encode()
+    del expected['server']['server-id']
+    try:
+        actual = yaml.safe_load(candidate)
+    except yaml.YAMLError:
+        raise ValueError('Unexpected configuration change') from None
+    if actual != expected:
+        raise ValueError('Unexpected configuration change')
+    return candidate
+
+
 def write_same_inode(path, candidate, original):
     """Keep the gateway's watched inode and refuse a changed preparation input."""
     with path.open('r+b') as stream:

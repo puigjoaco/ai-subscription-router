@@ -26,7 +26,7 @@ card. Provider responses are reduced to allowlisted fields.
 
 ## Account-card details
 
-- Claude shows the provider-reported 5× or 20× tier when available, and a
+- Claude shows its weekly allowance against Pro from the plan (Max 5×, Ultra 10×), and a
   confirmed **Extra usage: Off** state. Missing data stays unknown through the
   gateway and the standalone watch collector; it is never shown as off or as a
   zero balance.

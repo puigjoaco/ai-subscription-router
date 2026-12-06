@@ -21,6 +21,16 @@ assert.doesNotMatch(baseline,/usage-credits|<span>Credits<\/span>/);
 for(const usage_credits of [undefined,null,{balance:0},{balance:null},{balance:-1},{balance:NaN}])
   assert.equal(card({usage_credits}),baseline);
 const credits={balance:60247.828713,unlimited:false,limit_reached:false};
+const onCredits={...base,id:'credits',availability:{state:'on_credits',scope:'account',retry_at:null},usage_credits:credits,
+  credit_spending:{enabled:true,paused:null},windows:[{...base.windows[0],remaining:0,used:100}]};
+const onCreditsHtml=card(onCredits);
+assert.match(onCreditsHtml,/watch-state-ok[^]*?aria-label="On credits"[^]*?<span>On credits<\/span>/);
+assert.doesNotMatch(onCreditsHtml,/Quota exhausted|Out · back in|No accounts ready/);
+assert.equal(c.availabilityLabel(onCredits,gateway),'On credits');
+assert.equal(vm.runInContext('accountReady(fixture.gateway.accounts[0])',c),true);
+assert.match(c.providerStatus({accounts:[onCredits]},gateway),/status-item ok[^]*?All accounts ready/);
+gateway.accounts=[base,onCredits];
+assert.equal(c.creditsOtherReady(base.id),true);
 const html=card({usage_credits:credits});
 assert.match(html,/<button type="button" class="reset-block usage-credits credits-button"[^]*?title="60,247\.83\. Used after the allowance runs out"><span>Credits<\/span><strong>60,248<\/strong>/);
 assert.match(html,/billing-renewal[^]*?<\/strong><\/div><button type="button" class="reset-block usage-credits/);

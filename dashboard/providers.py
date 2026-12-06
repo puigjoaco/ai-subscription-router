@@ -194,7 +194,7 @@ def groups(gateway, watched, usage=None, billing=None):
             public.setdefault('availability', dict(state='disabled' if public['disabled'] else
                                                   'provider_unavailable' if file.get('unavailable') or file.get('status') == 'error' else
                                                   'ready' if file.get('status') == 'active' else 'unknown', scope='account'))
-            public.setdefault('active', not public['disabled'] and public['availability']['state'] == 'ready')
+            public.setdefault('active', not public['disabled'] and public['availability']['state'] in ('ready', 'on_credits'))
             history = today_accounts.get(file.get('auth_index'), {})
             public['requests'] = history.get('requests', 0)
             public['failures'] = history.get('failures', 0)

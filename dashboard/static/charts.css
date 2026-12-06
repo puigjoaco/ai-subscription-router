@@ -297,17 +297,19 @@ svg.rc-thumb{display:block;width:100%;height:100%}
 .w[data-height]:not([data-height=auto]) :is(.rc-pulse-plot,.rc-pulse-plot .rc-plot){flex:1 1 0;min-height:0}
 @container (max-height:160px){.rc-pulse-sub,.rc-pulse-card .rc-legend{display:none}}
 /* accounts: the cards fill the box. A taller card keeps its facts and routing at the bottom and centres the allowance in the
-   space above them; a wide (two-column) card centres both columns. A box too short for the full cards condenses them
-   instead (data-density below), so nothing scrolls or clips. Popovers (Ultrafast, card menu, state) are in the top layer. */
+   space above them; a wide (two-column) card centres both columns. Cards sharing a line (shares-line, reserveCardRows in
+   app.js) keep the allowance at the top instead, so it lines up across them whatever sits below it. A box too short for the
+   full cards condenses them instead (data-density below), so nothing scrolls or clips. Popovers (Ultrafast, card menu,
+   state) are in the top layer. */
 .w-accounts[data-height]:not([data-height=auto]) .w-body{container-name:acc-body}
-@container card (width < 620px){.w-accounts[data-height]:not([data-height=auto]) .account-body:before{content:'';margin-bottom:auto}}
+@container card (width < 620px){.w-accounts[data-height]:not([data-height=auto]) .account-card:not(.shares-line) .account-body:before{content:'';margin-bottom:auto}}
 /* the figure grows 52 → 70 px from 10 rows, unless the widget is too narrow for two cards side by side and they stack */
 .w-accounts[data-height]:not([data-height=auto],[data-density=compact]) .quota-value{--qv-lo:52px}
 @media(min-width:1450px){.w-accounts[data-height]:not([data-height=auto],[data-density]) .quota-value{--qv-lo:58px}}
 @container acc-body (width >= 516px){@container card (width < 620px){.w-accounts[data-height]:not([data-height=auto],[data-density=compact]) .quota-value{font-size:clamp(var(--qv-lo),calc(22px + var(--rows,10) * 3px),70px)}}}
 @container card (width < 620px){.w-accounts[data-height]:not([data-height=auto],[data-density=compact]) .account-grid:not(:has(>.account-card~.account-card)) .quota-value{font-size:clamp(var(--qv-lo),calc(22px + var(--rows,10) * 3px),70px)}}
 .w-accounts[data-height]:not([data-height=auto],[data-density=compact]) .quota-value .percent{font-size:calc(25px + (1em - var(--qv-lo)) * .48)}
-@container card (min-width:620px){.w-accounts[data-height]:not([data-height=auto]) .account-body{align-content:safe center}}
+@container card (min-width:620px){.w-accounts[data-height]:not([data-height=auto]) .account-card:not(.shares-line) .account-body{align-content:safe center}}
 /* accounts in a capped box that can't hold the full cards (fitAccounts in boards.js). The same card, denser, with every fact:
    snug only tightens the spacing (and keeps the figure at 52 px on wide screens); compact also sets the figure on its label's line, puts each fact's label beside its value
    ("Allowance resets" reads "Resets": the figure's label names the allowance) and slims the controls. While a routing

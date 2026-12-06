@@ -283,7 +283,7 @@ function creditsStatus(a) {
   return creditsErrors.has(a.id) && creditsOpen!==a.id ? `<div class="fast-usage error credits-status" role="status">${creditsError(a.id)}</div>` : '';
 }
 function creditsOtherReady(id) {
-  return current?.gateway.accounts.some(a=>a.id!==id && !a.disabled && a.availability?.state==='ready');
+  return current?.gateway.accounts.some(a=>a.id!==id && !a.disabled && ['ready','on_credits'].includes(a.availability?.state));
 }
 function creditsClose(focus=false) {
   const id=creditsOpen;if(id===null)return;
@@ -456,27 +456,66 @@ function visualLines(items) {
   }
   return lines.map(l=>l.items);
 }
+// Each limit row's name, without the "last known" note, so the same limit lines up across cards; a second window of the
+// same name (two unlabelled "Usage window"s) is a row of its own.
+function limitKeys(rows) {
+  const seen=new Map();
+  return rows.map(row=>{const k=row.querySelector('.secondary-quota>span')?.textContent.replace(/ · last known$/,'') || '',n=seen.get(k)||0;seen.set(k,n+1);return k+'#'+n;});
+}
+// Cards on a line keep each limit (Weekly · Fable, 5-hour…) on the same row: a card without one keeps an invisible copy of
+// a neighbour's in its place, the order being the one the cards show. Each pass replaces the copies; boards.js ignores
+// changes made only of copies (.reserved), so re-fitting a widget doesn't fit it again.
+function reserveLimitRows(line) {
+  const own=line.map(card=>[...card.querySelectorAll('.limit-row:not(.reserved)')]), keys=own.map(limitKeys), order=[], sample=new Map();
+  keys.forEach((ks,c)=>{let at=0;ks.forEach((k,r)=>{const i=order.indexOf(k);if(i<0)order.splice(at++,0,k);else at=i+1;if(!sample.has(k))sample.set(k,own[c][r]);});});
+  line.forEach((card,c)=>{
+    for(const el of card.querySelectorAll('.limit-rows.reserved,.limit-row.reserved'))el.remove();
+    const have=new Map(own[c].map((row,r)=>[keys[c][r],row])), side=card.querySelector('.account-side');
+    let list=card.querySelector('.limit-rows'), prev=null;
+    if(have.size===order.length || !list && !side)return;
+    if(!list){list=document.createElement('div');list.className='limit-rows reserved';side.prepend(list);}
+    for(const k of order) {
+      let row=have.get(k);
+      if(!row) {
+        row=sample.get(k).cloneNode(true);row.classList.add('reserved');row.removeAttribute('title');row.setAttribute('aria-hidden','true');row.inert=true;
+        for(const el of row.querySelectorAll('[id]'))el.removeAttribute('id');
+        if(prev)prev.after(row);else list.prepend(row);
+      }
+      prev=row;
+    }
+  });
+}
+// A card's content width: the one its layout queries (card, style.css) read.
+const cardWidth=card=>{const s=getComputedStyle(card);return card.clientWidth-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight);};
 function reserveCardRows() {
-  const cards=[...document.querySelectorAll('.gateway .account-card')];
+  const cards=[...document.querySelectorAll('.gateway .account-card')], lined=new Set();
   for(const card of cards) {
     const slot=card.querySelector('.account-route.reserved'), facts=card.querySelector('.account-dates');
     if(slot)slot.hidden=true;
     if(facts)facts.style.minHeight='';
+    card.classList.remove('shares-line');
   }
   // Cards share rows only with cards of the same density (a short board widget's condensed cards, boards.js fitAccounts).
   const density=card=>card.closest('[data-density]')?.dataset.density||'';
   for(const row of visualLines(cards)) for(const d of new Set(row.map(density))) {
     const line=row.filter(card=>density(card)===d);
     if(line.length<2)continue;
+    // The allowance sits at the top of every card on a shared line, so it lines up whatever is below it (charts.css).
+    for(const card of line)card.classList.add('shares-line');
+    // Limit rows line up only beside a bar allowance ("Requests today" is shorter) on a narrow card (a wide one shows them
+    // in a column of their own), and not in a widget boards.js keeps without copies (data-bare-limits: measuring, or no room).
+    const bars=line.filter(card=>card.querySelector('.account-hero .quota-track') && cardWidth(card)<620 && !card.closest('[data-bare-limits]'));
+    if(bars.length>1){reserveLimitRows(bars);for(const card of bars)lined.add(card);}
     if(line.some(card=>card.querySelector('.account-route:not(.reserved)')))
       for(const card of line){const slot=card.querySelector('.account-route.reserved');if(slot)slot.hidden=false;}
     const facts=line.map(card=>card.querySelector('.account-dates')).filter(Boolean), heights=facts.map(f=>f.getBoundingClientRect().height), tallest=Math.max(0,...heights);
     facts.forEach((f,i)=>{if(heights[i]<tallest)f.style.minHeight=tallest+'px';});
   }
+  for(const card of cards)if(!lined.has(card))for(const el of card.querySelectorAll('.limit-rows.reserved,.limit-row.reserved'))el.remove();
 }
 // Gateway availability on Codex and other providers: a disabled account is neutral; anything short of ready needs attention.
 function availabilityTone(a, label) {
-  return label==='Ready to route' ? 'ok' : a.disabled && !['Status stale','Disable unconfirmed'].includes(label) ? '' : 'warn';
+  return ['Ready to route','On credits'].includes(label) ? 'ok' : a.disabled && !['Status stale','Disable unconfirmed'].includes(label) ? '' : 'warn';
 }
 const hasRuntimeId = value => value!=null && String(value).trim()!=='';
 function providerAccount(provider, id, email, key) {
@@ -773,8 +812,9 @@ function extraUsageHtml(a) {
   const checked=a.extra_usage_checked_at || a.checked_at, age=Date.now()-Date.parse(checked);
   const stale=!Number.isFinite(age) || age<0 || age>900000 || a.status==='error';
   const reason={out_of_credits:'No usage credits available',user_disabled:'Disabled by you',spend_limit_reached:'Spending limit reached'}[extra.disabled_reason] || '';
-  const detail=[reason,Number.isFinite(extra.used) ? currency(extra.used,extra.currency)+' used' : '',checked ? 'As of '+dateTime(checked) : ''].filter(Boolean).join(' · ');
-  return `<div class="reset-block"><span title="${esc(detail)}">Extra usage${stale ? ' · last known' : ''}</span><strong title="${esc(detail)}">${esc(extraUsageText(extra))}</strong></div>`;
+  // Staleness lives in the tooltip and a muted value so the label stays short enough to share the row.
+  const detail=[stale ? 'Last known' : '',reason,Number.isFinite(extra.used) ? currency(extra.used,extra.currency)+' used' : '',checked ? 'As of '+dateTime(checked) : ''].filter(Boolean).join(' · ');
+  return `<div class="reset-block${stale ? ' last-known' : ''}"><span title="${esc(detail)}">Extra usage</span><strong title="${esc(detail)}">${esc(extraUsageText(extra))}</strong></div>`;
 }
 function watchFor(id) { return (current?.watch_accounts || []).find(a => a.id === id) || providerData().find(p=>p.id==='claude')?.accounts.map(a=>({...a,id:a.watch_id || a.key})).find(a=>a.id===id); }
 function watchResets(a) { return a?.resets && typeof a.resets === 'object' ? a.resets : null; }
@@ -841,7 +881,8 @@ function subscriptionHtml(a) {
   const status=payment?'Payment due':ended?'Subscription ended':{active:'Active',trialing:'Trial',paused:'Subscription paused'}[s.subscription_status] || 'Subscription unknown';
   const change=s.plan_change, changeAge=Date.now()-Date.parse(change?.checked_at);
   const changed=change && claudePlanName(change.previous)!==claudePlanName(change.current) && changeAge>=0 && changeAge<86400000 ? ` · Plan changed: ${claudePlanName(change.previous)} → ${claudePlanName(change.current)}` : '';
-  const multiplier=[5,20].includes(s.usage_multiplier) ? ` · ${s.usage_multiplier}×` : '';
+  // The badge gives the weekly allowance in Pros, which the plan sets: Max is 5× and Ultra 10× (its old "20x" was the 5-hour window).
+  const weekly={Max:5,Ultra:10}[plan], multiplier=weekly ? ` · ${weekly}×` : '';
   const text=payment || ended || status==='Subscription paused' || !plan ? status : plan+multiplier, state=`${status}${current?'':' · last known'}`;
   const action=payment?'Pay':ended?'Renew':'Billing';
   const title=`${plan ? plan+' · ' : ''}${state}${changed} · ${s.checked_at ? 'As of '+dateTime(s.checked_at) : 'Profile not verified'}${s.error ? ' · Profile refresh unavailable' : ''} · ${payment || ended ? action+' in' : 'Open'} Claude billing`;
@@ -1041,7 +1082,7 @@ function renderWatchContent(data) {
     const extra = {on: !!a.extra_usage?.enabled, label: 'Extra usage'+extraKnown, note: a.extra_usage && !a.extra_usage.enabled ? 'Extra usage off'+extraKnown : ''};
     // An account that is out can't use its other limits until then: they recede with the hero (L2).
     const muted = x => !!state.out && (x.remaining ?? (x.used == null ? null : 100 - x.used)) !== 0;
-    const limits = [five, fable].filter(x => x && x !== w).map(x => limitRow(x.label || (x === five ? '5-hour limit' : 'Weekly · Fable'), x, true, !stale, a.fresh_until, muted(x)))
+    const limits = [fable, five].filter(x => x && x !== w).map(x => limitRow(x.label || (x === five ? '5-hour limit' : 'Weekly · Fable'), x, true, !stale, a.fresh_until, muted(x)))
       .concat(windows.filter(x => x !== w && x !== five && x !== fable).map(x => limitRow(x.label || 'Usage window', x, true, !stale && x.kind === 'weekly_model', a.fresh_until, muted(x))));
     return `<article data-provider="claude" data-account-key="${esc(a.key || a.id)}" class="account-card claude-card${state.out?' is-out':''}${claudeRoutingState(a) === false && !gatewayLoading(data) ? ' is-off' : ''}">
       <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${subscriptionHtml(a)}${cardMenuButton('claude',a,name)}</div>
@@ -1063,7 +1104,7 @@ function availabilityLabel(account, gateway) {
   if (failed || !gateway.online || !Number.isFinite(checked) || Date.now()-checked>180000) return 'Status stale';
   if (account.access_state==='disable_unconfirmed') return 'Disable unconfirmed';
   if (account.disabled && account.access_reason) return account.access_reason;
-  const labels = {ready:'Ready to route', quota_exhausted:'Quota exhausted', rate_limited:'Temporary rate limit', provider_unavailable:'Provider temporarily unavailable', auth_required:'Sign in required', disabled:'Disabled', unknown:'Status unknown'};
+  const labels = {ready:'Ready to route', on_credits:'On credits', quota_exhausted:'Quota exhausted', rate_limited:'Temporary rate limit', provider_unavailable:'Provider temporarily unavailable', auth_required:'Sign in required', disabled:'Disabled', unknown:'Status unknown'};
   const a = account.availability || {};
   return (labels[a.state] || 'Status unknown') + (a.scope==='model' ? ' · model cooldown' : '');
 }
@@ -1630,7 +1671,7 @@ function reconcileAccess(gateway, previous=null, generation=null) {
     const session=signinView(a).session;
     if(session)handles.add(session.handle);
     const old=previous?.accounts?.find(other=>other.id===a.id);
-    const anotherReady=accounts.some(other=>other.id!==a.id && other.active && !other.disabled && other.availability?.state==='ready');
+    const anotherReady=accounts.some(other=>other.id!==a.id && !other.disabled && (other.availability?.state==='on_credits' || other.active && other.availability?.state==='ready'));
     if(routeConfirm.has(a.id) && (routeConfirm.get(a.id)===null || generation>routeConfirm.get(a.id)) &&
         (accessBlocked(gateway) || signinNeeded(a) || a.disabled ||
         anotherReady || previous && JSON.stringify(old)!==JSON.stringify(a)))routeConfirm.delete(a.id);
@@ -1725,7 +1766,7 @@ async function copySignin(id) {
 }
 async function saveAccountRouting(id, enabled, confirmed=false) {
   const a=accountFor(id);if(!a || accessBlocked(current.gateway) || signinNeeded(a) || routePending.has(id))return;
-  const others=current.gateway.accounts.some(b=>b.id!==id&&!b.disabled&&b.availability?.state==='ready');
+  const others=current.gateway.accounts.some(b=>b.id!==id&&!b.disabled&&['ready','on_credits'].includes(b.availability?.state));
   if(!enabled&&!confirmed&&!a.disabled&&!a.credit_spending?.paused&&!others) {confirmRouting(a);accessNextFocus=id+':keep';renderAccounts(current.gateway);return;}
   routeConfirm.delete(id);routeErrors.delete(id);accessFocus=id+':route';
   routePending.add(id);renderAccounts(current.gateway);
@@ -2372,7 +2413,7 @@ function hideHealth(focus=false) {
 // Sections grow in proportion to their account count, so every card on a line gets the same width (see .gateway in style.css).
 function sectionSize(section, count) { section.style.setProperty?.('--n',String(Math.max(1,count))); }
 function providerStatus(p, gateway) {
-  const checked=Date.parse(gateway.checked_at), ready=p.accounts.filter(a=>!a.disabled && a.availability?.state==='ready').length;
+  const checked=Date.parse(gateway.checked_at), ready=p.accounts.filter(a=>!a.disabled && ['ready','on_credits'].includes(a.availability?.state)).length;
   const [tone,text]=failed || gateway.online!==true || !Number.isFinite(checked) || Date.now()-checked>180000 ? ['warn','Status unavailable · checking']
     : ready===p.accounts.length ? ['ok','All accounts ready'] : !ready ? ['down','No accounts ready']
     : ['warn',ready===1 ? 'One account ready' : `${ready} of ${p.accounts.length} ready`];
@@ -2386,7 +2427,7 @@ function lastRequest(epoch) {
 // "Use for routing" on other providers turns the gateway's disabled flag off and on; turning off the last ready account asks first.
 const genericRoutePending=new Set(), genericRouteConfirm=new Set(), genericRouteErrors=new Map();
 let genericNextFocus='';
-const accountReady = a => !a.disabled && a.availability?.state==='ready';
+const accountReady = a => !a.disabled && ['ready','on_credits'].includes(a.availability?.state);
 function genericRoutingRow(p, a, gateway, attrs='') {
   if(typeof a.routing_enabled!=='boolean')return '';
   const id=p.id+':'+a.key, input=`generic-route-${p.id}-${a.key}`, pending=genericRoutePending.has(id), required=a.availability?.state==='auth_required';

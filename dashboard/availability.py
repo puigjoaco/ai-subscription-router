@@ -47,6 +47,17 @@ def classify(record, account, now=None):
     if quota and not positive and record.get('unavailable') and (until is None or until > now):
         return state('quota_exhausted', until)
     if fresh:
+        spent = [w for w in windows if w.get('remaining') == 0 or w.get('status') == 'rejected']
+        credits = account.get('usage_credits') or {}
+        spending = account.get('credit_spending') or {}
+        balance = credits.get('balance')
+        # An upstream quota refusal or an active cooldown outranks credit-backed availability.
+        if (not cooldowns and not (quota and record.get('unavailable'))
+                and any(usage_adapters.number(w.get('resets_at')) and w['resets_at'] > now for w in spent)
+                and spending.get('enabled') is True and not spending.get('paused')
+                and credits.get('limit_reached') is not True
+                and (credits.get('unlimited') is True or (usage_adapters.number(balance) and balance > 0))):
+            return state('on_credits')
         empty = [w for w in windows if w.get('remaining') == 0]
         if empty:
             resets = [w['resets_at'] for w in empty if isinstance(w.get('resets_at'), (float, int))
@@ -75,6 +86,6 @@ def pool_status(gateway, now=None):
     states = [a.get('availability', {}).get('state', 'unknown') for a in accounts]
     if gateway.get('online') is not True or checked is None or not -30 <= now-checked <= 180 or 'unknown' in states:
         return {'state': 'unknown', 'ready': None, 'total': len(accounts)}
-    ready = states.count('ready')
+    ready = sum(s in ('ready', 'on_credits') for s in states)
     return {'state': 'unavailable' if ready == 0 else 'reduced' if ready < len(accounts) else 'available',
             'ready': ready, 'total': len(accounts)}

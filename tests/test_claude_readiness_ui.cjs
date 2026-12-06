@@ -35,7 +35,11 @@ test('confirmed Claude tier and extra-usage off are visible without inventing a 
   const h=harness(), a=h.data.watch_accounts[0];
   a.plan='Ultra';a.subscription={subscription_status:'active',state:'ok',entitled:true,
     current:true,checked_at:a.checked_at,usage_multiplier:20};
-  assert.match(h.c.subscriptionHtml(a),/>Ultra · 20×<svg/);
+  assert.match(h.c.subscriptionHtml(a),/>Ultra · 10×<svg/);
+  assert.match(h.c.subscriptionHtml({...a,plan:"Max",subscription:{...a.subscription,usage_multiplier:5}}),/>Max · 5×<svg/);
+  // The plan sets it, also when the provider reports no tier multiplier.
+  assert.match(h.c.subscriptionHtml({...a,subscription:{...a.subscription,usage_multiplier:null}}),/>Ultra · 10×<svg/);
+  assert.match(h.c.subscriptionHtml({...a,plan:"Pro"}),/>Pro<svg/);
   a.extra_usage={enabled:false,used:0,currency:'USD',disabled_reason:'out_of_credits'};
   const extra=h.c.extraUsageHtml(a);
   assert.match(extra,/Extra usage<\/span><strong[^>]*>Off<\/strong>/);
@@ -44,7 +48,7 @@ test('confirmed Claude tier and extra-usage off are visible without inventing a 
   assert.equal(h.c.extraUsageHtml({...a,extra_usage:null}),'');
   assert.equal(h.c.extraUsageHtml({...a,extra_usage:{}}),'');
   a.extra_usage_checked_at=new FakeDate(clock-3600000).toISOString();
-  assert.match(h.c.extraUsageHtml(a),/Extra usage · last known/);
+  assert.match(h.c.extraUsageHtml(a),/class="reset-block last-known"><span title="Last known · [^"]*">Extra usage<\/span>/);
 });
 const faultCases=[
   ['gateway unavailable',a=>{a.runtime_available=false;},/One account ready/],
@@ -89,7 +93,7 @@ test('weekly-only is ready, renders only reported windows and normalizes cached 
   }
   h.render();const html=h.get('watch-grid').innerHTML;
   assert.match(h.get('claude-status').innerHTML,/All accounts ready/);
-  assert.match(html,/>Ultra<svg/);assert.match(html,/>Max<svg/);
+  assert.match(html,/>Ultra · 10×<svg/);assert.match(html,/>Max · 5×<svg/);
   assert.doesNotMatch(html,/5-hour|Weekly · Fable|Max \(20x\)|Max \(5x\)|Plan changed|Subscription ended/);
   assert.equal((html.match(/role="progressbar"/g)||[]).length,2);
   const a=h.data.watch_accounts[0];

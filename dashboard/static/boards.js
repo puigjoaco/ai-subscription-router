@@ -197,10 +197,15 @@ function invalidateNatural(){naturalEpoch++;for(const m of mounted.values())queu
 // Accounts never scroll or clip. In a capped box (a fixed height, or Auto on a line with one) cards too tall for it condense,
 // full → snug → compact; the line's condensed widgets share the first density at which all of them fit, so they read as one.
 // Each density is tried in place within one task, every Accounts widget at once, so the measure includes the rows cards
-// share (reserveCardRows) and nothing paints in between. The compact need, plus the Customize bar while customizing, is
-// the widget's live minimum. An Auto neighbour that cannot fit the fixed line even at Compact stays full and grows it.
+// share (reserveCardRows) and nothing paints in between. It leaves out the limit rows a card copies from a neighbour
+// (data-bare-limits): they are added once the densities are set, and only in boxes they fit. The compact need, plus the
+// Customize bar while customizing, is the widget's live minimum. An Auto neighbour that cannot fit the fixed line even at
+// Compact stays full and grows it.
 // A single card's header offset is needed for Auto packing, but not for its fixed minimum or presets.
 // A pass is skipped while no box, mode or content has changed since the last one.
+// Copies of a neighbour's limit rows (.reserved, reserveCardRows in app.js) come and go with each fit: not content, or
+// every fit would queue another.
+const contentChanged=records=>!records.every(r=>r.type==='childList'&&[...r.addedNodes,...r.removedNodes].every(n=>n.classList?.contains('reserved')));
 let fitQueued=false,fitDirty=true,fitKey='';
 function queueFit(){fitDirty=true;if(fitQueued)return;fitQueued=true;requestAnimationFrame(()=>{fitQueued=false;fitAccounts();});}
 function fitRows(w){const f=mounted.get(w.id)?.fit;return f?pixelRows(f.min):0;}
@@ -208,18 +213,23 @@ function fitAccounts(){
   if(!S.started||drag)return;
   const all=[...mounted.values()].filter(m=>accountFamily(m.w.type)),set=(m,d)=>{if(d)m.frame.dataset.density=d;else delete m.frame.dataset.density;};
   const ms=window.innerWidth>760?all.filter(m=>m.frame.isConnected&&!m.w.options.hideCards&&$('.account-card',m.body)):[];
-  for(const m of all)if(!ms.includes(m)){set(m,'');delete m.fit;}
+  for(const m of all)if(!ms.includes(m)){set(m,'');delete m.frame.dataset.bareLimits;delete m.fit;}
   const key=S.customizing+ms.map(m=>[m.w.id,m.frame.dataset.line,m.frame.className,m.body.clientWidth,m.body.clientHeight].join()).join('|');
   if(!ms.length||!fitDirty&&key===fitKey)return;fitDirty=false;fitKey=key;
   const reserve=()=>{app()?.levelSplitCards?.();app()?.reserveCardRows?.();},room=ms.map(m=>m.body.clientHeight),inset=ms.map(m=>S.customizing?m.frame.getBoundingClientRect().height-m.body.getBoundingClientRect().height:0);
-  const measure=d=>{for(const m of ms)set(m,d);reserve();for(const m of ms)Object.assign(m.body.style,{flex:'none',height:'auto'});const px=ms.map(m=>m.body.getBoundingClientRect().height);for(const m of ms)Object.assign(m.body.style,{flex:'',height:''});return px;};
+  const heights=()=>{for(const m of ms)Object.assign(m.body.style,{flex:'none',height:'auto'});const px=ms.map(m=>m.body.getBoundingClientRect().height);for(const m of ms)Object.assign(m.body.style,{flex:'',height:''});return px;};
+  const measure=d=>{for(const m of ms)set(m,d);reserve();return heights();};
+  for(const m of ms)m.frame.dataset.bareLimits='';
   const offsets=()=>ms.map(m=>m.w.type==='account-card'?(parseFloat($('.split-card',m.body)?.style.marginTop)||0):0);
   const full=measure(''),fullOffsets=offsets(),compact=measure('compact'),compactOffsets=offsets(),fits=(px,i)=>px[i]<=room[i]+.5,tight=new Map(),pick=ms.map(()=>'');
   const fixedBottom=new Map();for(const m of mounted.values())if(m.frame.classList.contains('fixed-height'))fixedBottom.set(m.frame.dataset.line,Math.max(fixedBottom.get(m.frame.dataset.line)??-Infinity,m.frame.getBoundingClientRect().bottom));
   const grows=ms.map((m,i)=>m.frame.classList.contains('mixed-auto')&&compact[i]+inset[i]>(fixedBottom.get(m.frame.dataset.line)??Infinity)-m.frame.getBoundingClientRect().top+.5);
   ms.forEach((m,i)=>{if(!grows[i]&&m.frame.matches('.fixed-height,.mixed-auto')&&!fits(full,i))tight.set(m.frame.dataset.line,[...(tight.get(m.frame.dataset.line)||[]),i]);});
   if(tight.size){const snug=measure('snug');for(const at of tight.values()){const d=at.every(i=>fits(snug,i))?'snug':'compact';for(const i of at)pick[i]=d;}}
-  ms.forEach((m,i)=>set(m,pick[i]));reserve();
+  ms.forEach((m,i)=>{set(m,pick[i]);delete m.frame.dataset.bareLimits;});reserve();
+  // Every capped box, one that grows its line included (packed for its bare height): copies stay only where they fit.
+  const capped=ms.map(m=>m.frame.matches('.fixed-height,.mixed-auto'));
+  if(capped.some(Boolean)){const px=heights(),bare=ms.filter((m,i)=>capped[i]&&!fits(px,i));for(const m of bare)m.frame.dataset.bareLimits='';if(bare.length)reserve();}
   let grew=false;ms.forEach((m,i)=>{const fit={min:Math.ceil(compact[i]+inset[i]-compactOffsets[i]),full:Math.ceil(full[i]+inset[i]-fullOffsets[i]),autoMin:Math.ceil((grows[i]?full[i]:compact[i])+inset[i])};if(fit.min!==m.fit?.min||fit.autoMin!==m.fit?.autoMin)grew=true;m.fit=fit;});
   if(grew)queuePack();
 }
@@ -322,7 +332,7 @@ function render(){
       m.size={width:0,height:0};m.observer=new ResizeObserver(entries=>{const next=entries[0].contentRect;if(Math.abs(next.width-m.size.width)>4||Math.abs(next.height-m.size.height)>4){m.size={width:next.width,height:next.height};if(mounted.get(w.id)===m&&resize?.w!==m.w&&!m.frame.__resizeSettle){renderWidget(m);queueNatural(m);}}});m.observer.observe(m.body);
       m.contentResizeObserver=new ResizeObserver(()=>queueNatural(m,true));
       const observeContent=()=>{m.contentResizeObserver.disconnect();for(const child of m.body.children)m.contentResizeObserver.observe(child);queueNatural(m);};
-      m.contentObserver=new MutationObserver(observeContent);m.contentObserver.observe(m.body,{childList:true,subtree:true,characterData:true});
+      m.contentObserver=new MutationObserver(records=>{if(contentChanged(records))observeContent();});m.contentObserver.observe(m.body,{childList:true,subtree:true,characterData:true});
     }
     m.w=w;m.frame.classList.toggle('edit',S.customizing);m.frame.classList.toggle('editing',S.overlay?.type==='settings'&&S.overlay.wid===w.id);m.frame.setAttribute('aria-label',name(w));
     const st=$('.w-strip',m.frame), markup=S.customizing?strip(w,b.widgets.indexOf(w),b.widgets.length):'';
