@@ -16,6 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('import_public_pr', ROOT / 'scripts/import-public-pr.py')
 importer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(importer)
+# A public copy ships the exporter already scrubbed: every replacement maps a value to itself,
+# so checks that need a private value to scrub or warn about cannot run there.
+needs_private_values = unittest.skipIf(
+    all(source == target for source, target in importer.exporter_module().REPLACEMENTS),
+    'public copy: exporter replacements are already scrubbed')
 
 
 def git(repo, *args, env=None):
@@ -104,6 +109,7 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assert_no_refs()
         self.assertEqual(git(self.private, 'rev-parse', 'HEAD'), self.base)
 
+    @needs_private_values
     def test_scrubbed_context_conflict_reports_file_and_retains_worktree(self):
         self.contribute('settings.txt', 'account=changed@example.org\nunchanged\n')
         code, output = self.invoke()
@@ -114,6 +120,7 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assertTrue(self.worktree.exists())
         self.assert_no_refs()
 
+    @needs_private_values
     def test_added_placeholder_is_warned_with_line_number(self):
         self.contribute('new.txt', 'first\n' + self.placeholder + '\n')
         code, output = self.invoke()
@@ -164,6 +171,7 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('image.bin (binary)', output)
 
+    @needs_private_values
     def test_added_line_beginning_with_plus_signs_is_still_scanned(self):
         self.contribute('new.txt', '++' + self.placeholder + '\n')
         code, output = self.invoke()
@@ -201,6 +209,7 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assertFalse(self.worktree.exists())
         self.assert_no_refs()
 
+    @needs_private_values
     def test_dry_run_conflict_also_cleans(self):
         self.contribute('settings.txt', 'account=conflict\n')
         before = git(self.private, 'worktree', 'list', '--porcelain')
