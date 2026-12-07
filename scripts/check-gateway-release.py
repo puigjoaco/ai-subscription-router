@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 # Newest first; 30 releases (~0.8 MB with notes) always include the latest stable one and stay under the size cap.
@@ -109,11 +111,27 @@ def check(path=STATE, *, now=None):
         return state['status'] == 'ok'
 
 
+def wait_for_network(limit=180, delay=15):
+    # A weekly timer that catches up after suspend can fire before Wi-Fi reconnects.
+    # Cached DNS can answer while offline, so probe a real connection, within one deadline.
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            socket.create_connection((urlsplit(API).hostname, 443), timeout=5).close()
+            return
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(delay, remaining))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state', type=Path, default=STATE)
     args = parser.parse_args()
     os.umask(0o077)
+    wait_for_network()
     try:
         ok = check(args.state)
     except (OSError, ValueError):

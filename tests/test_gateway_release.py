@@ -87,6 +87,31 @@ class ReleaseTests(unittest.TestCase):
                 self.assertFalse(release.check(self.path, now=self.now))
             self.assertEqual(json.loads(self.path.read_text())['latest_version'], '8.0.48')
 
+    def test_waits_for_a_real_connection_within_one_deadline_after_resume(self):
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        def offline(*args, **kwargs):
+            clock[0] += 5  # Each failed probe spends its whole timeout.
+            raise OSError('offline')
+        connection = Mock()
+        probes = Mock(side_effect=[OSError('offline'), OSError('offline'), connection])
+        with patch.object(release.socket, 'create_connection', probes), \
+                patch.object(release.time, 'sleep', side_effect=sleep), \
+                patch.object(release.time, 'monotonic', side_effect=lambda: clock[0]):
+            release.wait_for_network()
+        self.assertEqual(probes.call_args, unittest.mock.call(('api.github.com', 443), timeout=5))
+        connection.close.assert_called_once()
+        self.assertEqual(clock[0], 30)
+        clock[0] = 0.0
+        with patch.object(release.socket, 'create_connection', side_effect=offline), \
+                patch.object(release.time, 'sleep', side_effect=sleep), \
+                patch.object(release.time, 'monotonic', side_effect=lambda: clock[0]):
+            release.wait_for_network()
+        # Gives up at the deadline plus at most one probe timeout, well inside TimeoutStartSec=300.
+        self.assertLessEqual(clock[0], 185)
+        self.assertGreaterEqual(clock[0], 180)
+
     def test_one_normal_notice_per_version_survives_failure_outage_restart_and_upgrade(self):
         self.seed()
         store = ops.NoticeStore(self.root / 'notices.json', self.root)
