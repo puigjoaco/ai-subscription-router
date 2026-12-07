@@ -78,9 +78,18 @@ def save_attempt(state, now):
         temporary.unlink(missing_ok=True)
 
 
+def expiry_or_skip(credentials):
+    try:
+        return expires_at(credentials)
+    except FileNotFoundError:
+        print(f'Claude keepalive skipped: no local login ({credentials})')
+        return None
+
+
 def keepalive(credentials=CREDENTIALS, state=STATE):
     now = time.time()
-    if expires_at(credentials) > now + 300:
+    expiry = expiry_or_skip(credentials)
+    if expiry is None or expiry > now + 300:
         return 0
     state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     state.parent.chmod(0o700)
@@ -93,8 +102,8 @@ def keepalive(credentials=CREDENTIALS, state=STATE):
             print('Claude keepalive already running')
             return 0
         now = time.time()
-        previous_expiry = expires_at(credentials)
-        if previous_expiry > now + 300:
+        previous_expiry = expiry_or_skip(credentials)
+        if previous_expiry is None or previous_expiry > now + 300:
             return 0
         if state.exists():
             last = json.loads(state.read_text()).get('last_attempt_at')
@@ -121,7 +130,9 @@ def keepalive(credentials=CREDENTIALS, state=STATE):
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
             except subprocess.TimeoutExpired:
                 pass  # Renewal may have completed before the request timed out.
-        renewed_expiry = expires_at(credentials)
+        renewed_expiry = expiry_or_skip(credentials)
+        if renewed_expiry is None:
+            return 0
         if renewed_expiry > previous_expiry and renewed_expiry > time.time():
             subprocess.run(['systemctl', '--user', 'start', COLLECTOR], check=True, timeout=10,
                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -135,8 +146,11 @@ def keepalive(credentials=CREDENTIALS, state=STATE):
 def main():
     try:
         return keepalive()
-    except Exception:
-        print('Claude keepalive unexpected error')
+    except Exception as error:
+        detail = type(error).__name__
+        if isinstance(error, OSError) and error.filename is not None:
+            detail += f' ({error.filename})'
+        print(f'Claude keepalive unexpected error: {detail}')
         return 1
 
 

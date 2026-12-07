@@ -3,7 +3,9 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const source=fs.readFileSync(path.join(__dirname,'../dashboard/static/app.js'),'utf8');
 const node=()=>({dataset:{},style:{},options:[],classList:{toggle(){}},addEventListener(){}});
 const document={documentElement:{dataset:{}},body:{},activeElement:null,getElementById:node,querySelectorAll:()=>[],querySelector:()=>null};
-const c=vm.createContext({document,Date,JSON,Math,CSS:{escape:x=>x},localStorage:{getItem:()=>null}});
+// These fixture assertions use English decimal and grouping separators.
+const fixtureIntl=Object.assign(Object.create(Intl),{NumberFormat:class extends Intl.NumberFormat{constructor(locale,options){super(locale??'en-US',options);}}});
+const c=vm.createContext({document,Date,JSON,Math,Intl:fixtureIntl,CSS:{escape:x=>x},localStorage:{getItem:()=>null}});
 vm.runInContext(fs.readFileSync(path.join(__dirname,'../dashboard/static/billing.js'),'utf8'),c);
 vm.runInContext(source.slice(0,source.indexOf("window.addEventListener('hashchange'")),c);
 const now=Date.now()/1000, ago=s=>new Date((now-s)*1000).toISOString();

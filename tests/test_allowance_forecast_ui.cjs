@@ -6,7 +6,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../dashboard/static/app.js'), 'utf8');
 let clock = Date.parse('2026-11-01T12:00:00Z');
-class FakeDate extends Date { constructor(...args) { super(...(args.length ? args : [clock])); } static now() { return clock; } }
+// Forecast copy expectations use English dates, independently of the host locale.
+class FakeDate extends Date { constructor(...args) { super(...(args.length ? args : [clock])); } static now() { return clock; } toLocaleString(locale, options) { return super.toLocaleString(locale ?? 'en-US', options); } }
 const elements = new Map();
 const document = {documentElement: {dataset: {}}, body: {}, querySelector: () => null, querySelectorAll: () => [],
   getElementById(id) {

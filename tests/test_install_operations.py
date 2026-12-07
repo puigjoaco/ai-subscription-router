@@ -47,6 +47,31 @@ class InstallOperationsTests(unittest.TestCase):
         self.mock_provider_user = provider_user.start()
         self.addCleanup(provider_user.stop)
 
+    def test_nightly_timer_requires_executable_heavy_in_desktop_users_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            user = SimpleNamespace(pw_dir=directory)
+            heavy = Path(directory) / '.local/bin/heavy'
+            heavy.parent.mkdir(parents=True)
+            for mode in (None, 0o644, 0o755):
+                with self.subTest(mode=mode):
+                    if mode is not None:
+                        heavy.write_text('#!/bin/sh\nexit 0\n')
+                        heavy.chmod(mode)
+                    output = io.StringIO()
+                    with patch.object(installer, 'user_command') as command, redirect_stdout(output):
+                        installer.configure_nightly_tests(user)
+                        command.assert_not_called()
+                        installer.configure_nightly_tests(user, apply=True)
+                    command.assert_called_once_with(user, 'enable' if mode == 0o755 else 'disable',
+                                                    '--now', 'personal-codex-router-nightly-tests.timer')
+                    if mode != 0o755:
+                        self.assertIn(f'{heavy} is not executable', output.getvalue())
+            heavy.unlink()
+            heavy.symlink_to(Path(directory) / 'missing-target')
+            with patch.object(installer, 'user_command') as command, redirect_stdout(io.StringIO()):
+                installer.configure_nightly_tests(user, apply=True)
+            command.assert_called_once_with(user, 'disable', '--now', 'personal-codex-router-nightly-tests.timer')
+
     def test_disconnect_backup_directory_matches_dashboard_sandbox_and_is_private(self):
         # Invoke the original helper in an isolated path while all ownership writes are mocked.
         with tempfile.TemporaryDirectory() as directory:
@@ -420,7 +445,11 @@ class InstallOperationsTests(unittest.TestCase):
             config.write_text('{}')
             guard.write_text('Personal project previews IPv4')
             (root / 'backup.json').write_text(json.dumps({'snapshot': 'fixture'}))
-            user = SimpleNamespace(pw_uid=1234, pw_gid=1235)
+            user = SimpleNamespace(pw_uid=1234, pw_gid=1235, pw_dir=str(root))
+            heavy = root / '.local/bin/heavy'
+            heavy.parent.mkdir(parents=True)
+            heavy.write_text('#!/bin/sh\nexit 0\n')
+            heavy.chmod(0o755)
             ts = {'Self': {'UserID': 1}, 'Peer': {'personal': {
                 'UserID': 1, 'TailscaleIPs': ['100.64.0.11']}}}
             calls = Mock()

@@ -367,6 +367,18 @@ def user_command(user, *args):
                    '/usr/bin/systemctl', '--user', *args)
 
 
+def configure_nightly_tests(user, apply=False):
+    heavy = Path(user.pw_dir) / '.local/bin/heavy'
+    available = heavy.is_file() and os.access(heavy, os.X_OK)
+    if available:
+        print(f'Enable nightly source tests through {heavy}; retain 14 logs and notify only on failure.')
+    else:
+        print(f'Disable/stop nightly source tests: {heavy} is not executable.')
+    if apply:
+        user_command(user, 'enable' if available else 'disable', '--now',
+                     'personal-codex-router-nightly-tests.timer')
+
+
 def check_move_ready():
     state = command('systemctl', 'show', '-p', 'ActiveState', '--value', 'personal-codex-router-move.path')
     if state != 'active':
@@ -535,7 +547,7 @@ def main():
         print('Install and enable/start personal-codex-router-provider-status.timer (public HTTPS feeds every five minutes).')
         print('Enable daily verified raw usage retention (90 days, private usage-archive; permanent hourly history).')
         print('Enable weekly anonymous GitHub release checks; notices only, never auto-upgrade.')
-        print('Enable nightly source tests through heavy (systemd --user); retain 14 logs and notify only on failure.')
+        configure_nightly_tests(site_config.desktop(SITE_SETTINGS))
         print(f'Create dedicated system user {PROVIDER_STATUS_USER} (no home, no login).')
         print('The collector preserves /run/personal-codex-router-provider-status '
               '(0755) with a public status.json (0644); systemd manages the directory.')
@@ -660,7 +672,7 @@ def main():
         user_command(watch_user, 'disable', '--now', 'personal-codex-router-claude-b-usage.timer',
                      'personal-codex-router-claude-b-usage.service')
     user_command(watch_user, 'enable', '--now', 'personal-codex-router-claude-keepalive.timer')
-    user_command(watch_user, 'enable', '--now', 'personal-codex-router-nightly-tests.timer')
+    configure_nightly_tests(watch_user, apply=True)
     user_command(watch_user, 'enable', '--now', 'personal-codex-router-claude-redeemer.service')
     user_command(watch_user, 'restart', 'personal-codex-router-claude-redeemer.service')
     # Create the state directories before starting the dashboard's sandbox.

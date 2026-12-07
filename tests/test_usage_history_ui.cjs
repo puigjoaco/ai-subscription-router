@@ -4,7 +4,9 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const {install,context}=require('./helpers/board-widgets.cjs');
 const source=fs.readFileSync(require('node:path').join(__dirname,'../dashboard/static/app.js'),'utf8');
 const nodes=new Map(),document={documentElement:{dataset:{}},querySelectorAll:()=>[],querySelector:()=>null,getElementById(id){if(!nodes.has(id))nodes.set(id,{style:{},classList:{toggle(){}},addEventListener(){}});return nodes.get(id);}};
-const c=vm.createContext({document,Date,JSON,Math,Intl,localStorage:{getItem:()=>null}});
+// This fixture asserts English number strings; keep its locale independent of the host.
+const fixtureIntl=Object.assign(Object.create(Intl),{NumberFormat:class extends Intl.NumberFormat{constructor(locale,options){super(locale??'en-US',options);}}});
+const c=vm.createContext({document,Date,JSON,Math,Intl:fixtureIntl,localStorage:{getItem:()=>null}});
 vm.runInContext(source.slice(0,source.indexOf("window.addEventListener('hashchange'")),c);install(c);
 const row=(requests,total_tokens)=>({requests,total_tokens,failures:0,input_tokens:total_tokens,output_tokens:0,cached_tokens:0});
 const split=(r,read,rc,write,wc)=>({...r,cache_read_tokens:read,cache_read_requests:rc,cache_creation_tokens:write,cache_creation_requests:wc});

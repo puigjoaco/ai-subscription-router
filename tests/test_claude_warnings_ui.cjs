@@ -28,7 +28,7 @@ function harness(){
   assert.match(html,/Claude running low/);assert.match(html,/8% left/);
   // Narrow screens keep the countdown and the short limit name; the verb, clock and suffix can hide, the tooltip keeps the exact time.
   assert.match(html,/<span class="allowance-limit">5-hour<span class="limit-more"> limit<\/span><\/span>/);
-  assert.match(html,/<span class="allowance-verb">resets in <\/span><span title="resets in 2h 0m · [^"]+[AP]M">2h 0m<\/span><span class="allowance-clock"> · <time>/);
+  assert.match(html,/<span class="allowance-verb">resets in <\/span><span title="resets in 2h 0m · [^"]+">2h 0m<\/span><span class="allowance-clock"> · <time>[^<]+<\/time>/);
   assert.match(html,/id="claude-low-dismiss"/);assert.equal(h.get('banner-stack').hidden,false);
   h.data.gateway.claude_warnings.low.push(h.row('b','a@example.test','weekly_model',4));
   html=h.render();assert.match(html,/<li class="cont"><span class="allowance-account same"/);

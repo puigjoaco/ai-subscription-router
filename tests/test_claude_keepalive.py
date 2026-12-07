@@ -274,11 +274,41 @@ class ClaudeKeepaliveTests(unittest.TestCase):
             self.assertNotIn(token, public)
         self.assertEqual(self.credentials.read_bytes(), before)
 
-    def test_unexpected_errors_have_fixed_logs(self):
+    def test_missing_login_skips_without_state_or_dispatch(self):
+        self.credentials.unlink()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(self.invoke(), 0)
+        self.assertEqual(output.getvalue(),
+                         f'Claude keepalive skipped: no local login ({self.credentials})\n')
+        self.assertFalse(self.state.parent.exists())
+        self.run.assert_not_called()
+
+    def test_login_removed_during_lock_or_renewal_skips(self):
+        for removed_at in (2, 3):
+            with self.subTest(removed_at=removed_at):
+                self.state.unlink(missing_ok=True)
+                self.run.reset_mock()
+                output = io.StringIO()
+                results = [self.now - 1] * (removed_at - 1) + [
+                    FileNotFoundError(2, 'missing', str(self.credentials))]
+                with patch.object(keepalive, 'expires_at', side_effect=results), redirect_stdout(output):
+                    self.assertEqual(self.invoke(), 0)
+                self.assertEqual(output.getvalue(),
+                                 f'Claude keepalive skipped: no local login ({self.credentials})\n')
+                self.assertEqual(self.run.call_count, removed_at - 2)
+
+    def test_unexpected_errors_log_type_and_file_path_without_secret_message(self):
         output = io.StringIO()
         with patch.object(keepalive, 'keepalive', side_effect=OSError(self.access)), redirect_stdout(output):
             self.assertEqual(keepalive.main(), 1)
-        self.assertEqual(output.getvalue(), 'Claude keepalive unexpected error\n')
+        self.assertEqual(output.getvalue(), 'Claude keepalive unexpected error: OSError\n')
+        output = io.StringIO()
+        error = PermissionError(13, self.access, str(self.credentials))
+        with patch.object(keepalive, 'keepalive', side_effect=error), redirect_stdout(output):
+            self.assertEqual(keepalive.main(), 1)
+        self.assertEqual(output.getvalue(),
+                         f'Claude keepalive unexpected error: PermissionError ({self.credentials})\n')
 
 
 if __name__ == '__main__':
