@@ -94,9 +94,12 @@ Prerequisites: Kubuntu on x86_64 (Linux amd64) with systemd, Python 3.11+, and N
    base_url = "http://127.0.0.1:8317/v1"
    wire_api = "responses"
    supports_websockets = true
+   supports_standalone_web_search = true
    requires_openai_auth = true
    experimental_bearer_token = "<gateway-client-key>"
    ```
+
+   `supports_standalone_web_search = true` gives Codex its web search: current models search through the provider's `/alpha/search` route, which the gateway serves, and Codex offers that tool only to the built-in OpenAI provider or to a provider that declares it. Without the line, Codex answers that it has no web search tool.
 
    Select a model returned by the gateway. Optional retries from the working setup are `request_max_retries = 8` and `stream_max_retries = 8` within the provider table. WebSocket transport also needs gateway account metadata; follow [Codex WebSockets](docs/codex-websockets.md) before enabling that transport on accounts.
 
@@ -107,6 +110,14 @@ Prerequisites: Kubuntu on x86_64 (Linux amd64) with systemd, Python 3.11+, and N
    Check: launch a short Claude conversation through the script and find its request and Claude account in the dashboard's requests list.
 
 9. **Connect T3 Code.** Configure provider instances through T3 settings, preserving other instances. The settings live at `~/.t3/userdata/settings.json` under `providerInstances`: the `codex` instance's `config.homePath` must name the Codex home from step 7; `config.binaryPath` selects the Codex executable and `config.launchArgs` holds its arguments. The `claudeAgent` instance needs environment rows for `ANTHROPIC_BASE_URL=http://127.0.0.1:8317`, `ANTHROPIC_AUTH_TOKEN=<gateway-client-key>` marked sensitive, `ENABLE_TOOL_SEARCH=true`, `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=1`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, and `NO_PROXY=127.0.0.1,localhost`. Clear conflicting direct-provider auth/backend variables as the [Claude launcher](scripts/claude-gateway.py) does.
+
+   T3's `codex` instance can define the same provider in `config.launchArgs` instead of `config.toml`. The launch arguments of the working setup, with a `T3_ROUTER_API_KEY=<gateway-client-key>` environment row marked sensitive:
+
+   ```text
+   -c 'model_provider="personal_codex_gateway"' -c 'model_providers.personal_codex_gateway={name="Router IA local",base_url="http://127.0.0.1:8317/v1",wire_api="responses",env_key="T3_ROUTER_API_KEY",requires_openai_auth=true,supports_websockets=false,supports_standalone_web_search=true}'
+   ```
+
+   Keep `supports_standalone_web_search=true` wherever the provider is defined; step 7 explains why. Check it by asking a new T3 Codex conversation to search the web: the gateway log shows `POST /v1/alpha/search`.
 
    Use a stable CLI entry point that T3 recognizes, rather than a path into one version's installation directory. The [T3 provider guide](docs/t3-router-providers.md) covers native updates, preserving an existing Codex instance, and connecting T3's managed Antigravity agent through the gateway with its existing subscription accounts.
 
