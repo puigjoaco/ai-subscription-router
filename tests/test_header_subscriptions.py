@@ -84,6 +84,45 @@ class HeaderTests(unittest.TestCase):
         self.assertNotIn('auth_state', self.cache.cached(self.row))
         self.assertEqual(self.cache.fetch(self.row, self.call)['status'], 'ok')
 
+    def test_a_401_while_the_gateway_renews_an_expired_token_is_not_a_sign_out(self):
+        # A laptop wakes with an expired token and no network; the gateway retries minutes later.
+        waking = dict(self.row, status='error', unavailable=True, status_message='token expired',
+                      last_refresh=usage.stamp(self.now - 40000))
+        failed = self.cache.fetch(waking, Mock(return_value=dict(status_code=401)))
+        self.assertEqual((failed['status'], failed['error']), ('error', 'usage_unavailable'))
+        self.assertNotIn('auth_state', failed)
+        self.now += 20
+        self.assertEqual(self.cache.fetch(waking, self.call)['status'], 'error')
+        self.call.assert_not_called()  # nothing was renewed: still backing off
+        self.now += 20
+        view = self.cache.fetch(dict(self.row, last_refresh=usage.stamp(self.now - 5)), self.call)
+        self.call.assert_called_once()  # the renewal makes a read due inside the backoff
+        self.assertEqual(view['status'], 'ok')
+
+    def test_a_401_with_a_rejected_sign_in_still_needs_sign_in(self):
+        for message in ('unauthorized', 'unauthorized (refresh token invalid)', 'invalid grant (retrying)'):
+            with self.subTest(message=message):
+                cache = usage.UsageCache(clock=lambda: 0, wall_clock=lambda: NOW, jitter=lambda: 0)
+                row = dict(self.row, status='error', unavailable=True, status_message=message)
+                self.assertEqual(cache.fetch(row, Mock(return_value=dict(status_code=401)))['auth_state'],
+                                 'sign_in_required')
+
+    def test_a_renewal_makes_one_read_due_after_a_failed_read(self):
+        rejected = Mock(return_value=dict(status_code=401))
+        self.cache.fetch(self.row, rejected)
+        self.now += 30
+        renewed = dict(self.row, last_refresh=usage.stamp(self.now - 5))
+        self.assertEqual(self.cache.fetch(renewed, rejected)['auth_state'], 'sign_in_required')
+        self.cache.fetch(renewed, rejected)
+        self.assertEqual(rejected.call_count, 2)  # the same renewal does not bypass the backoff twice
+
+    def test_a_renewal_does_not_shorten_the_backoff_of_other_failures(self):
+        down = Mock(return_value=dict(status_code=503))
+        self.cache.fetch(self.row, down)
+        self.now += 30
+        self.cache.fetch(dict(self.row, last_refresh=usage.stamp(self.now - 5)), down)
+        down.assert_called_once()
+
     def test_weekly_only_headers_replace_old_five_hour_and_feed_routing_and_t3(self):
         self.cache.fetch(self.row, self.call)
         self.now += 60

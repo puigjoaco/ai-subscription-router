@@ -158,6 +158,12 @@ def model_blocks_only(file, now):
             and (epoch(file.get('next_retry_after')) or 0) <= now)
 
 
+def renewal_pending(file):
+    # The gateway says this while it retries renewing an expired token, as after waking
+    # before the network is back. The sign-in is intact, so a 401 then is not a sign-out.
+    return str(file.get('status_message') or '').strip().lower() == 'token expired'
+
+
 def cooled_down(file, now):
     return (not file.get('disabled') and file.get('status') != 'disabled' and
             (file.get('unavailable') is True or file.get('status') in ('error', 'unavailable')
@@ -775,9 +781,13 @@ class UsageCache:
             reset_due = (file['type'] in ('claude', 'codex') and entry['binding'] == binding and not entry['failures']
                          and bool(passed_resets(entry['view'].get('windows', []),
                                                 entry.get('read_at'), self.wall_clock())))
+            # A token renewed after a read that was refused replaced the one that read used.
+            refused_at = epoch(entry['view'].get('attempted_at')) if entry.get('refused') else None
+            renewed = (entry['binding'] == binding and refused_at is not None
+                       and (epoch(file.get('last_refresh')) or 0) > refused_at)
             if entry['inflight'] or (not manual and (
                     self.clock() < max(entry['provider_due'], entry.get('scheduled_retry_due', 0))
-                    or self.clock() < entry['due'] and not reset_due)):
+                    or self.clock() < entry['due'] and not (reset_due or renewed))):
                 return copy.deepcopy(entry['view']) if entry['binding'] == binding else empty
             view = copy.deepcopy(entry['view']) if entry['binding'] == binding else empty
             self.pending.discard(key)
@@ -787,14 +797,16 @@ class UsageCache:
         provider_wait = 0
         success = False
         rate_limited = False
+        refused = False
         try:
             response = call('/api-call', request_body if request_body is not None else request(file))
             status = response.get('status_code')
             rate_limited = status == 429
+            refused = status == 401
             if status == 429 or (type(status) is int and 500 <= status <= 599):
                 provider_wait = retry_after(response.get('header'), self.wall_clock())
                 wait = provider_wait
-            if status == 401:
+            if status == 401 and not renewal_pending(file):
                 view['auth_state'] = 'sign_in_required'
             if status != 200:
                 raise ValueError('http')
@@ -865,7 +877,7 @@ class UsageCache:
                             latest[measured_field] = view[measured_field]
                     view = latest
                 view, _ = self._headers(file, view, normalize)
-                entry.update(view=view, inflight=False,
+                entry.update(view=view, inflight=False, refused=refused,
                              provider_due=max(entry['provider_due'], self.clock() + provider_wait),
                              scheduled_retry_due=self.clock() + 3600 if rate_limited else 0,
                              due=self.clock() + max(scheduled, local_backoff, retry_wait))
