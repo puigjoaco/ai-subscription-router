@@ -20,8 +20,6 @@ PATHS = {
     **{key: ((key,), ('routing', 'retry', key)) for key in RETRY},
     **{key: ((key,), ('routing', 'cooldown', key)) for key in COOLDOWN},
     'force-model-prefix': (('force-model-prefix',), ('routing', 'force-model-prefix')),
-    'antigravity-credits': (('quota-exceeded', 'antigravity-credits'),
-        ('oauth', 'providers', 'antigravity', 'antigravity-credits')),
     **{key: (('routing', key), ('routing', key)) for key in AFFINITY},
 }
 MISSING = object()
@@ -261,6 +259,45 @@ def remove_server_id(original):
     return candidate
 
 
+def set_model_catalogs(original, sources):
+    """Point models.<key> at each source, keeping other bytes; add the models block if absent."""
+    text = original.decode()
+    expected = yaml.safe_load(text)
+    tree = yaml.compose(text)
+    if not isinstance(tree, yaml.MappingNode) or tree.flow_style:
+        raise ValueError('Expected a block configuration mapping')
+    models = _mapping_child(tree, 'models')
+    edits = []
+    if models is None:
+        block = 'models:\n' + ''.join(f'  {key}: {json.dumps(value)}\n' for key, value in sources.items())
+        edits.append((len(text), len(text), ('' if text.endswith('\n') else '\n') + block))
+        expected['models'] = dict(sources)
+    else:
+        if not isinstance(models, yaml.MappingNode) or models.flow_style or not models.value:
+            raise ValueError('Expected a nonempty models block mapping')
+        first = models.value[0][0].start_mark
+        for key, value in sources.items():
+            scalar = _mapping_child(models, key)
+            if scalar is None:
+                start = first.index - first.column
+                edits.append((start, start, ' ' * first.column + f'{key}: {json.dumps(value)}\n'))
+            elif not isinstance(scalar, yaml.ScalarNode) or scalar.style in ('|', '>'):
+                raise ValueError('Expected a plain scalar setting: models.' + key)
+            else:
+                same = scalar.start_mark.index == scalar.end_mark.index
+                edits.append((scalar.start_mark.index, scalar.end_mark.index, ' ' * same + json.dumps(value)))
+            expected['models'][key] = value
+    for start, stop, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[stop:]
+    try:
+        actual = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise ValueError('Unexpected configuration change') from None
+    if actual != expected:
+        raise ValueError('Unexpected configuration change')
+    return text.encode()
+
+
 def write_same_inode(path, candidate, original):
     """Keep the gateway's watched inode and refuse a changed preparation input."""
     with path.open('r+b') as stream:
@@ -291,9 +328,6 @@ def isolated_policy(config):
     quota = copy.deepcopy(config.get('quota-exceeded', {}))
     if not isinstance(quota, dict):
         raise ValueError('Expected a quota-exceeded mapping')
-    credits = get(config, 'antigravity-credits', None)
-    if credits is not None:
-        quota['antigravity-credits'] = credits
     if quota or 'quota-exceeded' in config:
         result['quota-exceeded'] = quota
     return result

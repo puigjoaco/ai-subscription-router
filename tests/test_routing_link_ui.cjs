@@ -180,7 +180,7 @@ async function saving(){
   assert.equal(sent.length,0);
   assert.equal(vm.runInContext("claudeRouteConfirm.has('c'.repeat(64))",context),true);
   await context.saveClaudeAccountRouting('claude',false,true);
-  assert.deepEqual(sent.at(-1),['/api/claude/accounts/routing',{account_id:'c'.repeat(64),enabled:false,confirmed:true}]);
+  assert.deepEqual(sent.at(-1),['/api/claude/accounts/routing',{account_id:'c'.repeat(64),enabled:false,confirmed:true,drain:false}]);
   assert.equal(vm.runInContext("claudeRouteConfirm.has('c'.repeat(64))",context),false);
   assert.equal(context.fixture.watch_accounts[0].routing_enabled,false);
   context.accountRequest=async()=>{throw Error('last_ready');};

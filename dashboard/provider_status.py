@@ -20,7 +20,7 @@ PROVIDERS = {
     'codex': 'openai', 'codex-api-key': 'openai',
     'claude': 'anthropic', 'claude-api-key': 'anthropic',
     'xai': 'xai', 'xai-api-key': 'xai',
-    'gemini-api-key': 'google', 'antigravity': 'google',
+    'gemini-api-key': 'google',
     'kimi': 'moonshot', 'kimi-ai': 'moonshot', 'devin': 'devin',
 }
 

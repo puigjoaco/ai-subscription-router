@@ -60,7 +60,7 @@ DB = Path('/var/lib/personal-codex-router/usage.sqlite3')
 PREFERENCE = Path('/var/lib/personal-codex-router-routing/status.json')
 # Builds where a TTL change was verified to replace the selector and release every pin; separate from
 # sign-in's TESTED_GATEWAYS, whose check never touches affinity. See docs/move-conversations-2026-10-17.md.
-MOVE_TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12')
+MOVE_TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21')
 MOVE_REQUEST_DIR = Path('/run/personal-codex-router-move-request')
 MOVE_RESULT = Path('/run/personal-codex-router-move/result.json')
 MOVE_HELPER = Path('/opt/personal-codex-router/move-conversations.py')
@@ -289,6 +289,43 @@ def watch_account(path, account_id, account_label, resets_enabled, now=None, *, 
              'provider_retry_at': timestamp(raw.get('provider_retry_at')), 'windows': windows,
              'extra_usage': extra if resets_enabled else None,
              'resets': claude_reset_view(raw.get('resets'), now) if resets_enabled and not usage_only else None}
+
+
+ANTIGRAVITY_ERRORS = ('not_signed_in', 'cli_missing', 'cli_outdated', 'cli_timeout', 'cli_error', 'parse', 'no_usage_data')
+
+
+def antigravity_group():
+    """T3's Antigravity limits from collect-antigravity-usage.py; never a gateway account."""
+    try:
+        raw = json.loads(CLAUDE_USAGE.with_name('antigravity.json').read_text())
+    except (OSError, ValueError, UnicodeError):
+        return None
+    raw = raw if isinstance(raw, dict) else {}
+    measured = timestamp(raw.get('measured_at'))
+    windows = []
+    for row in raw.get('windows') if isinstance(raw.get('windows'), list) else []:
+        if (not isinstance(row, dict) or row.get('window') not in ('5h', 'weekly') or not finite(row.get('used'))
+                or not isinstance(row.get('group'), str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 .,&()+/-]{0,63}', row['group'])):
+            continue
+        used, five = min(100, max(0, row['used'])), row['window'] == '5h'
+        windows.append({'kind': 'five_hour' if five else 'seven_day', 'slot': row['group'] + ':' + row['window'],
+                        'label': row['group'] + (' · 5-hour' if five else ' · Weekly'), 'used': used, 'used_pct': used,
+                        'remaining': 100 - used, 'seconds': 18000 if five else 604800, 'measured_at': measured,
+                        'resets_at': row['resets_at'] if finite(row.get('resets_at')) and row['resets_at'] > 0 else None})
+    error = raw.get('error') if raw.get('error') in ANTIGRAVITY_ERRORS else None
+    # The collector reads every ten minutes; allow one late run before a reading counts as stale.
+    fresh = (dt.datetime.fromisoformat(measured) + dt.timedelta(minutes=25)).isoformat() if measured else None
+    # auth_index matches the request rows collect-usage.py imports from collect-antigravity-usage.py.
+    account = {'key': 'antigravity', 'auth_index': 'antigravity', 'provider': 'antigravity', 'label': 'T3 Code', 'watch_only': True,
+               'windows': windows, 'usage_checked_at': measured, 'fresh_until': fresh, 'error': error,
+               'usage_status': 'error' if error or raw.get('status') != 'ok' else 'ok', 'disabled': False,
+               'active': not error and bool(windows), 'availability': {'state': 'unknown', 'scope': 'account'}}
+    return {'id': 'antigravity', 'name': 'Antigravity', 'accent': 'gemini', 'features': [], 'routable': False,
+            'watch_only': True, 'accounts': [account]}
+
+
+def provider_groups(gateway, watched, *args):
+    return providers.groups(gateway, watched, *args) + [group for group in (antigravity_group(),) if group]
 
 
 def billing_records():
@@ -728,11 +765,13 @@ def claude_routing_projection(files, checked_at):
         verified = claude_routing_records(lambda _: {'files': files})
     except routing_policy.Hold:
         verified = {}
+    draining = routing_policy.drains()
     return [dict({k: f.get(k) for k in ('name', 'auth_index', 'email', 'priority', 'disabled', 'status')},
                  key=f.get('name'), provider='claude', priority_checked_at=checked_at,
                  routing_id=account_access.claude_routing_id(f) if f.get('email') in verified else None,
                  routing_enabled=(f.get('disabled') is not True and f.get('status') != 'disabled')
                                  if f.get('email') in verified else None,
+                 routing_draining=f.get('email') in draining and f.get('disabled') is not True,
                  runtime_available=routing_policy.claude_runtime_available(f))
             for f in files if f.get('type') == 'claude' and not api_keys.is_api_key_row(f)]
 
@@ -932,13 +971,13 @@ class GatewayState:
         if len(matches) != 1:
             raise usage_adapters.RefreshError('unknown_account', 404)
         file = matches[0]
-        if provider not in ('codex', 'claude', 'xai', 'antigravity'):
+        if provider not in ('codex', 'claude', 'xai'):
             raise usage_adapters.RefreshError('unsupported', 400)
         watched = watch_accounts() if provider == 'claude' else []
         watch = usage_adapters.matched_claude_watch(file, [f for f in files if f.get('type') == 'claude'], watched)
         profile_updated = False
         billing_plan = None
-        if provider in ('claude', 'antigravity'):
+        if provider == 'claude':
             previous = self.profiles.view(file).get('checked_at')
             # The watch's Retry-After belongs to a different endpoint and token; the profile keeps its own.
             profile = self.profiles.fetch(file, call, self.usage_cache, manual=not after_reset, force=after_reset) or {}
@@ -955,7 +994,7 @@ class GatewayState:
                 account = self.usage_cache.fetch(file, call, manual=not after_reset, force=after_reset,
                                                 provider_retry_at=(watch or {}).get('provider_retry_at'))
             except usage_adapters.RefreshError as error:
-                if provider in ('claude', 'antigravity') and error.status == 429:
+                if provider == 'claude' and error.status == 429:
                     usage_at = self.usage_cache.available(file, (watch or {}).get('provider_retry_at'))['available_at']
                     profile_at = self.profiles.cache.available(file)['available_at']
                     error.retry_at = min(usage_at, profile_at) if usage_at and profile_at else None
@@ -1179,7 +1218,8 @@ class GatewayState:
         threading.Thread(target=self.signin_changed, args=(account_id,), daemon=True).start()
         return {'enabled': enabled}
 
-    def set_claude_routing_enabled(self, account_id, enabled, confirmed=False, deadline=None):
+    def set_claude_routing_enabled(self, account_id, enabled, confirmed=False, deadline=None, drain=False):
+        """drain turns an account off for new sessions only; the controller disables it once idle."""
         deadline = deadline or RequestDeadline()
         call = deadline.wrap(api)
         with deadline.lock(self.lifecycle_lock):
@@ -1198,6 +1238,8 @@ class GatewayState:
                 current = rows.get(record['email'])
                 if not current or account_access.claude_routing_id(current) != account_id:
                     raise signin.AccessError('account_changed')
+                draining = routing_policy.drains()
+                drain = drain and not enabled and current.get('disabled') is not True
                 if not enabled and current.get('disabled') is not True and not confirmed:
                     now = time.time()
                     with deadline.lock(self.lock):
@@ -1206,7 +1248,8 @@ class GatewayState:
                                             # The target's quota does not establish whether
                                             # the other credential remains routable.
                                             'claude_accounts': usage_adapters.bind_claude_usage(
-                                                [dict(r, disabled=True) if r is current else r for r in rows.values()],
+                                                [dict(r, disabled=True) if r is current or r['email'] in draining else r
+                                                 for r in rows.values()],
                                                 cached_usage)},
                                 'watch_accounts': watched if watched is not None else watch_accounts()}
                     try:
@@ -1221,12 +1264,23 @@ class GatewayState:
                         or current.get('email') != record.get('email')
                         or account_access.claude_routing_id(current) != account_id):
                     raise signin.AccessError('account_changed')
-                call('/auth-files/status', {'name': current['name'], 'auth_index': current['auth_index'],
-                                           'disabled': not enabled}, method='PATCH')
+                expected = {'disabled': not enabled and not drain}
+                if drain or current.get('priority') == routing_policy.DRAIN:
+                    # Draining sits below every account; ending a drain returns it to neutral.
+                    expected['priority'] = routing_policy.DRAIN if drain else 0
+                    call('/auth-files/fields', {'name': current['name'], 'priority': expected['priority']}, method='PATCH')
+                if not drain:
+                    call('/auth-files/status', {'name': current['name'], 'auth_index': current['auth_index'],
+                                               'disabled': not enabled}, method='PATCH')
+                if drain:
+                    draining[record['email']] = time.time()
+                else:
+                    draining.pop(record['email'], None)
+                routing_policy.write_json(routing_policy.state_path('claude') / 'draining.json', draining)
                 actual_rows = claude_routing_records(call)
                 actual = actual_rows.get(record['email'])
                 if (not actual or account_access.claude_routing_id(actual) != account_id
-                        or not account_access.runtime_matches(actual, {'disabled': not enabled})):
+                        or not account_access.runtime_matches(actual, expected)):
                     raise routing_policy.Hold('Account status readback did not match')
                 # Publish the confirmed readback without waiting for the quota poll.
                 projected = claude_routing_projection(list(actual_rows.values()), utcnow())
@@ -1235,7 +1289,7 @@ class GatewayState:
                     self.data['claude_accounts'] = projected
         if (routing_policy.state_path('claude') / 'selection.json').exists():
             threading.Thread(target=self.claude_routing_changed, daemon=True).start()
-        return {'enabled': enabled}
+        return {'enabled': enabled, 'draining': True} if drain else {'enabled': enabled}
 
     def claude_routing_changed(self):
         try:
@@ -1325,12 +1379,12 @@ class GatewayState:
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 # Profile owns a separate endpoint budget and is read even if usage cools down.
                 list(pool.map(lambda f: self.profiles.fetch(f, api, self.usage_cache),
-                              [f for f in all_files if f.get('type') in ('claude', 'antigravity')]))
+                              [f for f in all_files if f.get('type') == 'claude']))
                 accounts = list(pool.map(lambda f: fetch_account(f, self.resets, cache=self.usage_cache, credit_spending=self.credit_spending), files))
                 # Share the gateway poll's workers; refresh/browser requests obey the same budget.
                 usage_accounts = list(pool.map(lambda f: self.usage_cache.fetch(
                                                    f, api, runtime_rows=claude_accounts, watched=watched),
-                                               [f for f in all_files if f.get('type') in ('claude', 'xai', 'antigravity')]))
+                                               [f for f in all_files if f.get('type') in ('claude', 'xai')]))
             for file in all_files:
                 if file.get('type') in ('claude', 'codex'):
                     watch = usage_adapters.matched_claude_watch(file, claude_accounts, watched) if file['type'] == 'claude' else None
@@ -1374,7 +1428,7 @@ class GatewayState:
                 # A completed manual read may have published while this poll
                 # was reading other credentials. Always bind the newest cache.
                 usage_accounts = [self.usage_cache.cached(f) or a for f, a in zip(
-                    [f for f in all_files if f.get('type') in ('claude', 'xai', 'antigravity')], usage_accounts)]
+                    [f for f in all_files if f.get('type') in ('claude', 'xai')], usage_accounts)]
                 usage_adapters.bind_claude_usage(claude_accounts, usage_accounts)
                 # Only positive evidence turns moves off; a failed read keeps the last answer.
                 available = (paths and move_tested(config) if config_error is None else
@@ -1452,9 +1506,6 @@ class GatewayState:
         result['routing_linked'] = routing_policy.routing_linked()
         result['codex_account_count'] = len(result['accounts'])
         records = billing_records()
-        result['provider_profiles'] = [dict(provider=file['type'], key=file['name'],
-            auth_index=file['auth_index'], **self.profiles.view(file))
-            for file in result.get('inventory', []) if file.get('type') == 'antigravity']
         for account in result.get('claude_accounts', []):
             file = dict(account, type='claude', name=account.get('key', account.get('name')))
             account['subscription'] = self.profiles.view(file)
@@ -1476,7 +1527,7 @@ class GatewayState:
                      if file.get('type') == 'claude' else None)
             result['usage_refresh'].setdefault(file.get('type'), {})[file.get('auth_index')] = self.usage_cache.available(
                 file, (watch or {}).get('provider_retry_at'))
-            if file.get('type') in ('claude', 'antigravity'):
+            if file.get('type') == 'claude':
                 info = result['usage_refresh'][file['type']][file['auth_index']]
                 profile_at = self.profiles.cache.available(file)['available_at']
                 info['usage_available_at'] = info['available_at']
@@ -2128,7 +2179,7 @@ class Handler(BaseHTTPRequestHandler):
                              for a in watched) == 1
                 runtime = matches[0] if len(matches) == 1 and unique else {}
                 account.update(key=runtime.get('key'), routing_id=runtime.get('routing_id'),
-                               routing_enabled=runtime.get('routing_enabled'),
+                               routing_enabled=runtime.get('routing_enabled'), routing_draining=runtime.get('routing_draining'),
                                runtime_available=routing_policy.claude_runtime_available(runtime) if runtime else None)
             usage = usage_summary(start, DB, self.server.state.fast_modes, gateway)
             data = {'generated_at': utcnow(), 'gateway': gateway,
@@ -2137,7 +2188,7 @@ class Handler(BaseHTTPRequestHandler):
                     'read_only': self.headers.get('X-Router-Read-Only') == '1',
                     'access_transport': 'tailscale' if self.headers.get('X-Router-Transport') == 'tailscale' else 'local',
                     'health': health(gateway, watched=watched), 'notifications': self.server.state.notices.view(),
-                    'usage': usage, 'providers': providers.groups(gateway, watched, usage, billing_records()),
+                    'usage': usage, 'providers': provider_groups(gateway, watched, usage, billing_records()),
                     'add_providers': [dict(row, kind='oauth') for row in account_add.catalog(gateway.get('gateway_version'))] + api_keys.catalog(gateway.get('gateway_version')),
                     'gateway_compat': account_add.gateway_compat(gateway.get('gateway_version')), 'machine': socket.gethostname()}
             forecasts = getattr(self.server.state, 'forecasts', None)
@@ -2270,7 +2321,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError()
                 data = validate_layout(json.loads(self.read_body(size, deadline)))
                 gateway = self.server.state.snapshot()
-                groups = providers.groups(gateway, watch_accounts())
+                groups = provider_groups(gateway, watch_accounts())
                 layout = save_layout(LAYOUT, data, deadline, groups)
                 return self.send(200, json.dumps({'layout': layout}).encode())
             except LayoutConflict as error:
@@ -2368,13 +2419,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < size <= 1024 or self.headers.get('Content-Type') != 'application/json':
                     raise ValueError()
                 data = json.loads(self.read_body(size, deadline))
-                if (not isinstance(data, dict) or set(data) != {'account_id', 'enabled', 'confirmed'}
+                if (not isinstance(data, dict) or set(data) - {'drain'} != {'account_id', 'enabled', 'confirmed'}
                         or not isinstance(data['account_id'], str)
                         or not re.fullmatch(r'[a-f0-9]{64}', data['account_id'])
-                        or type(data['enabled']) is not bool or type(data['confirmed']) is not bool):
+                        or type(data['enabled']) is not bool or type(data['confirmed']) is not bool
+                        or type(data.get('drain', False)) is not bool):
                     raise ValueError()
                 result = self.server.state.set_claude_routing_enabled(
-                    data['account_id'], data['enabled'], data['confirmed'], deadline=deadline)
+                    data['account_id'], data['enabled'], data['confirmed'], deadline=deadline, drain=data.get('drain', False))
                 deadline.timeout(LOCK_WAIT_SECONDS)
                 return self.send(200, json.dumps(result).encode())
             except signin.AccessError as error:
@@ -2607,7 +2659,7 @@ def main():
                     pass
                 try:
                     watched = watch_accounts()
-                    state.forecasts.decorate(gateway, watched, providers.groups(gateway, watched))
+                    state.forecasts.decorate(gateway, watched, provider_groups(gateway, watched))
                 except Exception:
                     pass  # Local forecast history must not interrupt other observers.
             time.sleep(10)

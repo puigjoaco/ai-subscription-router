@@ -121,7 +121,7 @@ function receive(previous, data, now) {
 }
 
 function providerName(id) {
-    return {codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity', gemini: 'Gemini',
+    return {codex: 'Codex', claude: 'Claude', gemini: 'Gemini',
         openai: 'OpenAI', anthropic: 'Claude', xai: 'Grok'}[id] || id || 'Router';
 }
 

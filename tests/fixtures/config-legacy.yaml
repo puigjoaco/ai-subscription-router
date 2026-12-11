@@ -1,12 +1,12 @@
 host: 127.0.0.1
-port: 53135
-auth-dir: /tmp/router-config-fixture-_rlndy6t/auth
+port: 58383
+auth-dir: /tmp/router-config-fixture-98tki4uu/auth
 api-keys:
 - dummy-fixture-client-key
-proxy-url: http://127.0.0.1:56637
+proxy-url: http://127.0.0.1:57627
 remote-management:
   allow-remote: false
-  secret-key: $2b$12$kNSacZKjHH.cMVJ0MyU1OOaLjGeZV3QVS5dTzbYt3OphdZIVGQ7bK
+  secret-key: $2b$12$uuttRvCPkiHAV1C1CH/Q..ffOy3T.pLIt2gIoo//9buux8RwU/xni
   disable-control-panel: true
   disable-auto-update-panel: true
 usage-statistics-enabled: false
@@ -31,4 +31,3 @@ routing:
 quota-exceeded:
   switch-project: true
   switch-preview-model: true
-  antigravity-credits: true

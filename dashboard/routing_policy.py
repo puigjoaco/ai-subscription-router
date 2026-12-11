@@ -28,6 +28,10 @@ PROVIDERS = {
     'codex': {'modes': MODES, 'default': 'earliest-weekly-reset'},
     'claude': {'modes': MODES, 'default': 'earliest-weekly-reset'},
 }
+# A draining Claude account keeps its pinned sessions (the gateway reuses a binding at any
+# priority) but sits below every other tier for new ones, until the binding TTL passes idle.
+DRAIN = -1
+DRAIN_IDLE = 3600  # The gateway's session-affinity-ttl.
 
 
 def inventory_snapshot(call=None):
@@ -152,7 +156,7 @@ def claude_runtime_available(runtime):
             and runtime.get('unavailable') is not True and runtime.get('status') != 'error')
 
 
-def claude_observations(overview, now):
+def claude_observations(overview, now, preferred=None):
     gateway = overview.get('gateway', {})
     watched = overview.get('watch_accounts', [])
     accounts = []
@@ -179,50 +183,58 @@ def claude_observations(overview, now):
         if not account.get('id'):
             result.append(dict(email=account['email'], active=False, availability={'state': 'no_data'}))
             continue
-        if account.get('just_reset'):
-            # Any other account's fault is still reported first.
-            resetting = resetting or label
-            continue
-        if account.get('status') != 'ok' or account.get('error'):
-            raise DataHold(f'quota unavailable for {label}')
-        # Preserve event/header measurement times; established windows expire at reset.
-        checked = account.get('checked_at')
-        if not usage_adapters.observation_fresh(account, now):
-            raise DataHold(f'stale quota data for {label}')
-        windows = copy.deepcopy(account.get('windows', []))
-        for kind, seconds in (('five_hour', 18000), ('seven_day', 604800)):
-            primary = [w for w in windows if w.get('kind') == kind]
-            if kind == 'five_hour' and not primary:
+        try:
+            if account.get('just_reset'):
+                if preferred not in (None, label):
+                    raise DataHold(f'waiting for the new reading after a reset for {label}')
+                # Outside preferred mode, any other account's fault is still reported first.
+                resetting = resetting or label
                 continue
-            if len(primary) != 1:
-                raise DataHold(f'account allowance is not reported for {label}')
-            primary[0]['seconds'] = seconds
-        for window in windows:
-            if window.get('invalid_reset'):
-                raise DataHold(f'account allowance is not reported for {label}')
-            reset = window.get('resets_at')
-            remaining = window.get('remaining')
-            if remaining is None and finite(window.get('used')) and window['used'] == 0:
-                remaining = 100
-            measured = window.get('measured_at', checked)
-            if not usage_adapters.window_fresh(window, checked, now, account.get('fresh_until'),
-                    primary=window.get('kind') in ('five_hour', 'seven_day')):
-                raise DataHold(f'stale quota window for {label}')
-            if reset is None and finite(remaining) and remaining == 100:
-                # Fresh explicit zero is unused; no reset window is established yet.
-                window['remaining'] = 100
+            if account.get('status') != 'ok' or account.get('error'):
+                raise DataHold(f'quota unavailable for {label}')
+            # Preserve event/header measurement times; established windows expire at reset.
+            checked = account.get('checked_at')
+            if not usage_adapters.observation_fresh(account, now):
+                raise DataHold(f'stale quota data for {label}')
+            windows = copy.deepcopy(account.get('windows', []))
+            for kind, seconds in (('five_hour', 18000), ('seven_day', 604800)):
+                primary = [w for w in windows if w.get('kind') == kind]
+                if kind == 'five_hour' and not primary:
+                    continue
+                if len(primary) != 1:
+                    raise DataHold(f'account allowance is not reported for {label}')
+                primary[0]['seconds'] = seconds
+            for window in windows:
+                if window.get('invalid_reset'):
+                    raise DataHold(f'account allowance is not reported for {label}')
+                reset = window.get('resets_at')
+                remaining = window.get('remaining')
+                if remaining is None and finite(window.get('used')) and window['used'] == 0:
+                    remaining = 100
+                measured = window.get('measured_at', checked)
+                if not usage_adapters.window_fresh(window, checked, now, account.get('fresh_until'),
+                        primary=window.get('kind') in ('five_hour', 'seven_day')):
+                    raise DataHold(f'stale quota window for {label}')
+                if reset is None and finite(remaining) and remaining == 100:
+                    # Fresh explicit zero is unused; no reset window is established yet.
+                    window['remaining'] = 100
+                    if window.get('kind') not in ('five_hour', 'seven_day'):
+                        window.pop('seconds', None)
+                    continue
+                if (not finite(reset) or not now < reset <= now + 8 * 86400
+                        or not finite(window.get('remaining')) or not 0 <= window['remaining'] <= 100):
+                    raise DataHold(f'account allowance is not reported for {label}')
+                # Only the all-model weekly window determines the ranking.
                 if window.get('kind') not in ('five_hour', 'seven_day'):
                     window.pop('seconds', None)
-                continue
-            if (not finite(reset) or not now < reset <= now + 8 * 86400
-                    or not finite(window.get('remaining')) or not 0 <= window['remaining'] <= 100):
-                raise DataHold(f'account allowance is not reported for {label}')
-            # Only the all-model weekly window determines the ranking.
-            if window.get('kind') not in ('five_hour', 'seven_day'):
-                window.pop('seconds', None)
-        result.append(dict(email=account['email'], active=not disabled,
-                           disabled=disabled, windows=windows, quota_checked_at=checked,
-                           usage_source=account.get('usage_source'), fresh_until=account.get('fresh_until')))
+            result.append(dict(email=account['email'], active=not disabled,
+                               disabled=disabled, windows=windows, quota_checked_at=checked,
+                               usage_source=account.get('usage_source'), fresh_until=account.get('fresh_until')))
+        except DataHold:
+            if preferred in (None, label):
+                raise
+            # Preferred mode: another account's unreadable allowance only excludes it.
+            result.append(dict(email=label, active=False, availability={'state': 'no_data'}))
     if resetting:
         # An offline or stale gateway snapshot is reported as before.
         quiet = gateway.get('online') and fresh(gateway.get('checked_at'), now)
@@ -232,13 +244,14 @@ def claude_observations(overview, now):
     return {'gateway': {**gateway, 'accounts': result}}
 
 
-def eligible_accounts(overview, now, provider='codex', inventory=None, model_spent_ok=False):
+def eligible_accounts(overview, now, provider='codex', inventory=None, model_spent_ok=False, preferred=None):
     """Accounts with allowance. Routing passes model_spent_ok: a Claude account with only a model's own
     allowance spent still serves its other models, since the gateway blocks just that model there
-    (model-level cooling) and sends it to the next account."""
+    (model-level cooling) and sends it to the next account. With preferred, another account's
+    unreadable allowance excludes it as no_data instead of holding."""
     inventory = inventory_for(overview) if inventory is None else inventory
     if provider == 'claude':
-        overview = claude_observations(overview, now)
+        overview = claude_observations(overview, now, preferred)
     emails = identities(provider, inventory)
     gateway = overview.get('gateway', {})
     if not gateway.get('online'):
@@ -263,45 +276,51 @@ def eligible_accounts(overview, now, provider='codex', inventory=None, model_spe
         if reason in ('disabled', 'disable_unconfirmed', 'auth_required') or (not account.get('active') and reason):
             excluded[email] = reason
             continue
-        if account.get('quota_error'):
-            error_class = 'auth_required' if account.get('auth_state') == 'sign_in_required' else 'quota_unavailable'
-            raise DataHold(f'quota error for {label}: {error_class}')
-        if not usage_adapters.observation_fresh(account, now, 'quota_checked_at'):
-            raise DataHold(f'stale quota data for {label}')
-        windows = account.get('windows', [])
-        if any(finite(w.get('resets_at')) and w['resets_at'] <= now for w in windows):
-            raise DataHold(f'waiting for the next usage window reset observation for {label}')
-        weekly = [w for w in windows if w.get('seconds') == 604800]
-        # Plans without a weekly window (Free reports one 30-day window) are
-        # secondary: ranked only when no weekly account has allowance.
-        longer = [w for w in windows if finite(w.get('seconds')) and w['seconds'] > 604800]
-        secondary = not weekly and bool(longer)
-        if secondary:
-            ranked = max(longer, key=lambda w: w['seconds'])
-            if sum(w['seconds'] == ranked['seconds'] for w in longer) != 1:
-                raise DataHold(f'usage window reset time is not reported for {label}')
-            remaining = ranked.get('remaining')
-            if ranked.get('resets_at') is None and (remaining == 100 or (
-                    remaining is None and finite(ranked.get('used')) and ranked['used'] == 0)):
-                # An unused allowance cannot expire until one full period after first use.
-                unused = {**ranked, 'remaining': 100, 'resets_at': now + ranked['seconds']}
-                windows = [unused if w is ranked else w for w in windows]
-                ranked = unused
-            if not finite(ranked.get('resets_at')):
-                raise DataHold(f'usage window reset time is not reported for {label}')
-            reset = ranked.get('resets_at')
-            if not now < reset <= now + ranked['seconds'] + 86400:
+        try:
+            if account.get('quota_error'):
+                error_class = 'auth_required' if account.get('auth_state') == 'sign_in_required' else 'quota_unavailable'
+                raise DataHold(f'quota error for {label}: {error_class}')
+            if not usage_adapters.observation_fresh(account, now, 'quota_checked_at'):
+                raise DataHold(f'stale quota data for {label}')
+            windows = account.get('windows', [])
+            if any(finite(w.get('resets_at')) and w['resets_at'] <= now for w in windows):
                 raise DataHold(f'waiting for the next usage window reset observation for {label}')
-        else:
-            if len(weekly) != 1:
-                raise DataHold(f'weekly reset time is not reported for {label}')
-            ranked = weekly[0]
-            reset = ranked.get('resets_at')
-            unused = provider == 'claude' and reset is None and ranked.get('remaining') == 100
-            if not unused and (not finite(reset) or not now < reset <= now + 8 * 86400):
-                raise DataHold(f'waiting for the next weekly reset observation for {label}')
-        if any(not finite(w.get('remaining')) or not 0 <= w['remaining'] <= 100 for w in windows):
-            raise DataHold(f'account allowance is not reported for {label}')
+            weekly = [w for w in windows if w.get('seconds') == 604800]
+            # Plans without a weekly window (Free reports one 30-day window) are
+            # secondary: ranked only when no weekly account has allowance.
+            longer = [w for w in windows if finite(w.get('seconds')) and w['seconds'] > 604800]
+            secondary = not weekly and bool(longer)
+            if secondary:
+                ranked = max(longer, key=lambda w: w['seconds'])
+                if sum(w['seconds'] == ranked['seconds'] for w in longer) != 1:
+                    raise DataHold(f'usage window reset time is not reported for {label}')
+                remaining = ranked.get('remaining')
+                if ranked.get('resets_at') is None and (remaining == 100 or (
+                        remaining is None and finite(ranked.get('used')) and ranked['used'] == 0)):
+                    # An unused allowance cannot expire until one full period after first use.
+                    unused = {**ranked, 'remaining': 100, 'resets_at': now + ranked['seconds']}
+                    windows = [unused if w is ranked else w for w in windows]
+                    ranked = unused
+                if not finite(ranked.get('resets_at')):
+                    raise DataHold(f'usage window reset time is not reported for {label}')
+                reset = ranked.get('resets_at')
+                if not now < reset <= now + ranked['seconds'] + 86400:
+                    raise DataHold(f'waiting for the next usage window reset observation for {label}')
+            else:
+                if len(weekly) != 1:
+                    raise DataHold(f'weekly reset time is not reported for {label}')
+                ranked = weekly[0]
+                reset = ranked.get('resets_at')
+                unused = provider == 'claude' and reset is None and ranked.get('remaining') == 100
+                if not unused and (not finite(reset) or not now < reset <= now + 8 * 86400):
+                    raise DataHold(f'waiting for the next weekly reset observation for {label}')
+            if any(not finite(w.get('remaining')) or not 0 <= w['remaining'] <= 100 for w in windows):
+                raise DataHold(f'account allowance is not reported for {label}')
+        except DataHold:
+            if preferred in (None, email):
+                raise
+            excluded[email] = 'no_data'
+            continue
         spent = [w for w in windows if w['remaining'] <= 0]
         if model_spent_ok and provider == 'claude':
             spent = [w for w in spent if w.get('kind') != 'weekly_model']
@@ -426,6 +445,49 @@ def set_routing_linked(linked, deadline=None):
     return {'linked': linked}
 
 
+def drains(state_dir=None):
+    """Draining Claude accounts as {email: started epoch}; a damaged file ends every drain."""
+    try:
+        value = json.loads(((state_path('claude') if state_dir is None else state_dir) / 'draining.json').read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, UnicodeError):
+        return {}
+
+
+def last_request(auth_index):
+    """Newest request time on one credential from the dashboard's request history, or None."""
+    req = Request(f'http://127.0.0.1:8320/api/requests?provider=claude&limit=1&account={auth_index}',
+                  headers={'X-Router-Request': '1'})
+    with urlopen(req, timeout=15) as response:
+        rows = json.load(response)['rows']
+    return dt.datetime.fromisoformat(rows[0]['timestamp']) if rows else None
+
+
+def finish_drains(call, inventory, state_dir=None, now=None):
+    """Turn off each draining account once no request has used it for the binding TTL."""
+    state_dir = state_path('claude') if state_dir is None else state_dir
+    if not drains(state_dir):
+        return
+    now = time.time() if now is None else now
+    with controller_flock(state_dir=state_dir):
+        draining, rows = drains(state_dir), records(provider='claude', inventory=inventory)
+        try:
+            for email, since in list(draining.items()):
+                row = rows.get(email)
+                if row and row.get('disabled') is not True:
+                    # The dashboard owns the usage database; this service cannot open its WAL read-only.
+                    latest = last_request(row['auth_index'])
+                    if now - max(since, latest.timestamp() if latest else 0) < DRAIN_IDLE:
+                        continue
+                    call('/auth-files/status', {'name': row['name'], 'auth_index': row['auth_index'],
+                                                'disabled': True}, 'PATCH')
+                    if not runtime_matches(records(call, 'claude').get(email, {}), {'disabled': True}):
+                        raise Hold('Gateway has not confirmed the finished drain')
+                del draining[email]
+        finally:
+            write_json(state_dir / 'draining.json', draining)
+
+
 def apply_plan(plan, call, state_dir, provider='codex', inventory=None):
     inventory = inventory_snapshot(call) if inventory is None else inventory
     emails = identities(provider, inventory)
@@ -435,7 +497,7 @@ def apply_plan(plan, call, state_dir, provider='codex', inventory=None):
                                   for email, row in rows.items()):
         raise Hold('Claude account was disabled before priority promotion')
     for row in rows.values():
-        if row.get('priority') not in (None, 0, 100):
+        if row.get('priority') not in (None, 0, 100) + ((DRAIN,) if provider == 'claude' else ()):
             raise Hold('Unexpected manual priority; policy did not overwrite it')
     baseline_path = state_dir / 'baseline.json'
     if baseline_path.exists():
@@ -561,10 +623,12 @@ def selected_plan(selected, overview, now, current=None, provider='codex', inven
         return choose(overview, now, selected['mode'], current, provider, inventory)
     if selected['mode'] == 'round-robin':
         return priority_plan(None, provider=provider, inventory=inventory)
-    candidates, excluded = eligible_accounts(overview, now, provider, inventory, model_spent_ok=True)
     email = selected['preferred_email']
+    candidates, excluded = eligible_accounts(overview, now, provider, inventory, model_spent_ok=True, preferred=email)
     if email in candidates:
         return priority_plan(email, provider=provider, inventory=inventory)
+    # Falling back to another account still needs every account's reading.
+    candidates, excluded = eligible_accounts(overview, now, provider, inventory, model_spent_ok=True)
     other = next((e for e in identities(provider, inventory) if e in candidates), None)
     reason = f"Preferred account {email}: {excluded.get(email, 'unavailable')}"
     return priority_plan(other, reason=reason, provider=provider, inventory=inventory)
@@ -614,7 +678,7 @@ def reconcile(overview, selected=None, call=request, state_dir=None, provider='c
         if config.get('routing', {}).get('strategy') != 'round-robin':
             raise Hold('Gateway strategy changed; inspect before applying priorities')
         rows = records(provider=provider, inventory=inventory)
-        if provider == 'claude' and any(row.get('priority') not in (None, 0, 100) for row in rows.values()):
+        if provider == 'claude' and any(row.get('priority') not in (None, 0, 100, DRAIN) for row in rows.values()):
             raise Hold('Unexpected manual priority; policy did not overwrite it')
         if selected is not None:
             write_json(state_dir / 'selection.json', wanted)
@@ -657,13 +721,18 @@ def reconcile(overview, selected=None, call=request, state_dir=None, provider='c
             gateway = overview.get('gateway', {})
             # Fresh inventory owns runtime identity and state; cached usage must
             # be rebound before gateway/watch precedence selects an observation.
+            # A draining account is never chosen; it is planned below every other account.
+            draining = drains(state_dir)
             claude_accounts = usage_adapters.bind_claude_usage(
-                [dict(row) for row in rows.values()], gateway.get('usage_accounts', []))
+                [dict(row, disabled=True) if row['email'] in draining else dict(row) for row in rows.values()],
+                gateway.get('usage_accounts', []))
             overview = {**overview, 'gateway': {**gateway, 'claude_accounts': claude_accounts}}
         winners = [e for e in emails if rows[e].get('priority') == 100]
         current = winners[0] if len(winners) == 1 else None
         try:
             plan = selected_plan(wanted, overview, now, current, provider, inventory)
+            if provider == 'claude':
+                plan['priorities'].update({e: DRAIN for e in draining if e in plan['priorities']})
         except Hold as error:
             if (isinstance(error, ResetHold) and selected is None and previous.get('status') == 'active'
                     and previous.get('policy') == wanted['mode']
@@ -696,6 +765,10 @@ def reconcile_providers():
         pass  # Each policy reports a hold and retains its saved selection.
     inventory = inventory_snapshot()
     results, failed = {}, False
+    try:
+        finish_drains(request, inventory)
+    except Exception:
+        failed = True  # Drains stay on; the next tick retries.
     for provider in PROVIDERS:
         if provider == 'claude' and not (state_path(provider) / 'selection.json').exists():
             results[provider] = {'status': 'unchanged', 'reason': 'No Claude selection saved'}

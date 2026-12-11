@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -27,9 +28,11 @@ WATCH = Path('/var/lib/personal-codex-router-watch')
 SITE_SETTINGS = site_config.validate({}, repo=ROOT)
 WATCH_USER = SITE_SETTINGS['desktop_user']
 USER_UNIT_DIR = Path(site_config.desktop(SITE_SETTINGS).pw_dir) / '.config/systemd/user'
+# Matt's private-to-public publisher must not run in this fork.
 USER_UNITS = ('claude-usage.service', 'claude-usage.timer', 'claude-redeemer.service',
               'claude-keepalive.service', 'claude-keepalive.timer',
-              'claude-b-usage.service', 'claude-b-usage.timer', 'nightly-tests.service', 'nightly-tests.timer')
+              'claude-b-usage.service', 'claude-b-usage.timer', 'antigravity-usage.service', 'antigravity-usage.timer',
+              'nightly-tests.service', 'nightly-tests.timer')
 CLAUDE_STATE = Path(site_config.desktop(SITE_SETTINGS).pw_dir) / '.local/state/personal-codex-router'
 GUARD = Path('/etc/tailscale/host-guard.nft')
 # Conversation moves need the helper, its gateway_config module, both move units
@@ -41,10 +44,12 @@ UNITS = ('backup.service', 'backup.timer', 'dashboard.service', 'move.path', 'mo
          'preference.service', 'preference.timer', 'preview.service', 'preview-cert.service', 'preview-cert.timer', 'url.service',
          'url.socket', 'usage.service', 'usage.timer', 'request-outcomes.service', 'request-outcomes.timer',
          'provider-status.service', 'provider-status.timer',
-         'retention.service', 'retention.timer', 'release-check.service', 'release-check.timer')
-SCRIPTS = ('site_config.py', 'collect-usage.py', 'collect-request-outcomes.py', 'collect-claude-usage.py', 'collect-provider-status.py', 'claude-redeemer.py', 'claude-token-keepalive.py', 'gateway_config.py', 'move-conversations.py', 'prefer-earliest-reset.py', 'router-backup.py',
+         'retention.service', 'retention.timer', 'release-check.service',
+         'gateway-upgrade.service', 'gateway-upgrade.timer', 'model-access.service', 'model-access.timer')
+SCRIPTS = ('site_config.py', 'collect-usage.py', 'collect-request-outcomes.py', 'collect-claude-usage.py', 'collect-antigravity-usage.py', 'collect-provider-status.py', 'claude-redeemer.py', 'claude-token-keepalive.py', 'gateway_config.py', 'move-conversations.py', 'prefer-earliest-reset.py', 'router-backup.py',
            'router-ops.py', 'router-preview.py', 'router-preview.mjs', 'renew-preview-cert.py', 'retain-usage.py',
-           'check-gateway-release.py', 'run-tests.py', 'nightly-tests.py')
+           'check-gateway-release.py', 'upgrade-gateway.py', 'run-tests.py', 'nightly-tests.py', 'publish-public-copy.py',
+           'watch-model-access.py')
 CACHES = {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 PREVIEW_BIND = None
 PREVIEW_TLS_HOSTNAME = None
@@ -53,6 +58,8 @@ PREVIEW_BACKUPS = Path('/var/lib/personal-codex-router-backups/preview-deploymen
 T3_USAGE_FILES = ('server.py', 'series.py', 't3_usage.py', 'providers.py', 'usage_adapters.py', 'quota_headers.py', 'subscriptions.py', 'routing_policy.py', 'operations.py', 'claude_warnings.py',
                   'account_access.py', 'account_add.py', 'account_mutations.py', 'api_keys.py', 'signin.py', 'credential_replace.py', 'request_deadline.py',
                   'availability.py', 'reset_credits.py', 'fast_mode.py', 'codex_catalog.py', 'usage_time.py', 'provider_status.py')
+ANTIGRAVITY_NOTE = ('Enable/start personal-codex-router-antigravity-usage.timer (systemd --user): '
+                    "Google's official CLI from T3 Code reads Antigravity limits; the gateway is not involved.")
 T3_USAGE_BACKUPS = Path('/var/lib/personal-codex-router-backups/t3-usage-deployments')
 DISCONNECTED = Path('/var/lib/personal-codex-router/disconnected')
 PROVIDER_STATUS_USER = 'router-provider-status'
@@ -62,6 +69,16 @@ ACCOUNT_ACCESS_FILES = ('series.py', 't3_usage.py', 'providers.py', 'usage_adapt
                         'static/charts.js', 'static/widgets.js', 'static/charts.css', 'provider_status.py',
                         'fast_mode.py', 'codex_catalog.py')
 FAST_MODE_FAILURE = 4
+# New Codex models: overlay catalogs the gateway reads via models.catalog / models.codex-catalog.
+MODEL_CATALOG = Path('/var/lib/codex-router-model-catalog')
+MODEL_SOURCES = {'catalog': str(MODEL_CATALOG / 'models.json'),
+                 'codex-catalog': str(MODEL_CATALOG / 'codex_client_models.json')}
+GATEWAY_CONFIG = Path('/etc/cliproxyapi/config.yaml')
+# First release with both the catalog keys and the per-catalog refresh endpoint the watcher checks.
+MODEL_CATALOG_GATEWAY = (8, 0, 45)
+LEGACY_MODEL_UNITS = [Path('/etc/systemd/system') / ('codex-router-model-access' + suffix)
+                      for suffix in ('.timer', '.service', '.service.d')]
+LEGACY_RELEASE_TIMER = Path('/etc/systemd/system/personal-codex-router-release-check.timer')
 
 
 def fast_mode_installer():
@@ -101,6 +118,75 @@ def fast_mode_step(*, apply=False, skip=False, gateway_pid=None):
               'See docs/fast-mode-policy.md for gateway/reload recovery; '
               '--skip-fast-mode-plugin leaves enforcement unchanged.', file=sys.stderr)
         return FAST_MODE_FAILURE
+
+
+def gateway_version():
+    """The running gateway's X-CPA-VERSION header (text, tuple), or (None, None)."""
+    try:
+        key = Path('/etc/cliproxyapi/dashboard-management-key').read_text().strip()
+        request = Request('http://127.0.0.1:8317/v0/management/config',
+                          headers={'Authorization': 'Bearer ' + key, 'Connection': 'close'})
+        with urlopen(request, timeout=10) as response:
+            text = response.headers.get('X-CPA-VERSION') or ''
+    except (OSError, ValueError):
+        return None, None
+    match = re.fullmatch(r'v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})', text)
+    return (text, tuple(map(int, match.groups()))) if match else (None, None)
+
+
+def model_catalogs_valid():
+    spec = importlib.util.spec_from_file_location('watch_model_access', ROOT / 'scripts/watch-model-access.py')
+    watcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(watcher)
+    try:
+        return all(watcher.valid_upstream(name, json.loads((MODEL_CATALOG / name).read_text()))
+                   for name in ('models.json', 'codex_client_models.json'))
+    except (OSError, ValueError):
+        return False
+
+
+def ensure_model_catalog_config():
+    """Point the gateway at the overlay catalogs once they are valid; same inode, hot reload, no restart."""
+    import gateway_config
+    text, version = gateway_version()
+    if version is None or version < MODEL_CATALOG_GATEWAY:
+        return (f'gateway {text or "version unknown"} cannot serve new Codex models early; '
+                'upgrade CLIProxyAPI to 8.0.45 or newer, then rerun this install')
+    original = GATEWAY_CONFIG.read_bytes()
+    current = gateway_config.yaml.safe_load(original).get('models')
+    current = current if isinstance(current, dict) else {}
+    if all(current.get(key) == value for key, value in MODEL_SOURCES.items()):
+        return 'gateway config already reads the overlay catalogs'
+    if any(current.get(key) for key in MODEL_SOURCES):
+        return 'gateway config names other catalogs; left unchanged'
+    if not model_catalogs_valid():
+        subprocess.run(['systemctl', 'start', 'personal-codex-router-model-access.service'],
+                       capture_output=True, timeout=300, check=False)
+        if not model_catalogs_valid():
+            return 'catalogs not built yet (needs a signed-in Codex account); rerun this install later'
+    try:
+        gateway_config.write_same_inode(GATEWAY_CONFIG, gateway_config.set_model_catalogs(original, MODEL_SOURCES),
+                                        original)
+    except ValueError as error:
+        return f'gateway config left unchanged ({error}); add the models: section by hand'
+    return 'added models.catalog and models.codex-catalog to the gateway config (hot reload, no restart)'
+
+
+def install_model_watcher():
+    MODEL_CATALOG.mkdir(mode=0o2750, exist_ok=True)
+    os.chown(MODEL_CATALOG, 0, grp.getgrnam('cliproxyapi').gr_gid)
+    MODEL_CATALOG.chmod(0o2750)
+    command('systemctl', 'enable', '--now', 'personal-codex-router-model-access.timer')
+    # Hosts that set the watcher up by hand keep a single timer: retire the old names.
+    if any(path.exists() for path in LEGACY_MODEL_UNITS):
+        if command('systemctl', 'show', '-p', 'ActiveState', '--value',
+                   'personal-codex-router-model-access.timer') != 'active':
+            raise RuntimeError('personal-codex-router-model-access.timer is not active; legacy watcher kept')
+        command('systemctl', 'disable', '--now', 'codex-router-model-access.timer', 'codex-router-model-access.service')
+        for path in LEGACY_MODEL_UNITS:
+            shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
+        command('systemctl', 'daemon-reload')
+    print('Model catalog overlay: ' + ensure_model_catalog_config() + '.', flush=True)
 
 
 def preview_files():
@@ -145,13 +231,16 @@ def install_files(claude_watch_only=False, account_access_only=False, t3_usage_o
     if claude_watch_only:
         files = [(source, dest, mode) for source, dest, mode in files
                  if dest.is_relative_to(DEST / 'dashboard') or dest in (
-                     DEST / 'collect-claude-usage.py', DEST / 'claude-token-keepalive.py', DEST / 'router-preview.mjs',
+                     DEST / 'collect-claude-usage.py', DEST / 'collect-antigravity-usage.py',
+                     DEST / 'claude-token-keepalive.py', DEST / 'router-preview.mjs',
                      DEST / 'router-backup.py', DEST / 'site_config.py',
                      Path('/etc/systemd/system/personal-codex-router-preference.service'),
                      # The dashboard code it ships writes Codex credentials (ReadWritePaths).
                      Path('/etc/systemd/system/personal-codex-router-dashboard.service')) or
                  dest.name in ('personal-codex-router-claude-b-usage.service',
-                               'personal-codex-router-claude-b-usage.timer')]
+                               'personal-codex-router-claude-b-usage.timer',
+                               'personal-codex-router-antigravity-usage.service',
+                               'personal-codex-router-antigravity-usage.timer')]
     return files
 
 
@@ -160,7 +249,7 @@ def backup_paths(files, claude_watch_only=False, account_access_only=False, t3_u
         return [dest for _, dest, _ in files]
     if claude_watch_only:
         return [WATCH] + [dest for _, dest, _ in files]
-    return [ROUTING, OPS, WATCH, CONFIG.parent, GUARD] + [dest for _, dest, _ in files]
+    return [ROUTING, OPS, WATCH, CONFIG.parent, GUARD, *LEGACY_MODEL_UNITS, LEGACY_RELEASE_TIMER] + [dest for _, dest, _ in files]
 
 
 def pre_apply_backup(backup, files, claude_watch_only=False, account_access_only=False, t3_usage_only=False):
@@ -255,7 +344,8 @@ def render_unit(text):
     claude = SITE_SETTINGS.get('claude_b', {})
     environment = '\n'.join('Environment=' + systemd_quote('CLAUDE_B_' + key.upper() + '=' + value)
                             for key, value in claude.items())
-    return text.replace('@DEVICE_DEPENDENCIES@', dependencies).replace('@DEVICE_ALLOW@', allows).replace('@CLAUDE_B_ENVIRONMENT@', environment)
+    return (text.replace('@DEVICE_DEPENDENCIES@', dependencies).replace('@DEVICE_ALLOW@', allows)
+            .replace('@CLAUDE_B_ENVIRONMENT@', environment).replace('@DESKTOP_USER@', SITE_SETTINGS['desktop_user']))
 
 
 def device_preflight():
@@ -537,6 +627,7 @@ def main():
         print(SCOPED_MOVE_NOTE)
         print('Reload systemd units; restart personal-codex-router-dashboard.service and configured device proxy.')
         print('Enable/start personal-codex-router-claude-b-usage.timer (systemd --user).' if SITE_SETTINGS.get('claude_b') else 'Claude B watch stays off.')
+        print(ANTIGRAVITY_NOTE)
         for source, dest, mode in files:
             print(f'Install {source.relative_to(ROOT)} -> {dest} ({mode:o})')
         for path in backup_paths(files, True):
@@ -546,7 +637,10 @@ def main():
         print('Will back up current runtime/settings; install backup/health timers and dashboard changes.')
         print('Install and enable/start personal-codex-router-provider-status.timer (public HTTPS feeds every five minutes).')
         print('Enable daily verified raw usage retention (90 days, private usage-archive; permanent hourly history).')
-        print('Enable weekly anonymous GitHub release checks; notices only, never auto-upgrade.')
+        print('Enable the daily gateway upgrade timer (release check, idle switch, smoke test, automatic rollback).')
+        print(f'Enable personal-codex-router-model-access.timer (new Codex models, every five minutes); create '
+              f'{MODEL_CATALOG} (root:cliproxyapi, 2750); retire hand-made codex-router-model-access units; '
+              'add the gateway models: catalog section if missing (CLIProxyAPI 8.0.45+, hot reload, no restart).')
         configure_nightly_tests(site_config.desktop(SITE_SETTINGS))
         print(f'Create dedicated system user {PROVIDER_STATUS_USER} (no home, no login).')
         print('The collector preserves /run/personal-codex-router-provider-status '
@@ -560,6 +654,7 @@ def main():
         if SITE_SETTINGS.get('claude_b'):
             print(f'Enable/start personal-codex-router-claude-b-usage.timer for {WATCH_USER} (systemd --user).')
         print(f'Enable/start personal-codex-router-claude-keepalive.timer for {WATCH_USER} (systemd --user).')
+        print(ANTIGRAVITY_NOTE)
         print(f'Create {CLAUDE_STATE} ({WATCH_USER}, 0700); never back up the UNIX socket.')
         print(f'Enable/start personal-codex-router-claude-redeemer.service for {WATCH_USER} (systemd --user).')
         print(f'Restart personal-codex-router-claude-redeemer.service for {WATCH_USER} (systemd --user) after installing files.')
@@ -648,6 +743,7 @@ def main():
         elif (USER_UNIT_DIR / 'personal-codex-router-claude-b-usage.service').exists():
             user_command(watch_user, 'disable', '--now', 'personal-codex-router-claude-b-usage.timer',
                          'personal-codex-router-claude-b-usage.service')
+        user_command(watch_user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer')
         command('systemctl', 'daemon-reload')
         command('systemctl', 'restart', 'personal-codex-router-dashboard.service',
                 *(['personal-codex-router-preview.service'] if SITE_SETTINGS['devices'] else []))
@@ -672,6 +768,7 @@ def main():
         user_command(watch_user, 'disable', '--now', 'personal-codex-router-claude-b-usage.timer',
                      'personal-codex-router-claude-b-usage.service')
     user_command(watch_user, 'enable', '--now', 'personal-codex-router-claude-keepalive.timer')
+    user_command(watch_user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer')
     configure_nightly_tests(watch_user, apply=True)
     user_command(watch_user, 'enable', '--now', 'personal-codex-router-claude-redeemer.service')
     user_command(watch_user, 'restart', 'personal-codex-router-claude-redeemer.service')
@@ -680,13 +777,19 @@ def main():
     for path in (Path('/var/lib/personal-codex-router'), ROUTING):
         path.mkdir(mode=0o700, exist_ok=True)
         os.chown(path, proxy.pw_uid, proxy.pw_gid)
+    # The weekly release-check timer was replaced by the daily gateway upgrade timer, which starts the check.
+    if LEGACY_RELEASE_TIMER.exists():
+        command('systemctl', 'disable', '--now', LEGACY_RELEASE_TIMER.name)
+        command('rm', '-f', str(LEGACY_RELEASE_TIMER))
+        command('systemctl', 'daemon-reload')
     command('systemctl', 'enable', '--now', 'personal-codex-router-usage.timer',
             'personal-codex-router-request-outcomes.timer',
-            'personal-codex-router-retention.timer', 'personal-codex-router-release-check.timer',
+            'personal-codex-router-retention.timer', 'personal-codex-router-gateway-upgrade.timer',
             'personal-codex-router-provider-status.timer',
             'personal-codex-router-preference.timer', 'personal-codex-router-dashboard.service',
             'personal-codex-router-url.socket', 'personal-codex-router-backup.timer',
             'personal-codex-router-ops.timer', 'personal-codex-router-move.path')
+    install_model_watcher()
     if SITE_SETTINGS['devices']:
         command('systemctl', 'start', 'personal-codex-router-preview-cert.service', timeout=190)
         command('systemctl', 'enable', '--now', 'personal-codex-router-preview-cert.timer')

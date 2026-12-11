@@ -622,6 +622,38 @@ collector.collect(Path({str(db)!r}), Path({str(key)!r}))
                 self.assertEqual(con.execute('SELECT count(*) FROM usage_quarantine').fetchone()[0], 1)
             self.assertFalse(list(db.with_name(db.name + '.spool').glob('*.json')))
 
+    def test_antigravity_handoff_imports_each_call_once(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            db, key, handoff = (Path(directory) / name for name in ('usage.sqlite3', 'key', 'antigravity-requests.json'))
+            key.write_text('test-fixture-key')
+            rid = 'f5272358-dfb3-4821-a809-6fc6bf0caf9f-'
+            call = dict(timestamp='2026-12-08T13:23:23.036955727Z', model='gemini-4-neon-xhigh', failed=False,
+                        latency_ms=7015, tokens=dict(input_tokens=16198, cached_tokens=12551, total_tokens=16509))
+            handoff.write_text(json.dumps([
+                dict(call, request_id=rid + '0', provider='antigravity', auth_index='antigravity', prompt='SECRET'),
+                dict(call, request_id=rid + '1', provider='codex', auth_index='other'),  # Forced to Antigravity.
+                dict(call, request_id='../escape'), dict(call), 'bad']))
+
+            def run(extra=None):
+                if extra is not None:
+                    handoff.write_text(json.dumps(json.loads(handoff.read_text()) + [extra]))
+                with patch.object(collector.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(b'[]')), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    collector.collect(db, key, antigravity=handoff)
+                with sqlite3.connect(db) as con:
+                    return (con.execute('''SELECT provider, auth_index, request_id, request_time, input_tokens
+                                           FROM usage ORDER BY id''').fetchall(),
+                            con.execute("SELECT requests, input_tokens FROM usage_hourly").fetchall())
+
+            row = ('antigravity', 'antigravity', rid + '0', '2026-12-08T13:23:23.036955727Z', 16198)
+            first = run()
+            self.assertEqual(first, ([row, row[:2] + (rid + '1',) + row[3:]], [(2, 32396)]))
+            self.assertEqual(run(), first)  # Re-reading the same file adds nothing.
+            self.assertEqual(run(dict(call, request_id=rid + '2'))[1], [(3, 48594)])
+            self.assertFalse(list(db.with_name(db.name + '.spool').glob('*.json')))
+            with sqlite3.connect(db) as con:
+                self.assertNotIn('SECRET', '\n'.join(con.iterdump()))
+
     def test_complete_temporary_spool_replays_before_key_is_read(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             db, key = Path(directory) / 'usage.sqlite3', Path(directory) / 'missing-key'

@@ -124,7 +124,7 @@ def t3_health(runtime_path=None, proc_root=Path('/proc')):
                 not 1 <= port <= 65535 or host not in ('127.0.0.1', 'localhost', '::1')):
             return result
         process = proc_root / str(pid)
-        if process.stat().st_uid != DESKTOP.pw_uid or (process / 'comm').read_text().strip() != 't3code':
+        if process.stat().st_uid != DESKTOP.pw_uid or (process / 'comm').read_text().strip() not in ('t3code', 't3'):
             return result
         os.kill(pid, 0)
         connection = socket.create_connection((host, port), timeout=2)

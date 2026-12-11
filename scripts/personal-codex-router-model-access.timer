@@ -1,0 +1,11 @@
+[Unit]
+Description=Detect new Codex model access every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=10s
+Unit=personal-codex-router-model-access.service
+
+[Install]
+WantedBy=timers.target

@@ -254,7 +254,6 @@ class ProviderStatusTests(unittest.TestCase):
         self.assertEqual(data['claude']['indicator'], 'unknown')
         self.assertEqual(data['devin']['indicator'], 'operational')
         self.assertEqual(data['gemini-api-key']['indicator'], 'operational')
-        self.assertEqual(data['antigravity']['indicator'], 'unknown')
         self.assertEqual(data['xai']['indicator'], 'operational')
         self.assertEqual(data['xai'], data['xai-api-key'])
         self.assertEqual(data['codex']['checked_at'], STAMP)

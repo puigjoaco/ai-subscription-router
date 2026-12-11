@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily CLIProxyAPI release check and automatic upgrade
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=personal-codex-router-gateway-upgrade.service
+
+[Install]
+WantedBy=timers.target

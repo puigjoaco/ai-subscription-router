@@ -113,7 +113,7 @@ function duration(seconds) {
 }
 
 /* ---------- identities and colours ---------- */
-const MARKS = {codex: 'openai', claude: 'claude', xai: 'xai', gemini: 'gemini', meta: 'meta', antigravity: 'antigravity', kimi: 'kimi', devin: 'devin', compat: 'compat'};
+const MARKS = {codex: 'openai', claude: 'claude', xai: 'xai', gemini: 'gemini', meta: 'meta', kimi: 'kimi', devin: 'devin', compat: 'compat'};
 const providers = ctx => Array.isArray(ctx?.overview?.providers) ? ctx.overview.providers : [];
 const accentOf = (ctx, id) => { try { return ctx?.accentOf?.(id) || 'other'; } catch (_) { return 'other'; } };
 const familyColor = accent => `var(--${accent === 'other' || !accent ? 'blue' : accent})`;
@@ -146,7 +146,8 @@ function findAccount(ctx, provider, id) {
   return null;
 }
 // Models take their family's shades in first-seen order, four per family; the rest fold into "Other models". Failure
-// reasons take danger, amber, blue-3, xai-2, then faint. Both are assigned once per session so a colour follows its entity.
+// reasons take danger, amber, blue-3, then muted, then faint. Both are assigned once per session so a colour follows its
+// entity.
 const MODEL_SHADES = new Map(), FAIL_SHADES = [];
 const SHADE = ['', '-2', '-3', '-4'];
 function modelColor(accent, model) {
@@ -155,7 +156,7 @@ function modelColor(accent, model) {
   if (i < 0 && list.length < 4) { list.push(model); i = list.length - 1; }
   return i < 0 ? null : `var(--${accent === 'other' ? 'blue' : accent}${SHADE[i]})`;
 }
-const FAIL_COLORS = ['var(--danger)', 'var(--amber)', 'var(--blue-3)', 'var(--xai-2)'];
+const FAIL_COLORS = ['var(--danger)', 'var(--amber)', 'var(--blue-3)', 'var(--muted)'];
 function failColor(kind) {
   let i = FAIL_SHADES.indexOf(kind);
   if (i < 0) { FAIL_SHADES.push(kind); i = FAIL_SHADES.length - 1; }
@@ -172,8 +173,11 @@ function seriesKeys(ctx, resp, o) {
     .filter(([k]) => list.some(s => s.key === k)).map(([key, name, color]) => ({key, name, color, series: list.find(s => s.key === key), failed: key === 'outcome:failed'}));
   const order = providers(ctx).map(p => p.id);
   const pRank = id => { const i = order.indexOf(id); return i < 0 ? 1e3 : i; };
-  if (group === 'provider') return list.map(s => ({key: s.key, name: providerName(ctx, s.provider), color: familyColor(accentOf(ctx, s.provider)), series: s, provider: s.provider}))
-    .sort((a, b) => pRank(a.provider) - pRank(b.provider));
+  // Provider stacks start with Claude, then Codex, from the bottom (User, 2026-12-10); others follow in provider order.
+  const stackRank = id => { const i = ['claude', 'codex'].indexOf(id); return i < 0 ? 2 + pRank(id) : i; };
+  // Codex's black bars get the neutral frame so they stand out from the dark background (User, 2026-12-10).
+  if (group === 'provider') return list.map(s => ({key: s.key, name: providerName(ctx, s.provider), color: familyColor(accentOf(ctx, s.provider)), series: s, provider: s.provider, edge: s.provider === 'codex'}))
+    .sort((a, b) => stackRank(a.provider) - stackRank(b.provider));
   if (group === 'account') {
     const rank = accountRank(ctx);
     // Like today's legend, every connected account is listed, including ones with nothing in this range.

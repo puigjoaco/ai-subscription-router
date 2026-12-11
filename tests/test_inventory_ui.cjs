@@ -49,7 +49,7 @@ assert.match(card,/<span>Last request<\/span><strong>4m ago<\/strong>/);
 const signin=c.genericCard(c.fixture.providers[2],{...x2,availability:{state:'auth_required'}},c.fixture.gateway);
 assert.match(signin,/generic-card xai-card is-off/);assert.match(signin,/Sign in required/);assert.doesNotMatch(signin,/<button|Ready to route/);
 // Catalog providers and API-key channels have their own theme and mark; unknown ones are neutral with their initial.
-for(const [id,accent] of [['kimi','kimi'],['kimi-ai','kimi'],['antigravity','antigravity'],['devin','devin'],['meta','meta'],['xai','xai'],
+for(const [id,accent] of [['kimi','kimi'],['kimi-ai','kimi'],['devin','devin'],['meta','meta'],['xai','xai'],
   ['claude-api-key','claude'],['codex-api-key','codex'],['gemini-api-key','gemini'],['xai-api-key','xai'],['openai-compatibility','compat'],['mystery','other']])
   assert.equal(c.providerAccent({id,accent:'neutral'}),accent,id);
 assert.match(c.providerIcon({id:'kimi-ai',name:'Kimi'}),/<use href="#kimi"\/>/);

@@ -1,0 +1,12 @@
+[Unit]
+Description=Read Antigravity usage every ten minutes
+
+[Timer]
+OnStartupSec=60
+OnUnitActiveSec=10min
+RandomizedDelaySec=30
+AccuracySec=5
+Unit=personal-codex-router-antigravity-usage.service
+
+[Install]
+WantedBy=timers.target

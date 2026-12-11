@@ -53,8 +53,7 @@ def capture(binary):
             'force-model-prefix': True,
             'routing': {'strategy': 'round-robin', 'session-affinity': True,
                 'session-affinity-ttl': '1h', 'session-affinity-subagents': True},
-            'quota-exceeded': {'switch-project': True, 'switch-preview-model': True,
-                'antigravity-credits': True}}
+            'quota-exceeded': {'switch-project': True, 'switch-preview-model': True}}
         config = root / 'config.yaml'
         config.write_text(yaml.safe_dump(source, sort_keys=False))
         before = config.read_bytes()

@@ -16,7 +16,6 @@ TESTED_GATEWAYS = frozenset({'8.0.47', '8.0.79'})
 FLOWS = {
     'claude': ('browser', 'claude.ai', 54545, '/callback'),
     'codex': ('browser', 'auth.openai.com', 1455, '/auth/callback'),
-    'antigravity': ('browser', 'accounts.google.com', 51121, '/oauth-callback'),
     # xai/xai_auth_test.go: verification_uri(_complete), distinct from its issuer.
     'xai': ('device', 'accounts.x.ai', None, None),
     'kimi': ('device', 'auth.kimi.com', None, None),
@@ -24,7 +23,7 @@ FLOWS = {
     'meta': ('device', 'auth.meta.com', None, None),
 }
 # Upstream v8.0.47 README: Kimi Code's Chinese site (.com) and Global (.ai).
-NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity',
+NAMES = {'claude': 'Claude', 'codex': 'Codex',
          'xai': 'Grok', 'kimi': 'Kimi Code (China)', 'kimi-ai': 'Kimi Code (Global)', 'meta': 'Meta', 'devin': 'Devin'}
 PREFIX = '/v8/management/oauth/'
 ACTIVE = frozenset(('waiting', 'finishing'))

@@ -51,7 +51,10 @@ status as they are, and the card reads "Just reset · updating" instead of
 the new reading arrives. A reading that still has not come after ten minutes, a
 read error, or a routing choice made during the gap is held as before. Disabled accounts are excluded before checking their usage.
 Preferred-account mode uses the same eligibility checks and can prefer the other
-account when the selected account is disabled or exhausted. One exception
+account when the selected account is disabled or exhausted. While the selected
+account is usable, another account's unreadable or stale usage only excludes
+that account (2026-12-09); the holds above still apply to the selected account
+and to falling back to another one. One exception
 (2026-11-16): an account whose only used-up allowance is a model's own weekly
 window, such as Fable, still counts for routing in every mode, ranked by its
 all-model weekly window as usual. With `model-level-cooling` the gateway blocks
@@ -87,7 +90,14 @@ identity-bound readback. Disabling the last confirmed routable Claude account
 requires confirmation. Unknown or stale allowance on the other account also
 requires confirmation. A disabled preferred account is excluded and the saved
 policy can choose the other eligible account. Codex credentials are never targets
-of this endpoint.
+of this endpoint. Turning the switch off offers Stop now (disable at once, cutting
+running chats) or Let them finish (2026-12-10): the account stays enabled at
+priority -1, below every other account in every mode, so the gateway keeps its
+pinned sessions (bindings outrank priority) while new ones go elsewhere; with no
+other usable account it still takes new sessions as the last fallback. The
+minute timer disables it once the usage database shows no request on it for the
+1-hour session-affinity TTL. Drain state is `draining.json` in the Claude state
+directory.
 CLIProxyAPI 8.0.30 has no conditional mutation API, so identity checks immediately
 before a status or priority PATCH and identity-bound readback detect replacements
 but cannot eliminate a replacement between the final GET and PATCH.

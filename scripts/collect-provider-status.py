@@ -235,8 +235,7 @@ def collect(load=fetch, clock=time.time):
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(FEEDS)) as pool:
         sources = dict(pool.map(one, FEEDS))
-    # No feed establishes Antigravity availability; its Google link is informational.
-    providers = {provider: dict(sources[source]) if source in sources and provider != 'antigravity'
+    providers = {provider: dict(sources[source]) if source in sources
                  else contract.unavailable(source) for provider, source in contract.PROVIDERS.items()}
     return {'provider_status': providers}
 

@@ -21,6 +21,8 @@ class LayoutTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        # The live T3 Antigravity snapshot must not leak into synthetic providers.
+        self.enterContext(patch.object(server, 'antigravity_group', return_value=None))
         self.path = Path(directory.name) / 'layout.json'
         for context in (patch.object(server, 'LAYOUT', self.path),
                         patch.object(server, 'LAYOUT_WARNING_LOGGED', False),

@@ -43,6 +43,9 @@
 .rc-plot>svg:focus-visible{outline:2px solid var(--blue);outline-offset:4px;border-radius:4px}
 .rc-plot text{font-family:var(--mono);font-size:9px;fill:var(--faint)}
 .rc-plot .tk-y{text-anchor:end}
+/* bars stay unblended so every stacked segment lands on the same device pixels */
+.rc-plot rect[data-k]{shape-rendering:crispEdges}
+.rc-plot .bar-edge{fill:none;stroke:var(--bar-edge);stroke-width:1;shape-rendering:crispEdges}
 .rc-plot .grid{stroke:var(--line-soft);stroke-width:1;shape-rendering:crispEdges}
 .rc-plot .base{stroke:var(--line);stroke-width:1;shape-rendering:crispEdges}
 .rc-plot .xhair{stroke:var(--muted);stroke-width:1;shape-rendering:crispEdges}
@@ -416,7 +419,6 @@ svg.rc-thumb{display:block;width:100%;height:100%}
 .rc-legend .legend-group.xai b{color:var(--xai)}
 .rc-legend .legend-group.gemini b{color:var(--gemini)}
 .rc-legend .legend-group.meta b{color:var(--meta)}
-.rc-legend .legend-group.antigravity b{color:var(--antigravity)}
 .rc-legend .legend-group.kimi b{color:var(--kimi)}
 .rc-legend .legend-group.devin b{color:var(--devin)}
 .rc-legend .legend-group.compat b{color:var(--compat)}

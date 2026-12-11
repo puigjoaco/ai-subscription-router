@@ -13,7 +13,6 @@ only reads that snapshot; its loopback-only networking is unchanged.
 | `claude`, `claude-api-key` | https://status.claude.com/ | https://status.claude.com/api/v2/summary.json (Statuspage) | `none` / operational |
 | `xai`, `xai-api-key` | https://status.x.ai/ | https://status.x.ai/api/status (xAI JSON) | HTTP 200, `application/json`; API product and all three API components `available` |
 | `gemini-api-key` | https://status.cloud.google.com/ | https://status.cloud.google.com/incidents.json (Google incident array) | No active Gemini/Vertex AI incidents; operational within this feed's scope |
-| `antigravity` | https://status.cloud.google.com/ | None establishing Antigravity health | Unknown; informational Google link only |
 | `kimi`, `kimi-ai` | https://status.moonshot.cn/ | https://status.moonshot.cn/api/v2/summary.json (Statuspage) | `none` / operational |
 | `devin` | https://www.devinstatus.com/ | https://www.devinstatus.com/api/v2/summary.json (Statuspage) | `none` / operational |
 
@@ -21,7 +20,7 @@ only reads that snapshot; its loopback-only networking is unchanged.
 redirects to `status.claude.com`. The collector uses canonical HTTPS URLs and
 rejects redirects. Moonshot's `.ai` and `status.kimi.com` hosts did not resolve.
 `aistudio.google.com/status` serves an app shell, not a directly usable JSON
-feed. `antigravity.google/status` returned 404. Meta's https://metastatus.com/
+feed. Meta's https://metastatus.com/
 covers business products, not this coding provider; `status.meta.com` and
 `status.llama.com` did not resolve. `meta` and `openai-compatibility` therefore
 have no mapped entry. No login, credentials or private API was used.
@@ -90,9 +89,7 @@ Google only considers incidents without an `end`, whose `affected_products`
 names mention Gemini or Vertex AI. `SERVICE_INFORMATION`, `SERVICE_DISRUPTION`
 and `SERVICE_OUTAGE` become minor, major and critical. Its healthy description
 is **No active Gemini/Vertex AI incidents reported**. This Cloud feed does not
-prove consumer Gemini API/AI Studio or Antigravity availability. Antigravity
-always stays unknown. Whether a different Google link/coverage is preferred
-remains a product decision; no Cloud incident is projected as Antigravity health.
+prove consumer Gemini API/AI Studio availability.
 
 ## Collection and sandbox
 

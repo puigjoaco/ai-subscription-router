@@ -20,20 +20,20 @@ Only the human can:
 
 Prerequisites: Kubuntu on x86_64 (Linux amd64) with systemd, Python 3.11+, and Node.js 22 or a newer supported LTS at `/usr/bin/node` (the optional preview unit uses that path). Kubuntu packages: `git curl ca-certificates tar python3 python3-yaml python3-bcrypt nodejs gcc libc6-dev`; `openssh-client` for SSH access and `libglib2.0-bin` for desktop notices through `gdbus`. Install Codex CLI, Claude Code and T3 Code from their official distributions if those clients are wanted. Clone this repository and run the following commands from its root. Nightly tests also require the desktop user's `~/.local/bin/heavy` scheduler, which this repository does not supply. If it is unavailable, after step 4 run `systemctl --user disable --now personal-codex-router-nightly-tests.timer` until it is provisioned.
 
-1. **Install the gateway.** Download the Linux archive matching `uname -m` from the [official 8.0.79 release](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.0.79). Verify its SHA-256 against the checksum asset on that release page before extracting. This is the example version; dashboard sign-in is validated on 8.0.30, 8.0.43, 8.0.47 and 8.0.79, not arbitrary newer releases. Keep `server.kv-store.disabled: true` from the example: session/date-pin/replay state stays in memory, avoiding a bbolt backup requirement ([decision](docs/gateway-upgrade-8.0.79-2026-11-19.md#decisions-and-material-risks)).
+1. **Install the gateway.** Download the Linux archive matching `uname -m` from the [official 8.1.12 release](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.12). Verify its SHA-256 against the checksum asset on that release page before extracting. This is the example version; dashboard sign-in is validated on 8.0.30, 8.0.43, 8.0.47, 8.0.79, 8.1.12 and 8.1.21. The [daily upgrader](docs/gateway-auto-upgrade.md) manages later versions through drop-ins, including installs using only this base unit. 8.1.12 is live; 8.1.21 is validated and staged. New Codex models your account can use appear before upstream's catalog lists them: the installed model watcher overlays them on the gateway catalog (`models:` in the config), which needs CLIProxyAPI 8.0.45 or newer ([details](docs/operations-automation.md#new-codex-models)). Keep `server.kv-store.disabled: true` from the example: session/date-pin/replay state stays in memory, avoiding a bbolt backup requirement ([decision](docs/gateway-upgrade-8.0.79-2026-11-19.md#decisions-and-material-risks)).
 
    On a new host, create the system user/group and directories:
 
    ```sh
    sudo useradd --system --user-group --home-dir /var/lib/cliproxyapi --shell /usr/sbin/nologin cliproxyapi
-   sudo install -d -o root -g root -m 755 /opt/cliproxyapi/8.0.79
+   sudo install -d -o root -g root -m 755 /opt/cliproxyapi/8.1.12
    sudo install -d -o root -g cliproxyapi -m 750 /etc/cliproxyapi
    sudo install -d -o cliproxyapi -g cliproxyapi -m 700 /var/lib/cliproxyapi /var/lib/cliproxyapi/auth
    sudo install -o root -g cliproxyapi -m 660 config/gateway.example.yaml /etc/cliproxyapi/config.yaml
    sudo install -o root -g root -m 644 config/cliproxyapi.example.service /etc/systemd/system/cliproxyapi.service
    ```
 
-   Install the extracted `cli-proxy-api` executable at `/opt/cliproxyapi/8.0.79/cli-proxy-api`, owned by root, mode 0755. Read the [example config](config/gateway.example.yaml) and [unit](config/cliproxyapi.example.service); keep the empty management secret for step 3. Config mode 0660 and the unit's `ReadWritePaths` let management save changes. Start this new service with `sudo systemctl daemon-reload` then `sudo systemctl enable --now cliproxyapi.service`. Do not overwrite an existing installation or restart an active gateway blindly.
+   Install the extracted `cli-proxy-api` executable at `/opt/cliproxyapi/8.1.12/cli-proxy-api`, owned by root, mode 0755. On first start 8.1 adds a generated `server.server-id` to the config. Read the [example config](config/gateway.example.yaml) and [unit](config/cliproxyapi.example.service); keep the empty management secret for step 3. Config mode 0660 and the unit's `ReadWritePaths` let management save changes. Start this new service with `sudo systemctl daemon-reload` then `sudo systemctl enable --now cliproxyapi.service`. Do not overwrite an existing installation or restart an active gateway blindly.
 
    Check: `systemctl is-active cliproxyapi.service` says `active`; `ss -ltn` shows only `127.0.0.1:8317` for this port. `/v1/models` refuses an unauthenticated request (401). Management routes are absent while the secret is empty.
 
@@ -119,7 +119,7 @@ Prerequisites: Kubuntu on x86_64 (Linux amd64) with systemd, Python 3.11+, and N
 
    Keep `supports_standalone_web_search=true` wherever the provider is defined; step 7 explains why. Check it by asking a new T3 Codex conversation to search the web: the gateway log shows `POST /v1/alpha/search`.
 
-   Use a stable CLI entry point that T3 recognizes, rather than a path into one version's installation directory. The [T3 provider guide](docs/t3-router-providers.md) covers native updates, preserving an existing Codex instance, and connecting T3's managed Antigravity agent through the gateway with its existing subscription accounts.
+   Use a stable CLI entry point that T3 recognizes, rather than a path into one version's installation directory. The [T3 provider guide](docs/t3-router-providers.md) covers native updates, preserving an existing Codex instance, and why T3's Antigravity agent signs in to Google directly instead of through the gateway.
 
    Check: start a new conversation with each configured T3 provider and find its requests and account in the dashboard's requests list. Also verify a tool call. A configured endpoint or an authentication label alone does not prove the client uses it.
 
@@ -152,7 +152,7 @@ with `python3 desktop/plasma-tray/install.py` (no sudo).
 
 ## Update an existing installation
 
-From the checkout root, run `git pull`, review the plan from `sudo python3 scripts/install-operations.py`, then run `sudo python3 scripts/install-operations.py --apply` without a scope flag. Ensure the C compiler packages `gcc libc6-dev` are installed; Go is provisioned as in setup step 4. Preserve local dashboard edits before updating: checkout edits can conflict with the pull, and the install replaces dashboard files under `/opt/personal-codex-router` with checkout copies.
+From the checkout root, run `git pull`, review the plan from `sudo python3 scripts/install-operations.py`, then run `sudo python3 scripts/install-operations.py --apply` without a scope flag. On a gateway older than CLIProxyAPI 8.0.45, upgrade it first (setup step 1) so new Codex models appear; the install otherwise skips that step and says so. Ensure the C compiler packages `gcc libc6-dev` are installed; Go is provisioned as in setup step 4. Preserve local dashboard edits before updating: checkout edits can conflict with the pull, and the install replaces dashboard files under `/opt/personal-codex-router` with checkout copies.
 
 The final `Fast-mode plugin:` step reports a build/install/hot-reload verification, `already loaded` at the current version, or `left off` for an explicit disable. `--skip-fast-mode-plugin` reports `skipped`. Exit 4 means only that final step failed; the rest stays installed. Check the build output and private plugin backup, fix compiler/download/reload errors, then rerun the full command; see [plugin recovery](docs/fast-mode-policy.md).
 
@@ -163,7 +163,7 @@ The final `Fast-mode plugin:` step reports a build/install/hot-reload verificati
 - **System:** gateway status, routing and affinity settings, recording status and advanced management.
 - The theme button switches between dark and light and remembers the browser's preference.
 
-Antigravity cards show [reported Gemini allowance and account details](docs/antigravity-allowance.md), including shared quota grouping and explicit unknown billing dates.
+The Antigravity card shows T3 Code's Antigravity limits, read with Google's official CLI rather than the gateway; see [Antigravity usage](docs/antigravity-usage.md).
 
 Unknown allowance is shown as unavailable. Refresh failures preserve and label the last known reading. Recorded usage refreshes every 15 seconds.
 
@@ -187,7 +187,7 @@ The upstream usage queue removes records when read. Records already collected pe
 
 | Component | Location / service |
 | --- | --- |
-| Separate model gateway | `cliproxyapi.service`, example CLIProxyAPI 8.0.79, loopback 8317 |
+| Separate model gateway | `cliproxyapi.service`, example CLIProxyAPI 8.1.12, loopback 8317 |
 | Dashboard backend and static site | `personal-codex-router-dashboard.service`, `/opt/personal-codex-router/dashboard`, loopback 8320 |
 | Usage collector | `personal-codex-router-usage.timer`, every 15 seconds; SQLite at `/var/lib/personal-codex-router/usage.sqlite3` |
 | Codex speed policy | Native `fast-mode-policy` plugin, included in the full install; [policy and deployment](docs/fast-mode-policy.md) |
@@ -199,11 +199,11 @@ Per-account Fast and Ultrafast follow each account's model catalog, independentl
 
 ## Development and validation
 
-The public copy, `cliproxy-dashboard`, is generated from the private repository, `cliproxy-dashboard-private`, by `.github/workflows/update-shareable-copy.yml` after every push to `main`. Do not edit the public copy directly: the next update overwrites it. The workflow is kept in the private repository and omitted from the public copy. Rehearse locally with `python3 scripts/export-public.py --out <empty dir>` followed by `python3 scripts/export-public.py --check <dir>`; export uses the committed tree and scrubs personal identifiers and Git history.
+The public copy, `cliproxy-dashboard`, is generated from the private repository, `cliproxy-dashboard-private`, by `scripts/publish-public-copy.py`. On the owner's desktop, the hourly user timer `personal-codex-router-publish-copy.timer` runs it and publishes only when private `origin/main` differs from the public copy's last `Source commit`; the installer ships the timer but does not enable it, so enable it once with `systemctl --user enable --now personal-codex-router-publish-copy.timer` on the machine that can push both repositories. Do not edit the public copy directly: the next update overwrites it. Rehearse locally with `python3 scripts/export-public.py --out <empty dir>` followed by `python3 scripts/export-public.py --check <dir>`; export uses the committed tree and scrubs personal identifiers and Git history.
 
 To port a public contribution, run `python3 scripts/import-public-pr.py <number> --dry-run`, then rerun without `--dry-run` to create a branch and worktree from private `origin/main`. Fetch private main first if needed. The importer preserves each author, date and message, adds an `Imported-from` trailer, warns about added public placeholders (including common targets such as "user"), and checks publication with the trusted exporter. It stops on conflicts and retains the worktree for manual resolution. `.github/`, exporter replacement-map edits and binary changes require explicit `--allow-sensitive-paths`. Run focused tests and the review loop before pushing the branch and opening a private PR.
 
-The public sync credits contributors with `Co-authored-by` trailers from commits since its previous `Source commit`. It excludes bots and the owner's GitHub noreply address. Set the private repository variable `SHAREABLE_COPY_OWNER_EMAILS` (comma-separated or whitespace-separated) for any other owner emails. If the previous source cannot be resolved as an ancestor, only the current source commit is credited. After the contribution lands on private main, `python3 scripts/import-public-pr.py close <number> --commit <private-sha>` previews a public comment and closure; add `--yes` to verify current remote main and perform both. Importing never closes a public PR automatically.
+The public sync credits contributors with `Co-authored-by` trailers from commits since its previous `Source commit`. It excludes bots and the owner's GitHub noreply address. Set `SHAREABLE_COPY_OWNER_EMAILS` (comma-separated or whitespace-separated) in the publisher's environment for any other owner emails. If the previous source cannot be resolved as an ancestor, only the current source commit is credited. After the contribution lands on private main, `python3 scripts/import-public-pr.py close <number> --commit <private-sha>` previews a public comment and closure; add `--yes` to verify current remote main and perform both. Importing never closes a public PR automatically.
 
 Use [Update an existing installation](#update-an-existing-installation) for full updates; scoped updates leave the plugin unchanged.
 
@@ -217,13 +217,16 @@ git diff --check
 ```
 
 The full operations installer also includes daily verified raw-usage retention
-(at least 90 days of detail, permanent hourly totals), weekly anonymous gateway
-release checks with dashboard notices, and a nightly desktop-user test timer.
+(at least 90 days of detail, permanent hourly totals), daily anonymous gateway
+release checks started by the automatic upgrade service, dashboard notices, and a nightly
+desktop-user test timer.
 Nightly tests use `site.json`'s `source_checkout` through `heavy`, keep the last
 14 logs in `~/.cache/personal-codex-router/test-runs/`, and notify only on failure.
 See [operations automation](docs/operations-automation.md) for archive verification,
-history boundaries, timer behavior and failure handling. These jobs never upgrade
-or restart the gateway.
+history boundaries, timer behavior and failure handling. Only the
+[automatic upgrade](docs/gateway-auto-upgrade.md) restarts the gateway: it stages each new
+stable release side by side, switches when no request is in flight, smoke-tests it and rolls
+back by itself on failure.
 
 Dated operational evidence is retained in `docs/` and below. It records the original deployment, not a clean-machine acceptance test.
 
@@ -292,7 +295,7 @@ Usage history starts with the collector’s first recorded request on September 
 
 | Component | Location / service |
 | --- | --- |
-| Existing model gateway | `cliproxyapi.service`, stock CLIProxyAPI 8.0.79 live since 2026-11-20 with local KV disabled ([upgrade record](docs/gateway-upgrade-8.0.79-2026-11-19.md)); 8.0.47 is the rollback, `*:8317` behind the host firewall |
+| Existing model gateway | `cliproxyapi.service`, stock CLIProxyAPI kept on the latest stable release by the [automatic upgrade](docs/gateway-auto-upgrade.md) (8.1.12 since 2026-12-02, [record](docs/gateway-upgrade-8.1.12-2026-12-02.md)), local KV disabled; the previous version is the rollback, `*:8317` behind the host firewall |
 | Overview backend + static site | `personal-codex-router-dashboard.service`, `/opt/personal-codex-router/dashboard`, Linux loopback 8320 |
 | Linux friendly address | `personal-codex-router-url.socket` and `.service`, loopback port 80 |
 | Claude gateway routing | Active for both subscriptions; T3 `claudeAgent` on Linux and Mac, Linux shell `claude` via `scripts/claude-gateway.py` ([routing](docs/claude-routing.md), [activation and acceptance](docs/claude-gateway-2026-10-15.md)) |
@@ -309,7 +312,7 @@ Codex WebSockets: [rollout with response steering kept off](docs/codex-websocket
 
 T3 usage hub: [read-only, separately keyed limits for T3 Code](docs/t3-usage-hub.md).
 
-Gateway upgrade, verification and rollback: [8.0.79 upgrade](docs/gateway-upgrade-8.0.79-2026-11-19.md), live since 2026-11-20; 8.0.47 is the rollback target. Local KV is disabled (`server.kv-store.disabled: true`), keeping session/date-pin/replay state in memory as on 8.0.47, so backups need no bbolt support. Rollback removes this key first because 8.0.47 strict PATCH rejects it. The checkout validates sign-in and conversation moves on 8.0.30, 8.0.43, 8.0.47 and 8.0.79, and marks account-add tested on 8.0.47/8.0.79. Dashboard Codex sign-in uses the gateway credential lock and runtime confirmation; extend its exact-version allowlist only after `tests/gateway_replace_integration.py` passes. Legacy 8.0.7 remains excluded. The nested v8 config needs no schema migration; see the [migration history](docs/gateway-config-v8-migration.md).
+Gateway upgrade, verification and rollback: the daily [automatic upgrade](docs/gateway-auto-upgrade.md) handles new releases and rolls back by itself; `upgrade-gateway.py --rollback` goes back one version by hand. Earlier manual cutovers: [8.1.12](docs/gateway-upgrade-8.1.12-2026-12-02.md) and [8.0.79](docs/gateway-upgrade-8.0.79-2026-11-19.md). Local KV is disabled (`server.kv-store.disabled: true`), keeping session/date-pin/replay state in memory as on 8.0.47, so backups need no bbolt support. Rollback removes this key first because 8.0.47 strict PATCH rejects it. The checkout validates sign-in and conversation moves on 8.0.30, 8.0.43, 8.0.47, 8.0.79, 8.1.12 and 8.1.21, and marks account-add tested on 8.0.47/8.0.79. Dashboard Codex sign-in uses the gateway credential lock and runtime confirmation; extend its exact-version allowlist only after `tests/gateway_replace_integration.py` passes. Legacy 8.0.7 remains excluded. The nested v8 config needs no schema migration; see the [migration history](docs/gateway-config-v8-migration.md).
 
 Verified 2026-10-27: `zz-gateway-8.0.30.conf` selects the live executable. `server.host` is empty, so inference listens on `*:8317`; nftables admits loopback and only the Mac over Tailscale. Management remains loopback-only (`management.allow-remote: false`). Mac inference connects directly to `http://100.64.0.10:8317`; management and the computer-only dashboard address use SSH forwards. Gateway retry policy is `request-retry: 5`, `max-retry-interval: 45` seconds and `max-retry-credentials: 2`. The Free Codex account's model listing excludes `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol`; see [model routes](docs/standard-management-setup.md#model-routes).
 

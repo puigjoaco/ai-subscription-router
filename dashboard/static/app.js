@@ -84,7 +84,7 @@ let claudeRoutingSaving = false;
 let routingAllSaving = false, routingLinkSaving = false, routingEpoch = 0, loadDone = Promise.resolve();
 let routingChoice = null;
 const routingRetry = new Map();
-const claudeRoutePending = new Set(), claudeRouteErrors = new Map(), claudeRouteConfirm = new Set();
+const claudeRoutePending = new Set(), claudeRouteErrors = new Map(), claudeRouteConfirm = new Set(), claudeRouteChoice = new Set();
 const claudeRouteErrorState = new Map();
 let claudeNextFocus = '';
 let resetModalAccount = null, resetConfirmCredit = null, resetModalMessage = '', resetModalKey = '', resetModalWatch = false;
@@ -167,10 +167,11 @@ function usageProviders(u) {
   return u?.providers || {codex:u || {}, ...(u?.claude ? {claude:u.claude} : {})};
 }
 function providerName(id) { return providerData().find(p=>p.id===id)?.name || id; }
-// Each known provider has its mark and colour theme (style.css): Codex violet, Claude terracotta, Grok black, Gemini green,
-// Meta blue, Antigravity rose, Kimi cyan, Devin teal and OpenAI-compatible APIs slate. Any other provider takes the
-// page's navy and blue with its initial.
-const providerMarks = {codex:'openai', claude:'claude', xai:'xai', gemini:'gemini', meta:'meta', antigravity:'antigravity', kimi:'kimi', devin:'devin', compat:'compat'};
+// Each known provider has its mark and colour theme (style.css), after Artificial Analysis's creator colours where it has
+// one: Codex black, Claude terracotta, Grok violet, Gemini Google green, Meta
+// blue and Kimi a deeper blue; Devin teal and OpenAI-compatible APIs slate are our own. Any other provider takes the page's
+// navy and blue with its initial.
+const providerMarks = {codex:'openai', claude:'claude', xai:'xai', gemini:'gemini', meta:'meta', kimi:'kimi', devin:'devin', compat:'compat'};
 const providerAliases = {'kimi-ai':'kimi', 'openai-compatibility':'compat'};
 // API-key catalog entries ("claude-api-key") take the mark of the provider they add to.
 function providerAccent(p) {
@@ -852,7 +853,7 @@ function claudeUsageFresh(a, now=Date.now()) {
     windows.every(w=>quotaWindowFresh({...w,usage_source:w.usage_source || a.usage_source},a.checked_at,now,a.fresh_until,w.kind!=='weekly_model'));
 }
 function claudeRoutingState(a) {
-  return a.routing_id && typeof a.routing_enabled === 'boolean' ? a.routing_enabled : null;
+  return a.routing_id && typeof a.routing_enabled === 'boolean' ? a.routing_enabled && a.routing_draining !== true : null;
 }
 function claudeReadiness(a) {
   const enabled = claudeRoutingState(a);
@@ -936,7 +937,7 @@ function pickPlan(button) {
 }
 function reconcileClaude(accounts, generation=null) {
   const ids = new Set(accounts.map(a => a.id)), identities = new Set(accounts.filter(a => claudeRoutingState(a) != null).map(a => a.routing_id));
-  for (const id of claudeRouteConfirm) if (!identities.has(id)) claudeRouteConfirm.delete(id);
+  for (const set of [claudeRouteConfirm, claudeRouteChoice]) for (const id of set) if (!identities.has(id)) set.delete(id);
   for (const [id, state] of claudeRouteErrorState) {
     const a = accounts.find(a => a.id === id);
     if (!a || a.routing_id !== state.identity || generation > state.after && claudeRoutingState(a) === state.enabled) {
@@ -955,7 +956,8 @@ function claudeRoutingRow(a) {
   const disabled = !known || current?.read_only || offline || pending;
   const title = loading ? 'Checking routing' : !known ? 'Account identity not verified' : current?.read_only ? 'Change routing from your computer dashboard' : offline ? 'Gateway unreachable' : '';
   return `<div class="account-route"><span class="route-toggle"><label for="claude-route-${esc(a.id)}">Use for routing</label><input id="claude-route-${esc(a.id)}" data-claude-route="${esc(a.id)}" type="checkbox" role="switch" ${loading || !known ? 'class="unknown" aria-checked="mixed"' : enabled ? 'checked' : ''} ${disabled ? 'disabled' : ''} ${pending ? 'aria-busy="true"' : ''} ${title ? `title="${title}"` : ''}></span></div>
-    ${claudeRouteConfirm.has(a.routing_id) ? `<div class="route-confirm" role="alert"><span>No other Claude account is ready.</span><div><button type="button" class="reset-primary confirm" id="claude-route-off-${esc(a.id)}" data-claude-route-off="${esc(a.id)}">Turn off</button><button type="button" class="reset-cancel" id="claude-route-keep-${esc(a.id)}" data-claude-route-keep="${esc(a.id)}">Keep on</button></div></div>` : ''}
+    ${claudeRouteConfirm.has(a.routing_id) || claudeRouteChoice.has(a.routing_id) ? `<div class="route-confirm" role="alert"><span>${claudeRouteConfirm.has(a.routing_id) ? 'No other Claude account is ready.' : 'Running chats'}</span><div><button type="button" class="reset-primary confirm" id="claude-route-off-${esc(a.id)}" data-claude-route-off="${esc(a.id)}">Stop now</button><button type="button" class="reset-primary confirm" id="claude-route-drain-${esc(a.id)}" data-claude-route-drain="${esc(a.id)}">Let them finish</button><button type="button" class="reset-cancel" id="claude-route-keep-${esc(a.id)}" data-claude-route-keep="${esc(a.id)}">Keep on</button></div></div>`
+      : a.routing_draining === true && known ? `<div class="route-confirm" role="status"><span>Finishing running chats</span><div><button type="button" class="reset-primary confirm" id="claude-route-off-${esc(a.id)}" data-claude-route-off="${esc(a.id)}" ${disabled ? 'disabled' : ''}>Stop now</button></div></div>` : ''}
     ${claudeRouteErrors.has(a.id) ? `<div class="fast-usage error" role="status">${esc(claudeRouteErrors.get(a.id))}</div>` : ''}`;
 }
 // Split widgets keep the actual card and its native controls. Provider renderers rebuild cards synchronously;
@@ -1029,10 +1031,13 @@ function renderWatch(data) {
   renderWatchContent(data);
   distributeCards();restoreSplitFocus(focus);
 }
+function claudeCards(data) {
+  const group = data.providers?.find(p=>p.id==='claude');
+  return data.providers ? (group?.accounts || []).filter(a=>!isKeyAccount(a)).map(a=>({...a,id:a.watch_id || a.key})) : Array.isArray(data.watch_accounts) ? data.watch_accounts : [];
+}
 function renderWatchContent(data) {
   // API-key accounts get the simple card (genericCard); everything else here is about subscription allowances.
-  const group = data.providers?.find(p=>p.id==='claude'), keys = (group?.accounts || []).filter(isKeyAccount);
-  const accounts = data.providers ? (group?.accounts || []).filter(a=>!isKeyAccount(a)).map(a=>({...a,id:a.watch_id || a.key})) : Array.isArray(data.watch_accounts) ? data.watch_accounts : [];
+  const group = data.providers?.find(p=>p.id==='claude'), keys = (group?.accounts || []).filter(isKeyAccount), accounts = claudeCards(data);
   reconcileClaude(accounts);
   $('watch-section').hidden = data.providers ? !data.providers.some(p=>p.id==='claude') : !accounts.length && !data.gateway?.claude_accounts?.length && !data.gateway?.claude_preference?.saved_mode;
   const routes = data.gateway?.claude_accounts, activeKeys = keys.filter(a=>a.active!==false && !a.disabled).length;
@@ -1780,23 +1785,23 @@ async function saveAccountRouting(id, enabled, confirmed=false) {
   routePending.delete(id);renderAccounts(current.gateway);await load();setTimeout(load,3000);
 }
 // Claude accounts use the same confirm-before-removing-the-last-routable-account flow as Codex.
-async function saveClaudeAccountRouting(id, enabled, confirmed=false) {
+async function saveClaudeAccountRouting(id, enabled, confirmed=false, drain=false) {
   const a=watchFor(id);
   if(!a || claudeRoutingState(a)==null || current?.read_only || failed || current?.gateway.online!==true || claudeRoutePending.has(id))return;
   const identity=a.routing_id, focus='claude-route-'+id;
   if(confirmed && !claudeRouteConfirm.has(identity))return;
-  const others=(current.watch_accounts || []).some(b=>b.id!==id && claudeRoutable(b));
+  const others=claudeCards(current).some(b=>b.id!==id && claudeRoutable(b));
   if(!enabled && !confirmed && !others){claudeRouteConfirm.add(identity);claudeNextFocus='claude-route-keep-'+id;renderWatch(current);return;}
-  claudeRouteConfirm.delete(identity);claudeRouteErrors.delete(id);claudeRouteErrorState.delete(id);
+  claudeRouteConfirm.delete(identity);claudeRouteChoice.delete(identity);claudeRouteErrors.delete(id);claudeRouteErrorState.delete(id);
   if(operationFocus(focus))claudeNextFocus=focus;
   claudeRoutePending.add(id);renderWatch(current);
   try {
-    const result=await accountRequest('/api/claude/accounts/routing',{account_id:identity,enabled,confirmed});
+    const result=await accountRequest('/api/claude/accounts/routing',{account_id:identity,enabled,confirmed,drain});
     if(result.enabled!==enabled)throw new Error();
-    if(watchFor(id)?.routing_id===identity)watchFor(id).routing_enabled=enabled;
+    if(watchFor(id)?.routing_id===identity)Object.assign(watchFor(id),{routing_enabled:enabled||drain,routing_draining:drain});
   } catch (error) {
     if(watchFor(id)?.routing_id===identity) {
-      if(error.message==='last_ready')claudeRouteConfirm.add(identity);
+      if(error.message==='last_ready'){claudeRouteConfirm.add(identity);claudeRouteChoice.add(identity);}
       else {claudeRouteErrors.set(id,'Change not confirmed. Try again.');claudeRouteErrorState.set(id,{identity,enabled,after:fastLoadEpoch});}
     }
   }
@@ -1806,12 +1811,16 @@ async function saveClaudeAccountRouting(id, enabled, confirmed=false) {
 }
 accountEvents.addEventListener('change',event=>{
   const input=event.target.closest('[data-claude-route]');
-  if(input&&!input.disabled)saveClaudeAccountRouting(input.dataset.claudeRoute,input.checked);
+  if(!input||input.disabled)return;
+  const id=input.dataset.claudeRoute,a=watchFor(id);
+  if(input.checked||!a?.routing_id)saveClaudeAccountRouting(id,input.checked);
+  else {claudeRouteChoice.add(a.routing_id);claudeNextFocus='claude-route-keep-'+id;renderWatch(current);}
 });
 accountEvents.addEventListener('click',event=>{
-  const off=event.target.closest('[data-claude-route-off]'), keep=event.target.closest('[data-claude-route-keep]');
-  if(off)saveClaudeAccountRouting(off.dataset.claudeRouteOff,false,true);
-  if(keep){claudeRouteConfirm.delete(watchFor(keep.dataset.claudeRouteKeep)?.routing_id);claudeNextFocus='claude-route-'+keep.dataset.claudeRouteKeep;renderWatch(current);}
+  const off=event.target.closest('[data-claude-route-off],[data-claude-route-drain]'), keep=event.target.closest('[data-claude-route-keep]');
+  if(off){const id=off.dataset.claudeRouteOff||off.dataset.claudeRouteDrain;
+    saveClaudeAccountRouting(id,false,claudeRouteConfirm.has(watchFor(id)?.routing_id),!!off.dataset.claudeRouteDrain);}
+  if(keep){const rid=watchFor(keep.dataset.claudeRouteKeep)?.routing_id;claudeRouteConfirm.delete(rid);claudeRouteChoice.delete(rid);claudeNextFocus='claude-route-'+keep.dataset.claudeRouteKeep;renderWatch(current);}
 });
 accountEvents.addEventListener('change',event=>{
   const input=event.target.closest('[data-route-account]');
@@ -2439,22 +2448,8 @@ function genericRoutingRow(p, a, gateway, attrs='') {
 }
 // Usage windows a provider reports through the gateway (Grok's billing credits). The first is the headline; a window
 // whose reset has passed reads "—" until the next read. Bare period labels ("Monthly") are credit windows.
-function quotaWindowsForCard(a) {
-  const windows=(Array.isArray(a.windows) ? a.windows : []).filter(w=>Number.isFinite(w?.used_pct ?? w?.used));
-  if(a.provider!=='antigravity')return windows;
-  // Google documents one shared Gemini quota. Collapse matching observations
-  // from that pool, retaining different values, reset times or measurements.
-  // https://antigravity.google/blog/changes-to-antigravity-plans/
-  const gemini=w=>w.kind==='model_quota' && typeof w.model==='string' && w.model.startsWith('gemini-');
-  const first=windows.find(gemini);
-  if(!first || !Number.isFinite(first.resets_at) || !Number.isFinite(Date.parse(first.measured_at)))return windows;
-  const shared=new Set(windows.filter(w=>gemini(w) && (w.used_pct ?? w.used)===(first.used_pct ?? first.used)
-    && w.resets_at===first.resets_at && w.measured_at===first.measured_at));
-  if(shared.size<2)return windows;
-  return windows.filter(w=>w===first || !shared.has(w)).map(w=>w===first ? {...w,label:'Gemini · shared quota'} : w);
-}
 function genericUsage(a, now=Date.now()) {
-  const windows=quotaWindowsForCard(a).map(w=>{
+  const windows=(Array.isArray(a.windows) ? a.windows : []).filter(w=>Number.isFinite(w?.used_pct ?? w?.used)).map(w=>{
     const used=Math.min(100,Math.max(0,w.used_pct ?? w.used)), due=Number.isFinite(w.resets_at) && w.resets_at*1000<=now;
     return {...w,used:due ? null : used,remaining:due ? null : 100-used};
   });
@@ -2469,48 +2464,61 @@ function endpointHost(value) {
   if(typeof value!=='string' || !value)return '';
   try { return new URL(value).host || value; } catch (_) { return value; }
 }
-function providerCreditsHtml(a) {
-  const s=a.subscription, credit=s?.ai_credits;
-  if(credit?.credit_type!=='GOOGLE_ONE_AI' || !Number.isFinite(credit.balance) || credit.balance<0)return '';
-  const age=Date.now()-Date.parse(s.checked_at), stale=!s.current || !Number.isFinite(age) || age<0 || age>900000;
-  const title='Google-reported AI credits'+(s.checked_at ? ' · As of '+dateTime(s.checked_at) : '');
-  return `<div class="reset-block" title="${esc(title)}"><span>AI credits${stale ? ' · last known' : ''}</span><strong>${esc(number(credit.balance))}</strong></div>`;
-}
 // Providers without allowance data: today's requests are the headline. With usage windows, "% remaining" leads instead.
 // API-key accounts use the same card; they never sign in, and show their endpoint instead. A provider that reports no
 // renewal date gets a Renews spot the user fills in (success today is in the section header), and no plan a badge they set.
+// Antigravity reads limits per model group: the first group's weekly allowance leads, as on other cards, then its
+// five-hour window. Other groups show when the card's widget turns them on from the card menu (saved board layout).
+const modelGroup = w => String(w?.slot || '').split(':')[0];
+function cardWidget(provider, key) {
+  const boards=layoutNow()?.boards, active=typeof window!=='undefined' && window.RouterBoards?.active;
+  const ws=(boards?.find(b=>b.id===active) || boards?.[0])?.widgets || [];
+  return ws.find(w=>w.type==='account-card' && w.options?.provider===provider && w.options.account===key) || ws.find(w=>w.type==='accounts' && w.options?.provider===provider);
+}
+function watchWindows(provider, a) {
+  const ws=Array.isArray(a.windows) ? a.windows : [], first=modelGroup(ws[0]), all=!!cardWidget(provider,a.key)?.options.allLimits;
+  const rank=w=>modelGroup(w)!==first ? 2 : w.kind==='seven_day' ? 0 : 1;
+  return ws.filter(w=>all || modelGroup(w)===first).sort((x,y)=>rank(x)-rank(y));
+}
+async function toggleModelLimits(provider, key) {
+  const w=cardWidget(provider,key);if(!w)return;
+  try { await window.RouterBoards.saveOptions(w,{allLimits:!w.options.allLimits},false); } catch (_) { $('account-announce').textContent="Couldn't save. Try again"; }
+  render();$(menuId(provider,key))?.focus();
+}
 function genericCard(p, a, gateway) {
-  const t=a.today || {}, requests=t.requests ?? a.requests ?? 0, name=accountLabel(a), u=genericUsage(a), key=isKeyAccount(a);
+  const watch=a.watch_only===true, t=a.today || {}, requests=t.requests ?? a.requests ?? 0, name=accountLabel(a), u=genericUsage(watch ? {...a,windows:watchWindows(p.id,a)} : a), key=isKeyAccount(a);
   const rejected=a.availability?.state==='auth_required' && !a.disabled, signin=rejected && !key, reauth=signin && accountActions() && !!addProvider(p.id);
   const badge=a.plan || (key && !/\bapi key\b/i.test(name) ? 'API key' : ''), host=key ? endpointHost(a.base_url) : '';
-  const googlePlan=p.id==='antigravity' && !key && a.plan_source==='provider' && a.subscription?.plan===a.plan;
-  const profileAge=Date.now()-Date.parse(a.subscription?.checked_at);
-  const planTitle=googlePlan ? 'Reported by Google'+(!a.subscription.current || !Number.isFinite(profileAge) || profileAge<0 || profileAge>900000 ? ' · last known' : '')+(a.subscription.checked_at ? ' · As of '+dateTime(a.subscription.checked_at) : '') : a.plan && a.plan_source==='user' ? 'Set by you' : '';
+  const planTitle=a.plan && a.plan_source==='user' ? 'Set by you' : '';
   const renews=!key && (a.billing_editable?.renewal===true || !!a.billing?.renewal_date) ? renewalHtml(a,true) : '';
   const focus=part=>`data-access-focus="${esc(p.id+':'+a.key+':'+part)}"`;
   const until=a.availability?.retry_at && !failed && gateway.online && ['quota_exhausted','rate_limited','provider_unavailable'].includes(a.availability.state);
-  const label=availabilityLabel(a,gateway), state=(key && label==='Sign in required' ? 'Key not accepted' : label)+(until ? ` · until ${dateTime(a.availability.retry_at*1000)}` : '');
+  // Watch-only accounts (Antigravity, read through T3's official CLI) never route: their state is the usage read's.
+  const issue=watch ? {not_signed_in:'Signed out in T3',cli_missing:'Antigravity CLI missing',cli_outdated:'Antigravity CLI outdated'}[a.error] || (a.error ? 'Usage read failed' : '') : '';
+  const label=watch ? issue : availabilityLabel(a,gateway), state=(key && label==='Sign in required' ? 'Key not accepted' : label)+(until ? ` · until ${dateTime(a.availability.retry_at*1000)}` : '');
   const success=t.success_rate==null ? null : percent(t.success_rate*100), ready=state==='Ready to route';
   // A ready account with usage shows its freshness in the state spot, as Claude cards do; other states keep priority.
-  const shown=ready ? u?.stale ? u.freshness : 'Ready' : state, tone=u && ready ? u.stale ? 'warn' : 'ok' : availabilityTone(a,label);
+  const shown=watch ? issue || u?.freshness || 'Waiting for usage data' : ready ? u?.stale ? u.freshness : 'Ready' : state;
+  const tone=watch ? !issue && u && !u.stale ? 'ok' : 'warn' : u && ready ? u.stale ? 'warn' : 'ok' : availabilityTone(a,label);
   const remaining=u?.w.remaining;
   // Pace as on Codex and Claude: five-hour and weekly windows of a fresh reading on an account in use.
   const paced=!!u && !u.stale && !a.disabled && !rejected && !failed && gateway.online!==false, pacing=paced ? windowPace(u.w,remaining) : null;
   const f=u ? forecast(u.w,remaining,paced) : null;
   const hero=u ? `<div class="account-hero"><div class="quota-label">${esc(u.label)}${u.stale ? ' · last known' : ''}</div>
-      <div class="quota-value">${remaining==null ? '—' : esc(p.id==='antigravity' ? percent(remaining).replace('%','') : number(Math.round(remaining)))+'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
-      <div class="quota-track${pacing ? ' has-pace' : ''}" role="progressbar" aria-label="${esc(name)} ${esc(u.label)} remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null ? '' : `aria-valuenow="${p.id==='antigravity' ? remaining : Math.round(remaining)}"`}${paceValueText(pacing,remaining,f)}${heroTitle(f,pacing)}><span style="width:${remaining ?? 0}%"></span>${paceBar(pacing)}</div>
-      <div class="quota-used"${heroTitle(f,pacing)}>${f?.long ? forecastHtml(f) : `<span class="requests-today">${esc(number(requests))} ${requests===1 ? 'request' : 'requests'} today</span>`}<span class="used-figure">${u.w.used==null ? 'Waiting for usage data' : esc(percent(u.w.used))+' used'}</span>${footReset(u.w)}</div></div>`
+      <div class="quota-value">${remaining==null ? '—' : esc(number(Math.round(remaining)))+'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
+      <div class="quota-track${pacing ? ' has-pace' : ''}" role="progressbar" aria-label="${esc(name)} ${esc(u.label)} remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null ? '' : `aria-valuenow="${Math.round(remaining)}"`}${paceValueText(pacing,remaining,f)}${heroTitle(f,pacing)}><span style="width:${remaining ?? 0}%"></span>${paceBar(pacing)}</div>
+      <div class="quota-used"${heroTitle(f,pacing)}>${f?.long ? forecastHtml(f) : watch ? '' : `<span class="requests-today">${esc(number(requests))} ${requests===1 ? 'request' : 'requests'} today</span>`}<span class="used-figure">${u.w.used==null ? 'Waiting for usage data' : esc(percent(u.w.used))+' used'}</span>${footReset(u.w)}</div></div>`
+    : watch ? '<div class="account-hero"><div class="quota-label">Usage</div><div class="quota-value">—</div></div>'
     : `<div class="account-hero"><div class="quota-label">Requests today</div>
       <div class="quota-value">${esc(number(requests))}<span class="remaining-word">${success==null ? '' : esc(success)+' success'}</span></div></div>`;
-  const facts=u ? `<div class="reset-block allowance-reset"><span>${u.credits ? 'Credits reset' : 'Resets'}</span><strong class="countdown" data-reset="${u.w.resets_at || ''}" title="${u.w.resets_at ? esc(dateTime(u.w.resets_at*1000)) : ''}">${countdown(u.w.resets_at)}</strong></div>${renews || `<div class="reset-block"><span>Success today</span><strong>${esc(success ?? '—')}</strong></div>`}`
-    : `<div class="reset-block"><span>Last request</span><strong>${esc(lastRequest(t.last_request_at))}</strong></div>${renews}${host ? `<div class="reset-block endpoint"><span>Endpoint</span><strong title="${esc(a.base_url)}">${esc(host)}</strong></div>` : ''}`;
+  const facts=u ? `<div class="reset-block allowance-reset"><span>${u.credits ? 'Credits reset' : 'Resets'}</span><strong class="countdown" data-reset="${u.w.resets_at || ''}" title="${u.w.resets_at ? esc(dateTime(u.w.resets_at*1000)) : ''}">${countdown(u.w.resets_at)}</strong></div>${watch ? '' : renews || `<div class="reset-block"><span>Success today</span><strong>${esc(success ?? '—')}</strong></div>`}`
+    : watch ? '' : `<div class="reset-block"><span>Last request</span><strong>${esc(lastRequest(t.last_request_at))}</strong></div>${renews}${host ? `<div class="reset-block endpoint"><span>Endpoint</span><strong title="${esc(a.base_url)}">${esc(host)}</strong></div>` : ''}`;
   return `<article class="account-card generic-card ${providerAccent(p)}-card${a.disabled || rejected ? ' is-off' : ''}" data-provider="${esc(p.id)}" data-account-key="${esc(a.key)}"${key && a.auth_index ? ` data-auth-index="${esc(a.auth_index)}"` : ''}>
-      <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${planBadge(badge,{href:googlePlan ? 'https://one.google.com/' : '',title:planTitle,browser:accountBrowserAttrs(p.id,a)})}${cardMenuButton(p.id,a,name,focus('menu'))}</div>
+      <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${planBadge(badge,{title:planTitle})}${cardMenuButton(p.id,a,name,focus('menu'))}</div>
       <div class="account-body">${hero}
       <div class="account-side">${u?.others.length ? `<div class="limit-rows">${u.others.map(w=>limitRow(w.label || 'Usage window',w,false,paced,a.fresh_until)).join('')}</div>` : ''}
       ${signin ? `<div class="account-access critical"><div class="account-access-row"><span>${icon('alert')}Sign in required</span>${reauth ? `<button type="button" class="resets-button" id="${esc(`signin-${p.id}-${a.key}`)}" data-add-provider="${esc(p.id)}" data-add-key="${esc(a.key)}" aria-haspopup="dialog">Sign in</button>` : ''}</div></div>` : ''}
-      <div class="account-bottom"><div class="account-dates">${facts}${p.id==='antigravity' && !key ? providerCreditsHtml(a) : ''}</div>${signin ? '' : statePill(shown,tone,u ? state+' · '+u.freshness : state,usageRefreshButton(p.id,a,name),`${p.id}-${a.key}${key && a.auth_index ? '-'+a.auth_index : ''}`,focus('state'))}</div>
+      <div class="account-bottom"><div class="account-dates">${facts}</div>${signin ? '' : statePill(shown,tone,u ? [state,u.freshness].filter(Boolean).join(' · ') : state,usageRefreshButton(p.id,a,name),`${p.id}-${a.key}${key && a.auth_index ? '-'+a.auth_index : ''}`,focus('state'))}</div>
       ${signin ? '' : usageRefreshNote(p.id,a)}${genericRoutingRow(p,a,gateway,key ? focus('route')+' ' : '') || reservedRoute}</div></div>
     </article>`;
 }
@@ -2541,7 +2549,7 @@ function renderProvidersContent(data) {
     section.className=`gateway generic-gateway ${accent}-gateway`;section.dataset.provider=p.id;section.dataset.accent=accent;
     section.setAttribute?.('aria-labelledby',p.id+'-heading');
     sectionSize(section,p.accounts.length);
-    section.innerHTML=`<header class="gateway-head"><div class="pool-name">${providerIcon(p)}<div><div class="gateway-title"><h2 id="${esc(p.id)}-heading">${esc(p.name)}</h2></div><div class="gateway-status">${providerStatus(p,data.gateway)}${officialStatus(data,p.id)}</div></div></div><div class="gateway-stats"><div class="pool-stat"><span>Accounts</span><strong>${p.accounts.filter(a=>a.active).length} / ${p.accounts.length}</strong></div><div class="pool-stat"><span>Via router today</span><strong id="${esc(p.id)}-today-requests">${number(stats.requests)}</strong></div><div class="pool-stat"><span>Success today</span><strong id="${esc(p.id)}-today-success">${stats.requests?percent(100*(stats.requests-stats.failures)/stats.requests):'—'}</strong></div></div></header><div class="account-grid">${layoutSort(p.id,p.accounts).map(a=>genericCard(p,a,data.gateway)).join('')}</div>`;
+    section.innerHTML=`<header class="gateway-head"><div class="pool-name">${providerIcon(p)}<div><div class="gateway-title"><h2 id="${esc(p.id)}-heading">${esc(p.name)}</h2></div><div class="gateway-status">${p.watch_only ? '' : providerStatus(p,data.gateway)}${officialStatus(data,p.id)}</div></div></div>${p.watch_only ? '' : `<div class="gateway-stats"><div class="pool-stat"><span>Accounts</span><strong>${p.accounts.filter(a=>a.active).length} / ${p.accounts.length}</strong></div><div class="pool-stat"><span>Via router today</span><strong id="${esc(p.id)}-today-requests">${number(stats.requests)}</strong></div><div class="pool-stat"><span>Success today</span><strong id="${esc(p.id)}-today-success">${stats.requests?percent(100*(stats.requests-stats.failures)/stats.requests):'—'}</strong></div></div>`}</header><div class="account-grid">${layoutSort(p.id,p.accounts).map(a=>genericCard(p,a,data.gateway)).join('')}</div>`;
   }
   if(focusId) {
     const target=$(focusId);
@@ -2963,6 +2971,9 @@ function keyFieldHtml(f, x, focus) {
   return `<div class="key-field"><label for="${esc(id)}">${esc(x.label || x.id)}${x.required ? '' : '<span>Optional</span>'}</label>${control}<p class="paste-error" id="${esc(id)}-error" role="alert"${error ? '' : ' hidden'}>${esc(error)}</p></div>`;
 }
 const gatewayVersion = c => typeof c?.version==='string' && c.version ? ' '+esc(c.version) : '';
+// Antigravity can't be added here: Google doesn't allow its sign-in through a proxy, so T3 Code holds it and the card
+// reads its limits through Google's own CLI (docs/antigravity-usage.md). The picker only says where to sign in.
+const antigravityGuide = {id:'antigravity', name:'Antigravity', accent:'gemini', kind:'guide'};
 const dialogHead = (p, title) => `<div class="dialog-head">${p ? providerIcon(p,true) : ''}<h2 id="account-dialog-title">${title}</h2></div>`;
 const dialogCancel = (label='Cancel', attrs='') => `<button type="button" class="reset-cancel" data-dialog-cancel ${attrs}>${label}</button>`;
 const dialogResult = (title, name, state) => `<div class="dialog-result" role="status"><span class="result-icon">${icon('check')}</span><h2 id="account-dialog-title">${title}</h2>${name ? `<p class="result-name">${esc(name)}</p>` : ''}${state ? `<p>${esc(state)}</p>` : ''}</div><div class="dialog-actions"><button type="button" class="reset-primary confirm" data-add-done data-autofocus>Done</button></div>`;
@@ -2999,6 +3010,9 @@ function accountDialogHtml(f) {
       <div class="dialog-actions"><button type="button" class="reset-primary danger" data-disconnect ${working ? 'disabled aria-busy="true"' : !ready ? 'disabled' : f.view==='failed' ? 'data-autofocus' : ''}>${working ? 'Disconnecting…' : f.view==='failed' ? 'Try again' : 'Disconnect'}</button></div>
       ${dialogCancel('Cancel',working ? 'disabled' : '')}`;
   }
+  if(f.kind==='guide')return `${dialogHead(antigravityGuide,'Add Antigravity account')}
+    <p class="dialog-note">Sign in to Google in T3 Code: Settings → Providers → Antigravity → Log in with Google. Its limits show here within 10 minutes.</p>
+    ${dialogCancel('Close','data-autofocus')}`;
   if(f.kind==='key') {
     const p=addProvider(f.provider) || {id:f.provider,name:f.provider}, working=f.view==='working';
     if(f.view==='done') {
@@ -3020,12 +3034,12 @@ function accountDialogHtml(f) {
     const untested=compat?.tested===false && compat.supported!==false ? `<p class="dialog-warn">${icon('alert')}<span>Gateway${gatewayVersion(compat)} hasn't been tested with this dashboard.</span></p>` : '';
     // Keep unknown providers with shared display names distinguishable, too.
     const shared=c=>list.filter(o=>o.name===c.name).length>1;
-    const signins=list.filter(c=>c.kind!=='api_key'), keys=list.filter(c=>c.kind==='api_key'), first=signins[0] || keys[0];
+    const signins=list.filter(c=>c.kind!=='api_key').concat(antigravityGuide), keys=list.filter(c=>c.kind==='api_key'), first=signins[0] || keys[0];
     // Sign-ins and API keys are two groups once both exist. Under its heading an API key needs only its provider's name.
     const grouped=signins.length && keys.length;
     const option=c=>{
       const short=grouped && c.kind==='api_key' ? c.name.replace(/\s+API key$/i,'') : c.name;
-      return `<button type="button" class="provider-option" data-add-pick="${esc(c.id)}" ${short!==c.name ? `aria-label="${esc(c.name)}" ` : ''}${c===first ? 'data-autofocus' : ''}>${providerIcon(c,true)}<span>${esc(short)}</span>${c.kind==='api_key' ? '' : `<small>${c.login==='device' ? 'Code' : 'Browser'}${shared(c) ? ' · '+esc(c.id) : ''}</small>`}</button>`;
+      return `<button type="button" class="provider-option" data-add-pick="${esc(c.id)}" ${short!==c.name ? `aria-label="${esc(c.name)}" ` : ''}${c===first ? 'data-autofocus' : ''}>${providerIcon(c,true)}<span>${esc(short)}</span>${c.kind==='api_key' ? '' : `<small>${c.kind==='guide' ? 'T3 Code' : c.login==='device' ? 'Code' : 'Browser'}${shared(c) ? ' · '+esc(c.id) : ''}</small>`}</button>`;
     };
     const group=(id,title,items)=>!items.length ? '' : grouped
       ? `<h3 class="provider-group" id="add-group-${id}">${title}</h3><div class="provider-list ${id}-list" role="group" aria-labelledby="add-group-${id}">${items.map(option).join('')}</div>`
@@ -3090,6 +3104,7 @@ function openAdd(provider=null, reauth=null, opener=null) {
 async function startAdd(f, provider=f.provider) {
   if(accountFlow!==f || !accountActions())return;
   clearAccountTimers();
+  if(provider===antigravityGuide.id){Object.assign(f,{kind:'guide',view:'guide'});renderAccountDialog();return;}
   // An API key needs no sign-in session: the picker turns into the key's form.
   if(addProvider(provider)?.kind==='api_key') {
     Object.assign(f,{kind:'key',provider,view:'form',values:{},fieldErrors:{},error:'',account:null,section:null});
@@ -3366,7 +3381,9 @@ function openCardMenu(button) {
   const editable=a.billing_editable;
   const billing=`${editable?.plan===true ? '<button type="button" role="menuitem" data-menu-plan>Set plan…</button>' : ''}${editable?.renewal===true ? '<button type="button" role="menuitem" data-menu-billing>Set renewal date…</button>' : ''}`;
   const moves=cardMoves(button),wid=button.closest('.w-account-card')?.dataset.wid;
-  pop.innerHTML=window.RouterBoards?.customizing ? wid?'':moves || '<span class="empty-state">No other cards to move</span>' : isKeyAccount(a) ? moves+disconnect : `${billing}<button type="button" role="menuitem" data-menu-signin${signin ? '' : ' aria-disabled="true"'}>Sign in again${signin ? '' : '<small>Not available for this provider</small>'}</button><hr>${moves}${disconnect}`;
+  const groups=a.watch_only ? [...new Set((a.windows || []).map(modelGroup))].slice(1) : [], shown=cardWidget(provider,key)?.options.allLimits;
+  const limits=groups.length && cardWidget(provider,key) ? `<button type="button" role="menuitem" data-menu-limits>${shown ? 'Hide' : 'Show'} ${esc(groups.join(' and '))}</button>` : '';
+  pop.innerHTML=window.RouterBoards?.customizing ? wid?'':moves || '<span class="empty-state">No other cards to move</span>' : a.watch_only ? [limits,moves].filter(Boolean).join('<hr>') || '<span class="empty-state">No other cards to move</span>' : isKeyAccount(a) ? moves+disconnect : `${billing}<button type="button" role="menuitem" data-menu-signin${signin ? '' : ' aria-disabled="true"'}>Sign in again${signin ? '' : '<small>Not available for this provider</small>'}</button><hr>${moves}${disconnect}`;
   if(wid)pop.innerHTML+=`${window.RouterBoards?.customizing?'':'<hr>'}<button type="button" role="menuitem" data-menu-widget="${esc(wid)}">Customize this widget</button>`;
   pop.setAttribute('aria-label',`Account actions · ${accountLabel(a)}`);
   cardMenu={provider,key,authIndex};button.setAttribute('aria-expanded','true');
@@ -3450,7 +3467,8 @@ $('card-menu').addEventListener('click',event=>{
   if(item.matches('[data-menu-billing],[data-menu-plan]')) {
     const a=actionAccount(provider,key,authIndex);
     if(a && openAccountDialog(billingFlow(provider,a,item.hasAttribute('data-menu-plan') ? 'plan' : 'renewal_date'),opener))renderAccountDialog();
-  } else if(item.dataset.menuMove)moveCard(provider,key,authIndex,Number(item.dataset.menuMove));
+  } else if(item.hasAttribute('data-menu-limits'))toggleModelLimits(provider,key);
+  else if(item.dataset.menuMove)moveCard(provider,key,authIndex,Number(item.dataset.menuMove));
   else if(item.hasAttribute('data-menu-signin'))openAdd(provider,key,opener);else openDisconnect(provider,key,opener,authIndex);
 });
 $('credits-pop').addEventListener('change',event=>{if(event.target.id==='credits-switch' && creditsOpen!==null)saveCredits(creditsOpen,event.target.checked);});

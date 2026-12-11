@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish private main to the public copy when it has moved; notify only on failure
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/personal-codex-router/publish-public-copy.py
+UMask=0077
+TimeoutStartSec=20min
+Nice=10
+NoNewPrivileges=true

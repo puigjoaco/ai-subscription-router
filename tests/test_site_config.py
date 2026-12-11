@@ -288,6 +288,7 @@ class HostInstallerTests(unittest.TestCase):
             for context in (patch.object(installer.site_config, 'load', return_value=site),
                             patch.object(installer, 'DEST', self.root / 'installed'),
                             patch.object(installer, 'OPS', self.root), patch.object(installer, 'MOVE_REQUESTS', requests),
+                            patch.object(installer, 'LEGACY_RELEASE_TIMER', self.root / 'absent-release-check.timer'),
                             patch.object(installer, 'write_site'),
                             patch.object(installer, 'write_previews'), patch.object(installer, 'install_file'),
                             patch.object(installer, 'pre_apply_backup'), patch.object(installer, 'prepare_watch_paths'),

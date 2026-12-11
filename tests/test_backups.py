@@ -229,6 +229,13 @@ class BackupTests(unittest.TestCase):
         found = sorted(p.name for p in backup.regular_files([auth]))
         self.assertEqual(found, ['codex-a.json', 'codex-a.json.lock', 'codex-a.json.tmp.XYZ'])
 
+    def test_antigravity_usage_home_is_not_backed_up(self):
+        scratch = self.root / 'state/antigravity-usage-home/.gemini/antigravity-cli'
+        scratch.mkdir(parents=True)
+        (scratch / 'conversation_summaries.db').write_bytes(b'')
+        (self.root / 'state/notes.json').write_text('{}')
+        self.assertEqual(backup.regular_files([self.root / 'state']), [self.root / 'state/notes.json'])
+
     def test_retention_preserves_two_latest_and_unmanaged_directories(self):
         now = dt.datetime(2026, 9, 24, tzinfo=dt.timezone.utc)
         names = ['20260801T040000Z', '20260802T040000Z', '20260803T040000Z', '20260923T040000Z']

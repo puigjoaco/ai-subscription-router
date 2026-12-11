@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('installer', ROOT / 'scripts/install-operations.py')
 installer = importlib.util.module_from_spec(spec)
@@ -125,6 +127,12 @@ class InstallOperationsTests(unittest.TestCase):
         for suffix in ('service', 'timer'):
             name = 'personal-codex-router-provider-status.' + suffix
             self.assertIn((ROOT / 'scripts' / name, Path('/etc/systemd/system') / name, 0o644), files)
+
+    def test_full_install_excludes_public_copy_publisher_units(self):
+        files = installer.install_files()
+        self.assertIn((ROOT / 'scripts/publish-public-copy.py',
+                       installer.DEST / 'publish-public-copy.py', 0o755), files)
+        self.assertFalse(any('publish-copy' in dest.name for _, dest, _ in files))
 
     def test_provider_status_user_creation_reuse_and_unsafe_identity_rejection(self):
         user = SimpleNamespace(pw_uid=987, pw_gid=987, pw_dir='/nonexistent', pw_shell='/usr/sbin/nologin')
@@ -380,6 +388,10 @@ class InstallOperationsTests(unittest.TestCase):
         self.assertIn(ROOT / 'scripts/personal-codex-router-move.path', units)
         for unit in units:
             with self.subTest(unit=unit):
+                if unit.name in ('personal-codex-router-publish-copy.service',
+                                  'personal-codex-router-publish-copy.timer'):
+                    self.assertNotIn(unit, sources)
+                    continue
                 self.assertIn(unit, sources)
                 unit_dir = installer.USER_UNIT_DIR if unit.name in {
                     'personal-codex-router-' + suffix for suffix in installer.USER_UNITS
@@ -444,6 +456,8 @@ class InstallOperationsTests(unittest.TestCase):
             config, guard = root / 'previews.json', root / 'guard.nft'
             config.write_text('{}')
             guard.write_text('Personal project previews IPv4')
+            old_release_timer = root / 'personal-codex-router-release-check.timer'
+            old_release_timer.write_text('old timer')
             (root / 'backup.json').write_text(json.dumps({'snapshot': 'fixture'}))
             user = SimpleNamespace(pw_uid=1234, pw_gid=1235, pw_dir=str(root))
             heavy = root / '.local/bin/heavy'
@@ -467,6 +481,7 @@ class InstallOperationsTests(unittest.TestCase):
             patches = [patch('sys.argv', ['install-operations.py', '--apply']),
                        patch.object(installer, 'OPS', root), patch.object(installer, 'CONFIG', config),
                        patch.object(installer, 'GUARD', guard), patch.object(installer, 'MOVE_REQUESTS', requests),
+                       patch.object(installer, 'LEGACY_RELEASE_TIMER', old_release_timer),
                        patch.object(installer.os, 'geteuid', return_value=0),
                        patch.object(installer.os, 'chown'), patch.object(Path, 'mkdir'), patch.object(Path, 'chmod'),
                        patch.object(installer.grp, 'getgrnam', return_value=SimpleNamespace(gr_gid=2345)),
@@ -482,7 +497,17 @@ class InstallOperationsTests(unittest.TestCase):
                        patch.object(installer, 'install_file', install_file), redirect_stdout(io.StringIO())]
             for context in patches:
                 stack.enter_context(context)
+            model_watcher = stack.enter_context(patch.object(installer, 'install_model_watcher'))
+            calls.attach_mock(model_watcher, 'model_watcher')
             self.assertEqual(installer.main(), 0)
+            removal = next(i for i, call in enumerate(command.call_args_list)
+                           if call.args == ('rm', '-f', str(old_release_timer)))
+            self.assertEqual(command.call_args_list[removal - 1].args,
+                             ('systemctl', 'disable', '--now', old_release_timer.name))
+            self.assertEqual(command.call_args_list[removal + 1].args, ('systemctl', 'daemon-reload'))
+            watcher_index = next(i for i, call in enumerate(calls.mock_calls) if call[0] == 'model_watcher')
+            self.assertGreater(watcher_index, max(i for i, call in enumerate(calls.mock_calls)
+                                                  if call[0] == 'install_file'))
             self.plugin_step.assert_called_once_with(apply=True, skip=False, gateway_pid='123')
             self.assertEqual(install_file.call_count, len(files))
             self.mock_provider_user.assert_called_once_with()
@@ -492,7 +517,7 @@ class InstallOperationsTests(unittest.TestCase):
             self.assertTrue(any(call.args[:3] == ('systemctl', 'enable', '--now') and
                                 'personal-codex-router-request-outcomes.timer' in call.args
                                 for call in command.call_args_list))
-            for timer in ('retention', 'release-check'):
+            for timer in ('retention', 'gateway-upgrade'):
                 self.assertTrue(any(call.args[:3] == ('systemctl', 'enable', '--now') and
                                     'personal-codex-router-' + timer + '.timer' in call.args
                                     for call in command.call_args_list))
@@ -501,6 +526,7 @@ class InstallOperationsTests(unittest.TestCase):
             user_command.assert_any_call(user, 'restart', 'personal-codex-router-claude-redeemer.service')
             user_command.assert_any_call(user, 'enable', '--now', 'personal-codex-router-claude-keepalive.timer')
             user_command.assert_any_call(user, 'enable', '--now', 'personal-codex-router-nightly-tests.timer')
+            self.assertFalse(any('publish-copy' in str(call) for call in user_command.call_args_list))
             last_install = max(i for i, call in enumerate(calls.mock_calls) if call[0] == 'install_file')
             restarts = [i for i, call in enumerate(calls.mock_calls) if 'restart' in call.args]
             self.assertEqual(len(restarts), 2)
@@ -524,6 +550,81 @@ class InstallOperationsTests(unittest.TestCase):
             self.plugin_step.side_effect = plugin_changed_pid
             with self.assertRaisesRegex(RuntimeError, 'protected process changed'):
                 installer.main()
+
+    def test_model_watcher_units_and_legacy_retirement(self):
+        dests = {dest for _, dest, _ in installer.install_files()}
+        for suffix in ('service', 'timer'):
+            self.assertIn(Path('/etc/systemd/system/personal-codex-router-model-access.' + suffix), dests)
+        unit = installer.render_unit((ROOT / 'scripts/personal-codex-router-model-access.service').read_text())
+        self.assertIn('Group=operator', unit.splitlines())
+        self.assertIn('-' + str(installer.MODEL_CATALOG), unit)
+        # name, legacy units present, new timer state, expected commands, error
+        enable = ('systemctl', 'enable', '--now', 'personal-codex-router-model-access.timer')
+        state = ('systemctl', 'show', '-p', 'ActiveState', '--value', 'personal-codex-router-model-access.timer')
+        disable = ('systemctl', 'disable', '--now', 'codex-router-model-access.timer',
+                   'codex-router-model-access.service')
+        cases = [('plain install', False, 'active', [enable], None),
+                 ('hand-made units retired', True, 'active', [enable, state, disable, ('systemctl', 'daemon-reload')], None),
+                 ('inactive new timer keeps legacy', True, 'inactive', [enable, state], RuntimeError)]
+        for name, legacy, active, expected, error in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                units = [root / 'codex-router-model-access.timer', root / 'codex-router-model-access.service',
+                         root / 'codex-router-model-access.service.d']
+                if legacy:
+                    units[0].write_text('timer')
+                    units[1].write_text('service')
+                    units[2].mkdir()
+                    (units[2] / 'catalog-overlay.conf').write_text('drop-in')
+                command = Mock(side_effect=lambda *args, **kwargs: active)
+                with patch.object(installer, 'LEGACY_MODEL_UNITS', units), \
+                        patch.object(installer, 'MODEL_CATALOG', root / 'catalog'), \
+                        patch.object(installer.os, 'chown'), \
+                        patch.object(installer.grp, 'getgrnam', return_value=SimpleNamespace(gr_gid=2345)), \
+                        patch.object(installer, 'command', command), \
+                        patch.object(installer, 'ensure_model_catalog_config', return_value='ok'), \
+                        redirect_stdout(io.StringIO()):
+                    if error:
+                        with self.assertRaises(error):
+                            installer.install_model_watcher()
+                    else:
+                        installer.install_model_watcher()
+                self.assertEqual([call.args for call in command.call_args_list], expected)
+                self.assertEqual((root / 'catalog').stat().st_mode & 0o7777, 0o2750)
+                self.assertEqual([path.exists() for path in units], [legacy and bool(error)] * 3)
+
+    def test_model_catalog_config_added_only_when_gateway_and_catalogs_are_ready(self):
+        plain = b'config-version: 8\nserver:\n  port: 8317\n'
+        ready = plain + b'models:\n  catalog: "%s"\n  codex-catalog: "%s"\n' % tuple(
+            value.encode() for value in installer.MODEL_SOURCES.values())
+        custom = plain + b'models:\n  catalog: https://example.com/models.json\n'
+        # name, config, gateway version, catalog validity before/after a watcher run, message, edited
+        cases = [
+            ('old gateway', plain, ('8.0.44', (8, 0, 44)), [True], 'upgrade CLIProxyAPI to 8.0.45', False),
+            ('unknown gateway', plain, (None, None), [True], 'version unknown', False),
+            ('already set', ready, ('8.1.12', (8, 1, 12)), [True], 'already reads', False),
+            ('custom catalogs kept', custom, ('8.1.12', (8, 1, 12)), [True], 'other catalogs', False),
+            ('catalogs missing', plain, ('8.0.79', (8, 0, 79)), [False, False], 'not built yet', False),
+            ('built by a watcher run', plain, ('8.0.79', (8, 0, 79)), [False, True], 'added', True),
+            ('valid catalogs', plain, ('8.1.12', (8, 1, 12)), [True], 'added', True),
+        ]
+        for name, raw, version, validity, message, edited in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'config.yaml'
+                path.write_bytes(raw)
+                inode = path.stat().st_ino
+                run = Mock()
+                with patch.object(installer, 'GATEWAY_CONFIG', path), \
+                        patch.object(installer, 'gateway_version', return_value=version), \
+                        patch.object(installer, 'model_catalogs_valid', side_effect=validity), \
+                        patch.object(installer.subprocess, 'run', run):
+                    result = installer.ensure_model_catalog_config()
+                self.assertIn(message, result)
+                self.assertEqual(path.stat().st_ino, inode)
+                self.assertEqual(path.read_bytes() == raw, not edited)
+                if edited:
+                    self.assertEqual(yaml.safe_load(path.read_bytes())['models'], installer.MODEL_SOURCES)
+                self.assertEqual(run.called, validity[0] is False)
 
     def test_move_readiness_requires_active_path_unit_and_request_directory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -570,7 +671,8 @@ class InstallOperationsTests(unittest.TestCase):
         paths = installer.backup_paths(files)
         for _, dest, _ in files:
             self.assertIn(dest, paths)
-        for path in (installer.ROUTING, installer.OPS, installer.WATCH, installer.CONFIG.parent, installer.GUARD):
+        for path in (installer.ROUTING, installer.OPS, installer.WATCH, installer.CONFIG.parent, installer.GUARD,
+                     *installer.LEGACY_MODEL_UNITS, installer.LEGACY_RELEASE_TIMER):
             self.assertIn(path, paths)
 
     def test_full_install_backup_keeps_credit_spending_controls(self):
@@ -677,10 +779,11 @@ class InstallOperationsTests(unittest.TestCase):
             root = Path(directory)
             routing, ops, watch = root / 'routing', root / 'ops', root / 'watch'
             config, guard, helper = root / 'config/previews.json', root / 'guard.nft', root / 'router-preview'
+            old_release_timer = root / 'personal-codex-router-release-check.timer'
             paths = [routing / name for name in ('baseline.json', 'selection.json', 'status.json')]
             paths += [ops / name for name in ('backup.json', 'deployment.json')]
             paths += [watch / 'claude.json']
-            paths += [config, guard, helper]
+            paths += [config, guard, helper, old_release_timer]
             for path in paths:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps({'fixture': path.name}) if path.suffix == '.json' else 'fixture')
@@ -695,7 +798,9 @@ class InstallOperationsTests(unittest.TestCase):
             files = [(ROOT / 'scripts/router-preview.py', helper, 0o755)]
             with patch.object(installer, 'ROUTING', routing), patch.object(installer, 'OPS', ops), \
                     patch.object(installer, 'WATCH', watch), patch.object(installer, 'CONFIG', config), \
-                    patch.object(installer, 'GUARD', guard):
+                    patch.object(installer, 'GUARD', guard), \
+                    patch.object(installer, 'LEGACY_MODEL_UNITS', []), \
+                    patch.object(installer, 'LEGACY_RELEASE_TIMER', old_release_timer):
                 installer.pre_apply_backup(module, files)
             module.run.assert_called_once_with()
             self.assertIs(module.sources, original_sources)
@@ -715,7 +820,8 @@ class InstallOperationsTests(unittest.TestCase):
         destinations = {dest for _, dest, _ in files}
         self.assertIn(installer.DEST / 'dashboard/server.py', destinations)
         self.assertIn(installer.DEST / 'collect-claude-usage.py', destinations)
-        for suffix in ('claude-b-usage.service', 'claude-b-usage.timer'):
+        self.assertIn(installer.DEST / 'collect-antigravity-usage.py', destinations)
+        for suffix in ('claude-b-usage.service', 'claude-b-usage.timer', 'antigravity-usage.service', 'antigravity-usage.timer'):
             self.assertIn(installer.USER_UNIT_DIR / ('personal-codex-router-' + suffix), destinations)
         self.assertNotIn(installer.USER_UNIT_DIR / 'personal-codex-router-claude-redeemer.service', destinations)
         self.assertNotIn(Path('/etc/systemd/system/personal-codex-router-preview.service'), destinations)
@@ -789,7 +895,8 @@ class InstallOperationsTests(unittest.TestCase):
                                'personal-codex-router-preview.service')])
             self.assertIn(('systemctl', 'daemon-reload'), [c.args for c in command.call_args_list])
             self.assertEqual([c.args for c in user_command.call_args_list], [
-                (user, 'daemon-reload'), (user, 'enable', '--now', 'personal-codex-router-claude-b-usage.timer')])
+                (user, 'daemon-reload'), (user, 'enable', '--now', 'personal-codex-router-claude-b-usage.timer'),
+                (user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer')])
 
     def test_pre_apply_backup_rejects_symlinked_targets(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:

@@ -1,0 +1,20 @@
+[Unit]
+Description=Check account model access and overlay new Codex models on the gateway catalog
+After=cliproxyapi.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=@DESKTOP_USER@
+ExecStart=/usr/bin/python3 /opt/personal-codex-router/watch-model-access.py
+TimeoutStartSec=240
+UMask=0027
+StateDirectory=codex-router-model-access
+StateDirectoryMode=0750
+PrivateTmp=false
+ProtectSystem=strict
+ProtectHome=read-only
+# Overlay catalogs the gateway reads (models.catalog / models.codex-catalog).
+ReadWritePaths=/var/lib/codex-router-model-access -/var/lib/codex-router-model-catalog
+NoNewPrivileges=true

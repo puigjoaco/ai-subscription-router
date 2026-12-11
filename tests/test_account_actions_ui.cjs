@@ -134,12 +134,18 @@ const expires=minutes=>new FakeDate(clock+minutes*60000).toISOString();
   c.openAdd(null,null,opener);
   assert.equal(dialog.open,true);
   const options=dialog.querySelectorAll('.provider-option');
-  assert.deepEqual(options.map(o=>[o.children[1].textContent,o.querySelector('small').textContent]),[['Claude','Browser'],['Grok','Code'],['Kimi Code (China)','Code'],['Kimi Code (Global)','Code']]);
+  assert.deepEqual(options.map(o=>[o.children[1].textContent,o.querySelector('small').textContent]),[['Claude','Browser'],['Grok','Code'],['Kimi Code (China)','Code'],['Kimi Code (Global)','Code'],['Antigravity','T3 Code']]);
   assert.equal(document.activeElement,options[0]);
+  // Antigravity only says where to sign in: no gateway session starts.
+  await click(options[4]);
+  assert.equal(calls.length,0);assert.match(html(),/Add Antigravity account/);assert.match(html(),/Log in with Google/);
+  await click(button('[data-dialog-cancel]'));assert.equal(dialog.open,false);
+  c.openAdd(null,null,opener);
+  const again=dialog.querySelectorAll('.provider-option');
 
   // Code path: picking starts at once; the code shows large with Copy; opening the page copies it; polling finishes on its own.
   reply(200,{session:'s-grok',provider:'xai',flow:'device',url:'https://auth.x.ai/device?user_code=WDJB-MJHT',user_code:'WDJB-MJHT',expires_at:expires(15)});
-  await click(options[1]);
+  await click(again[1]);
   assert.deepEqual(calls[0],{url:'/api/accounts/add/start',method:'POST',body:{provider:'xai'}});
   assert.match(html(),/Add Grok account/);assert.equal(button('.code-box code').textContent,'WDJB-MJHT');
   assert.equal(button('[data-add-open]').getAttribute('href'),'https://auth.x.ai/device?user_code=WDJB-MJHT');
@@ -408,6 +414,18 @@ const expires=minutes=>new FakeDate(clock+minutes*60000).toISOString();
   assert.deepEqual(menu.querySelectorAll('[role=menuitem]').map(i=>[i.textContent,i.getAttribute('aria-disabled')]),[['Sign in againNot available for this provider','true'],['Disconnect…',null]]);
   menu.dispatch('click',{target:menu.querySelector('[data-menu-signin]')});assert.equal(dialog.open,false,'a disabled item does nothing');
   menu.dispatch('keydown',{key:'Escape'});unmount(metaButton);
+  // Antigravity's menu turns its other model groups on and off in the card's widget options.
+  const agWindows=['Gemini Models:5h','Gemini Models:weekly','Claude and GPT models:5h'].map(slot=>({slot,used:10}));
+  c.fixture.providers.push({id:'antigravity',name:'Antigravity',watch_only:true,accounts:[{key:'antigravity',provider:'antigravity',watch_only:true,windows:agWindows}]});
+  const agWidget={id:'ag',type:'accounts',options:{provider:'antigravity'}}, saved=[];
+  c.window.RouterBoards={active:'overview',layout:{boards:[{id:'overview',widgets:[agWidget]}]},saveOptions:async(w,patch)=>{saved.push(patch);Object.assign(w.options,patch);}};
+  const agButton=mount(new Node('button',{id:'menu-antigravity-antigravity','data-menu-provider':'antigravity','data-menu-key':'antigravity'}));
+  agButton.getBoundingClientRect=menuButton.getBoundingClientRect;c.openCardMenu(agButton);
+  assert.deepEqual(menu.querySelectorAll('[role=menuitem]').map(i=>i.textContent),['Show Claude and GPT models']);
+  menu.dispatch('click',{target:menu.querySelector('[data-menu-limits]')});await flush();
+  assert.equal(JSON.stringify(saved),'[{"allLimits":true}]');c.openCardMenu(agButton);
+  assert.deepEqual(menu.querySelectorAll('[role=menuitem]').map(i=>i.textContent),['Hide Claude and GPT models']);
+  menu.dispatch('keydown',{key:'Escape'});unmount(agButton);c.fixture.providers.pop();delete c.window.RouterBoards;
   // Sign in again from the menu goes straight to that provider's sign-in, over Tailscale too.
   c.openCardMenu(menuButton);
   reply(200,{session:'s-menu',provider:'xai',flow:'device',url:'https://auth.x.ai/device',user_code:'MMMM-NNNN',expires_at:expires(15)});
@@ -537,7 +555,7 @@ const expires=minutes=>new FakeDate(clock+minutes*60000).toISOString();
   c.openAdd(null,null,opener);
   assert.deepEqual(dialog.querySelectorAll('.provider-group').map(g=>g.textContent),['Sign in','API keys']);
   const lists=dialog.querySelectorAll('.provider-list'), keyOptions=lists[1].querySelectorAll('.provider-option');
-  assert.equal(lists[0].querySelectorAll('.provider-option').length,4);assert.equal(lists[1].getAttribute('aria-labelledby'),'add-group-key');
+  assert.equal(lists[0].querySelectorAll('.provider-option').length,5);assert.equal(lists[1].getAttribute('aria-labelledby'),'add-group-key');
   assert.deepEqual(keyOptions.map(o=>[o.children[1].textContent,o.getAttribute('aria-label'),o.children[0].className,o.querySelector('small')]),
     [['Anthropic','Anthropic API key','provider-icon claude-mark',null],['Other OpenAI-compatible API',null,'provider-icon compat-mark',null]],
     'under the API keys heading a key option reads as its provider');
@@ -600,7 +618,7 @@ const expires=minutes=>new FakeDate(clock+minutes*60000).toISOString();
   // Gateway versions: an untested one warns in the picker; an unsupported one explains the empty picker.
   reset();c.fixture.gateway_compat={version:'8.0.52',tested:false,supported:true};
   c.openAdd(null,null,opener);
-  assert.match(html(),/Gateway 8\.0\.52 hasn't been tested with this dashboard\./);assert.equal(dialog.querySelectorAll('.provider-option').length,4);
+  assert.match(html(),/Gateway 8\.0\.52 hasn't been tested with this dashboard\./);assert.equal(dialog.querySelectorAll('.provider-option').length,5);
   await click(button('[data-dialog-cancel]'));
   reset();c.fixture.gateway_compat={version:'8.0.47',tested:true,supported:true};
   c.openAdd(null,null,opener);assert.doesNotMatch(html(),/hasn't been tested|support gateway/);await click(button('[data-dialog-cancel]'));

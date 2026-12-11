@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly public copy publish
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+Unit=personal-codex-router-publish-copy.service
+
+[Install]
+WantedBy=timers.target

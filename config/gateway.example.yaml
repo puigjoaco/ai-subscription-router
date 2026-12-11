@@ -1,5 +1,10 @@
-# CLIProxyAPI 8.0.79; replace the example client key before connecting clients.
+# CLIProxyAPI 8.1.12; replace the example client key before connecting clients.
 config-version: 8
+models:
+  # Upstream catalogs plus account-visible Codex models upstream lacks, written by
+  # watch-model-access.py; the gateway hot-reloads this section without a restart.
+  catalog: /var/lib/codex-router-model-catalog/models.json
+  codex-catalog: /var/lib/codex-router-model-catalog/codex_client_models.json
 server:
   host: 127.0.0.1
   port: 8317

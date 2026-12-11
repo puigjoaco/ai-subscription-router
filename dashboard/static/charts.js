@@ -103,10 +103,16 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
           prev: [...]|null, labels: [{label, tip}], xTicks: [i], current: i|null, unit, height, label, pickable,
           onPick(i, key|null), prevName, pickText, axis: false (no y axis), hover: false }
    Rows that are null are buckets with nothing to draw yet (later today). */
-function barPath(x, y, w, h, r, color, opacity, key) {
+// Whole-pixel square bars: fractional edges blur each colour differently, so stacked segments looked misaligned.
+function barPath(x, y, w, h, color, opacity, key) {
   const k = key ? ` data-k="${esc(key)}"` : '';
-  if (r <= 0 || h < r * 2) return `<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${w.toFixed(2)}" height="${h.toFixed(2)}" fill="${color}" opacity="${opacity}"${k}/>`;
-  return `<path d="M${x.toFixed(2)},${(y + h).toFixed(2)}V${(y + r).toFixed(2)}Q${x.toFixed(2)},${y.toFixed(2)} ${(x + r).toFixed(2)},${y.toFixed(2)}H${(x + w - r).toFixed(2)}Q${(x + w).toFixed(2)},${y.toFixed(2)} ${(x + w).toFixed(2)},${(y + r).toFixed(2)}V${(y + h).toFixed(2)}Z" fill="${color}" opacity="${opacity}"${k}/>`;
+  const x0 = Math.round(x), y0 = Math.round(y), x1 = Math.max(x0 + 1, Math.round(x + w)), y1 = Math.max(y0 + 1, Math.round(y + h));
+  return `<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" fill="${color}" opacity="${opacity}"${k}/>`;
+}
+// A neutral 1px frame just outside a bar, on the same pixels barPath uses.
+function barEdge(x, y, w, h) {
+  const x0 = Math.round(x), y0 = Math.round(y), x1 = Math.max(x0 + 1, Math.round(x + w)), y1 = Math.max(y0 + 1, Math.round(y + h));
+  return `<rect class="bar-edge" x="${x0 - .5}" y="${y0 - .5}" width="${x1 - x0 + 1}" height="${y1 - y0 + 1}"/>`;
 }
 const BAR_KINDS = ['stacked', 'bars', 'grouped'];
 function time(host, cfg) {
@@ -166,7 +172,7 @@ function drawTime(host, box) {
           const v = r[key.key];
           if (!isNum(v) || v <= 0) return;
           const x = cx(i) - gw / 2 + j * (w + gap), h = Math.max(1, base - y(v));
-          g += barPath(x, base - h, w, h, Math.min(2, w / 2), key.color, op, key.key);
+          g += barPath(x, base - h, w, h, key.color, op, key.key) + (key.edge ? barEdge(x, base - h, w, h) : '');
         });
         if (cfg.prev?.[i]) gkeys.forEach((key, j) => {
           const pv = cfg.prev[i][key.key];
@@ -177,14 +183,14 @@ function drawTime(host, box) {
       } else {
         let cum = 0;
         const list = keys.filter(key => isNum(r[key.key]) && r[key.key] > 0);
-        list.forEach((key, j) => {
+        list.forEach(key => {
           const v = r[key.key], y0 = y(sc.lo + cum), y1 = y(sc.lo + cum + v);
           cum += v;
-          let h = y0 - y1;
-          if (j > 0) h -= 2;
-          if (h < .8) h = .8;
-          g += barPath(cx(i) - bw / 2, y1, bw, h, j === list.length - 1 ? Math.min(2, bw / 2) : 0, key.color, op, key.key);
+          g += barPath(cx(i) - bw / 2, y1, bw, y0 - y1, key.color, op, key.key);
         });
+        // A neutral 1px frame gives every colour the same outer edge; on RGB-stripe screens a reddish segment
+        // otherwise looks a third of a pixel left of a green one.
+        if (list.length) g += barEdge(cx(i) - bw / 2, y(sc.lo + cum), bw, base - y(sc.lo + cum));
         if (prevT && isNum(prevT[i]) && prevT[i] > 0) {
           const yy = y(prevT[i]).toFixed(1);
           g += `<line class="ghost-cap" x1="${(cx(i) - bw / 2 - 3).toFixed(1)}" x2="${(cx(i) + bw / 2 + 3).toFixed(1)}" y1="${yy}" y2="${yy}"/>`;

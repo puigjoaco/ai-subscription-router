@@ -30,7 +30,6 @@ import signin
 LOGIN_URLS = {
     'claude': 'https://claude.ai/oauth/authorize?state=fixture-state',
     'codex': 'https://auth.openai.com/oauth/authorize?state=fixture-state',
-    'antigravity': 'https://accounts.google.com/o/oauth2/v2/auth?state=fixture-state',
     'xai': 'https://accounts.x.ai/oauth2/device?user_code=ABCD-1234',
     'kimi': 'https://auth.kimi.com/authorize?user_code=ABCD-1234',
     'kimi-ai': 'https://auth.kimi.ai/authorize?user_code=ABCD-1234',
@@ -81,9 +80,9 @@ class Gateway:
                     result = {'models': outer.runtime_models}
                 elif split.path == '/v8/management/oauth/auth-url':
                     provider = query['provider'][0]
-                    if query.get('is_webui') != ['true' if outer.is_webui and provider in ('claude', 'codex', 'antigravity') else 'false']:
+                    if query.get('is_webui') != ['true' if outer.is_webui and provider in ('claude', 'codex') else 'false']:
                         raise AssertionError('Incorrect WebUI callback mode')
-                    flow = 'browser' if provider in ('claude', 'codex', 'antigravity') else 'device'
+                    flow = 'browser' if provider in ('claude', 'codex') else 'device'
                     result = {'status': 'ok', 'url': outer.login_url or LOGIN_URLS[provider],
                               'state': 'fixture-state', 'flow': flow, 'expires_in': 60}
                     if flow == 'device':
@@ -175,7 +174,7 @@ class AddAccountsTests(unittest.TestCase):
         for provider in LOGIN_URLS:
             with self.subTest(provider=provider):
                 result = self.adds.start(provider)
-                self.assertIs(result['auto_callback'], provider in ('claude', 'codex', 'antigravity'))
+                self.assertIs(result['auto_callback'], provider in ('claude', 'codex'))
                 if result['flow'] == 'browser':
                     port, path = account_add.FLOWS[provider][2:]
                     callback = f'http://localhost:{port}{path}?code=synthetic&state=fixture-state'
@@ -436,7 +435,7 @@ class AddAccountsTests(unittest.TestCase):
         self.assertNotIn('account', result)
 
     def test_all_browser_callbacks_validated_and_forwarded_as_data(self):
-        for provider in ('claude', 'codex', 'antigravity'):
+        for provider in ('claude', 'codex'):
             handle = self.start(provider)
             _, _, port, path = account_add.FLOWS[provider]
             callback = f'http://localhost:{port}{path}?code=synthetic&state=fixture-state'
@@ -484,8 +483,8 @@ class AddAccountsTests(unittest.TestCase):
         self.assertNotIn('untrusted-gateway-detail', json.dumps(result))
 
     def test_tested_version_catalog_and_origins_fail_closed(self):
-        self.assertEqual(len(account_add.catalog('8.0.47')), 7)
-        self.assertEqual(len(account_add.catalog('8.0.48')), 7)
+        self.assertEqual(len(account_add.catalog('8.0.47')), 6)
+        self.assertEqual(len(account_add.catalog('8.0.48')), 6)
         self.gateway.version = '8.0.46'
         with self.assertRaises(account_add.AccountError) as caught:
             self.start()
@@ -597,7 +596,7 @@ class AddAccountsTests(unittest.TestCase):
         self.assertFalse(any(c[0] == 'DELETE' for c in self.gateway.calls))
 
     def test_non_codex_disconnect_backs_up_before_management_delete_and_confirms(self):
-        for provider in ('claude', 'xai', 'kimi', 'kimi-ai', 'meta', 'antigravity'):
+        for provider in ('claude', 'xai', 'kimi', 'kimi-ai', 'meta'):
             with self.subTest(provider=provider):
                 self.gateway.rows.clear()
                 self.gateway.calls.clear()
@@ -623,7 +622,7 @@ class AddAccountsTests(unittest.TestCase):
                 self.assertIn(('DELETE', '/v0/management/auth-files?name=first.json', None), self.gateway.calls)
                 self.assertEqual(self.gateway.calls[-2][1], '/v0/management/auth-files')
                 self.assertEqual(self.gateway.calls[-1][1], '/v0/management/auth-files/models?name=first.json')
-        self.assertEqual(self.changed.call_count, 6)
+        self.assertEqual(self.changed.call_count, 5)
 
     def test_non_codex_disconnect_retries_changing_backup_once_then_refuses(self):
         for phase in ('during_backup', 'after_backup'):
@@ -830,7 +829,7 @@ class AccountHTTPTests(unittest.TestCase):
                 patch.object(app, 'usage_summary', return_value={}), patch.object(app, 'health', return_value={}):
             status, result = self.request('/api/overview', method='GET')
             self.assertEqual(status, 200)
-            self.assertEqual(len([p for p in result['add_providers'] if p['kind'] == 'oauth']), 7)
+            self.assertEqual(len([p for p in result['add_providers'] if p['kind'] == 'oauth']), 6)
             self.assertEqual(len([p for p in result['add_providers'] if p['kind'] == 'api_key']), 5)
             self.assertEqual(result['gateway_compat'], dict(version='8.0.47', tested=True, supported=True))
             self.assertTrue(result['providers'][0]['accounts'][0]['routing_enabled'])
@@ -839,12 +838,12 @@ class AccountHTTPTests(unittest.TestCase):
             result = self.request('/api/overview', method='GET')[1]
             self.assertEqual(result['providers'][0]['accounts'][0]['confirm_text'], 'Grok')
             self.state.snapshot.return_value['gateway_version'] = '8.0.48'
-            self.assertEqual(len(self.request('/api/overview', method='GET')[1]['add_providers']), 12)
+            self.assertEqual(len(self.request('/api/overview', method='GET')[1]['add_providers']), 11)
             self.state.snapshot.return_value['gateway_version'] = '8.0.46'
             self.assertEqual(self.request('/api/overview', method='GET')[1]['add_providers'], [])
 
     def test_browser_add_transport_controls_callback_listener(self):
-        for provider in ('claude', 'codex', 'antigravity'):
+        for provider in ('claude', 'codex'):
             for transport in ('local', 'ssh', 'tailscale'):
                 with self.subTest(provider=provider, transport=transport):
                     self.gateway.is_webui = transport != 'tailscale'

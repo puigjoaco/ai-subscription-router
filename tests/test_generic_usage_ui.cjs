@@ -106,53 +106,28 @@ assert.match(card({availability:{state:'quota_exhausted'}}),pill('warn','alert',
 assert.match(card({availability:{state:'on_credits'}}),pill('ok','check','On credits'));
 const signin=card({availability:{state:'auth_required'},windows:[monthly],usage_checked_at:ago(180)});
 assert.match(signin,/Sign in required/);assert.doesNotMatch(signin,/account-state/);assert.match(signin,/64<span class="percent">/);
-// Google fractions are rendered from the reported observation, including a true
-// zero and an unknown reset, without fabricating a weekly or five-hour period.
-const google={id:'antigravity',name:'Antigravity',accent:'antigravity',accounts:[]};
-const googleWindow={label:'Gemini 3 Flash',kind:'model_quota',used:.07127,remaining:99.92873,resets_at:now+18000};
-const googleAccount={...base,provider:'antigravity',windows:[googleWindow],usage_checked_at:ago(30),usage_status:'ok'};
-const googleHtml=c.genericCard(google,googleAccount,gateway);
-assert.match(googleHtml,/Gemini 3 Flash/);
-assert.match(googleHtml,/99\.9<span class="percent">%/);
-assert.match(googleHtml,/width:99\.92873%/);
-assert.match(googleHtml,/aria-valuenow="99\.92873"/);
-assert.doesNotMatch(googleHtml,/Weekly|5-hour|credits|Gemini 4 Neon/);
-const googleEmpty=c.genericCard(google,{...googleAccount,windows:[{...googleWindow,used:100,remaining:0}]},gateway);
-assert.match(googleEmpty,/aria-valuenow="0"/);
-const googleDue=c.genericCard(google,{...googleAccount,windows:[{...googleWindow,resets_at:now-1}]},gateway);
-assert.doesNotMatch(googleDue,/aria-valuenow/);
-assert.match(googleDue,/Waiting for usage data/);
-// Only matching observations from Google's documented shared Gemini pool are
-// collapsed. Independent limits and unknown or older observations stay visible.
-const flash={...googleWindow,model:'gemini-3-flash',measured_at:ago(30)};
-const pro={...flash,model:'gemini-2.5-pro',label:'Gemini 2.5 Pro'};
-const sharedGoogle=c.genericCard(google,{...googleAccount,windows:[flash,pro]},gateway);
-assert.match(sharedGoogle,/Gemini · shared quota/);
-assert.doesNotMatch(sharedGoogle,/Gemini 2.5 Pro|class="limit-row/);
-assert.match(sharedGoogle,/width:99\.92873%/);
-for(const independent of [{...pro,used:25}, {...pro,resets_at:now+86400},
-  {...pro,measured_at:ago(90)}, {...pro,model:'claude-fable',label:'Fable'},
-  {...pro,kind:'weekly_model',label:'Weekly · Fable'}]) {
-  const distinct=c.genericCard(google,{...googleAccount,windows:[flash,independent]},gateway);
-  assert.match(distinct,/class="limit-row/);
-}
-assert.equal(c.quotaWindowsForCard({...googleAccount,provider:'xai',windows:[flash,pro]}).length,2);
-assert.equal(c.quotaWindowsForCard({...googleAccount,windows:[{...flash,resets_at:null},{...pro,resets_at:null}]}).length,2);
-// The paid plan comes from the bound Google profile; a missing balance never
-// produces a zero-credit counter or an invented renewal date.
-const googleDetails={...googleAccount,plan:'Google AI Pro',plan_source:'provider',
-  subscription:{plan:'Google AI Pro',checked_at:ago(30),current:true,ai_credits:null}};
-const googlePlan=c.genericCard(google,googleDetails,gateway);
-assert.match(googlePlan,/href="https:\/\/one.google.com\/"/);
-assert.match(googlePlan,/>Google AI Pro<svg/);
-assert.match(googlePlan,/Reported by Google/);
-assert.doesNotMatch(googlePlan,/AI credits|Renew[s]?/);
-const googleCredit=c.genericCard(google,{...googleDetails,subscription:{...googleDetails.subscription,
-  ai_credits:{credit_type:'GOOGLE_ONE_AI',balance:42}}},gateway);
-assert.match(googleCredit,/<span>AI credits<\/span><strong>42<\/strong>/);
-assert.doesNotMatch(googleCredit,/Use credits|data-credits/);
-const oldGoogle=c.genericCard(google,{...googleDetails,subscription:{...googleDetails.subscription,
-  checked_at:ago(3600),current:false,ai_credits:{credit_type:'GOOGLE_ONE_AI',balance:0}}},gateway);
-assert.match(oldGoogle,/AI credits · last known<\/span><strong>0<\/strong>/);
-assert.match(oldGoogle,/Reported by Google · last known/);
-console.log('Generic usage UI: requests-today fallback, billing windows, Google quotas, secondary bars, freshness, stale and reset-due windows passed');
+
+// Antigravity is read through T3's official CLI, not the gateway: no routing, router requests or gateway state. Gemini's
+// weekly allowance leads, its 5-hour window follows, and the Claude and GPT rows show only when the widget turns them on.
+const ag={id:'antigravity',name:'Antigravity',accent:'gemini',watch_only:true,routable:false};
+const agWindow=(group,w,five)=>({...w,kind:five?'five_hour':'seven_day',slot:group+':'+(five?'5h':'weekly'),label:group+(five?' · 5-hour':' · Weekly')});
+const agAccount={key:'antigravity',provider:'antigravity',label:'T3 Code',watch_only:true,disabled:false,availability:{state:'unknown'},
+  windows:[agWindow('Gemini Models',fiveHour,true),agWindow('Gemini Models',weekly),agWindow('Claude and GPT models',fiveHour,true),agWindow('Claude and GPT models',weekly)],usage_checked_at:ago(60),usage_status:'ok'};
+vm.runInContext('current.add_providers=[];',c);
+const agCard=a=>c.genericCard(ag,{...agAccount,...a},gateway);
+const watched=agCard({});
+assert.match(watched,/generic-card gemini-card" data-provider="antigravity"/);
+assert.match(watched,/<div class="quota-label">Gemini Models · Weekly<\/div>[\s\S]*<span>Gemini Models · 5-hour<\/span><span>20% remaining<\/span>/);
+assert.match(watched,/<span>Updated 1m ago<\/span><\/button>(?!<span class="state-detail")/);
+assert.match(watched,/class="card-menu" id="menu-antigravity-antigravity"/);
+assert.doesNotMatch(watched,/Claude and GPT|requests today|Success today|Last request|route-toggle"><label|Status unknown/);
+c.fixture.layout={boards:[{id:'overview',widgets:[{type:'accounts',options:{provider:'antigravity',allLimits:true}}]}]};
+assert.deepEqual([...agCard({}).matchAll(/<span>([^<]+ · (?:5-hour|Weekly))<\/span>/g)].map(m=>m[1]),['Gemini Models · 5-hour','Claude and GPT models · 5-hour','Claude and GPT models · Weekly']);
+delete c.fixture.layout;
+assert.match(agCard({error:'cli_timeout',usage_status:'error'}),/Gemini Models · Weekly · last known[\s\S]*<span>Usage read failed<\/span><\/button><span class="state-detail"[^>]*>Stale · updated 1m ago<\/span>/);
+const signedOut=agCard({error:'not_signed_in',usage_status:'error',windows:[],usage_checked_at:null});
+assert.match(signedOut,/<div class="quota-label">Usage<\/div><div class="quota-value">—<\/div>/);
+assert.match(signedOut,/watch-state-warn[\s\S]*<span>Signed out in T3<\/span>/);
+assert.doesNotMatch(signedOut,/Last request|Requests today/);
+vm.runInContext('delete current.add_providers;',c);
+console.log('Generic usage UI: requests-today fallback, billing windows, secondary bars, freshness, stale and reset-due windows passed');

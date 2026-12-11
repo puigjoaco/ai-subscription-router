@@ -69,6 +69,32 @@ class ClaudeRoutingTests(unittest.TestCase):
         with self.assertRaises(p.DataHold):
             p.eligible_accounts(data, NOW, provider='claude')
 
+    def test_preferred_account_ignores_another_accounts_unreadable_quota(self):
+        emails = [f'claude{i}@example.test' for i in range(4)]
+        rows = [dict(type='claude', email=e, name=f'claude-{i}.json', auth_index=f'claude-{i}')
+                for i, e in enumerate(emails)]
+        expired = [{'kind': 'seven_day', 'remaining': 50, 'resets_at': NOW - 3600}]
+        breaks = ({'status': 'error'}, {'error': 'read failed'}, {'checked_at': p.stamp(NOW - 7200), 'windows': expired})
+        for change in breaks:
+            data = {'gateway': {'online': True, 'checked_at': p.stamp(NOW), 'claude_accounts': [
+                dict(r, _gateway_usage=dict(provider='claude', key=r['name'], auth_index=r['auth_index'],
+                     email=r['email'], id=r['auth_index'], status='ok', checked_at=p.stamp(NOW),
+                     windows=[{'kind': 'seven_day', 'remaining': 50, 'resets_at': NOW + 100000}]))
+                for r in rows]}, 'watch_accounts': []}
+            usage = lambda i: data['gateway']['claude_accounts'][i]['_gateway_usage']
+            usage(1).update(change)
+            preferred = {'mode': 'preferred-account', 'preferred_email': emails[2]}
+            with self.subTest(change=change):
+                plan = p.selected_plan(preferred, data, NOW, provider='claude', inventory=rows)
+                self.assertEqual((plan['preferred_email'], plan['reason']), (emails[2], None))
+                self.assertEqual(plan['priorities'], {e: 100 if e == emails[2] else 0 for e in emails})
+                for mode in ('earliest-weekly-reset', 'highest-remaining-quota'):
+                    with self.assertRaises(p.DataHold):
+                        p.selected_plan({'mode': mode}, data, NOW, provider='claude', inventory=rows)
+                usage(2).update(change)  # The preferred account's own bad reading still holds.
+                with self.assertRaises(p.DataHold):
+                    p.selected_plan(preferred, data, NOW, provider='claude', inventory=rows)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -554,7 +580,7 @@ class ClaudeRoutingTests(unittest.TestCase):
         before = copy.deepcopy(self.rows)
         self.writes.clear()
         stale = overview()
-        stale['watch_accounts'][0]['checked_at'] = p.stamp(NOW+1)
+        stale['watch_accounts'][1]['checked_at'] = p.stamp(NOW+1)
         self.assertEqual(self.reconcile(data=stale)['status'], 'held')
         self.assertEqual(self.rows, before)
         self.assertFalse(self.writes)
@@ -1032,6 +1058,60 @@ class ClaudeRoutingTests(unittest.TestCase):
             self.assertEqual([(a['routing_id'], a['routing_enabled']) for a in data['watch_accounts']],
                              [(a['routing_id'], a['routing_enabled']) for a in accounts])
 
+
+    def drain(self, *emails, since=NOW):
+        (self.root/'claude').mkdir(exist_ok=True)
+        p.write_json(self.root/'claude/draining.json', {e: since for e in emails})
+
+    def test_draining_account_is_planned_lowest_and_never_preferred(self):
+        self.rows[2]['priority'] = p.DRAIN
+        self.drain(A)
+        for choice, expected in (({'mode': 'round-robin'}, [p.DRAIN, 0]),
+                                 ({'mode': 'earliest-weekly-reset'}, [p.DRAIN, 100]),
+                                 ({'mode': 'preferred-account', 'preferred_email': A}, [p.DRAIN, 100]),
+                                 ({'mode': 'preferred-account', 'preferred_email': B}, [p.DRAIN, 100])):
+            with self.subTest(choice=choice):
+                self.assertEqual(self.reconcile(choice)['intended_priorities'], {A: p.DRAIN, B: expected[1]})
+                self.assertEqual([r['priority'] for r in self.rows[2:]], expected)
+        self.drain()  # A finished or was turned back on: it returns to the normal plan.
+        self.reconcile({'mode': 'round-robin'})
+        self.assertEqual([r['priority'] for r in self.rows[2:]], [0, 0])
+
+    def test_drain_disables_the_account_once_idle_for_the_binding_ttl(self):
+        used = {'claude0': p.dt.datetime.fromisoformat('2023-11-14T19:13:20-03:00')}  # NOW
+        original = copy.deepcopy(self.rows)
+        for since, now, row, disabled, kept in (
+                (NOW - 7200, NOW + 1800, {}, False, True),  # used 30 minutes ago
+                (NOW - 600, NOW + 2400, {'auth_index': 'x'}, False, True),  # started 50 minutes ago, unused
+                (NOW - 7200, NOW + 3600, {}, True, False),  # idle for the TTL
+                (NOW - 7200, NOW, {'disabled': True}, True, False)):  # stopped already: no write
+            self.rows, self.writes = copy.deepcopy(original), []
+            self.rows[2].update(row)
+            self.drain(A, since=since)
+            with self.subTest(since=since, now=now, row=row), patch.object(p, 'last_request', used.get):
+                p.finish_drains(self.call, p.inventory_snapshot(self.call), self.root/'claude', now)
+                self.assertEqual(self.rows[2]['disabled'], disabled)
+                self.assertEqual(bool(self.writes), disabled and not row)
+                self.assertEqual(A in p.drains(self.root/'claude'), kept)
+
+    def test_claude_toggle_drains_then_turns_back_on(self):
+        state = self.state()
+        account_id = app.account_access.claude_routing_id(self.rows[2])
+        with patch.object(p, 'STATE', self.root), patch.object(app, 'api', side_effect=self.call), \
+                patch.object(app, 'watch_accounts', return_value=overview()['watch_accounts']), \
+                patch.object(p.time, 'time', return_value=NOW), patch.object(p, 'reconcile'):
+            self.assertEqual(state.set_claude_routing_enabled(account_id, False, drain=True),
+                             {'enabled': False, 'draining': True})
+            self.assertEqual((self.rows[2]['disabled'], self.rows[2]['priority']), (False, p.DRAIN))
+            self.assertEqual(self.writes, [{'name': 'claude0', 'priority': p.DRAIN}])
+            self.assertIn(A, p.drains())
+            self.assertTrue(app.claude_routing_projection(self.rows, 'now')[0]['routing_draining'])
+            with self.assertRaises(app.signin.AccessError) as failure:  # The draining account is no fallback.
+                state.set_claude_routing_enabled(app.account_access.claude_routing_id(self.rows[3]), False)
+            self.assertEqual(failure.exception.code, 'last_ready')
+            self.assertEqual(state.set_claude_routing_enabled(account_id, True), {'enabled': True})
+            self.assertEqual((self.rows[2]['disabled'], self.rows[2]['priority']), (False, 0))
+            self.assertEqual(p.drains(), {})
 
 if __name__ == '__main__':
     unittest.main()

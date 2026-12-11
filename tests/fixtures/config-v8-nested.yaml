@@ -16,7 +16,7 @@ quota-exceeded:
     switch-preview-model: true
 config-version: 8
 requests:
-    proxy-url: http://127.0.0.1:56637
+    proxy-url: http://127.0.0.1:57627
 observability:
     logs:
         request-log: false
@@ -32,7 +32,7 @@ access:
         - dummy-fixture-client-key
 server:
     host: 127.0.0.1
-    port: 53135
+    port: 58383
     discovery:
         enabled: false
         service-type: _ai-gateway._tcp
@@ -44,14 +44,12 @@ server:
             - _interactions
 management:
     allow-remote: false
-    secret-key: $2b$12$kNSacZKjHH.cMVJ0MyU1OOaLjGeZV3QVS5dTzbYt3OphdZIVGQ7bK
+    secret-key: $2b$12$uuttRvCPkiHAV1C1CH/Q..ffOy3T.pLIt2gIoo//9buux8RwU/xni
     disable-control-panel: true
     disable-auto-update-panel: true
 oauth:
-    auth-dir: /tmp/router-config-fixture-_rlndy6t/auth
+    auth-dir: /tmp/router-config-fixture-98tki4uu/auth
     providers:
-        antigravity:
-            antigravity-credits: true
         aistudio:
             ws-auth: true
 credentials:

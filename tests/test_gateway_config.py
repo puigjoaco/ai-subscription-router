@@ -39,7 +39,7 @@ EXPECTED = {
     'allow-remote': False, 'disable-control-panel': True, 'disable-auto-update-panel': True,
     'usage-statistics-enabled': False, 'request-retry': 0, 'max-retry-credentials': 2,
     'max-retry-interval': 0, 'disable-cooling': True, 'save-cooldown-status': True,
-    'force-model-prefix': True, 'antigravity-credits': True, 'strategy': 'round-robin',
+    'force-model-prefix': True, 'strategy': 'round-robin',
     'session-affinity': True, 'session-affinity-ttl': '1h', 'session-affinity-subagents': True,
     'secret-key': yaml.safe_load(SOURCES[0][1])['remote-management']['secret-key'],
 }
@@ -128,6 +128,33 @@ class GatewayConfigTests(unittest.TestCase):
         written = raw.replace(b'  kv-store:', f'  server-id: {sid}\n  kv-store:'.encode())
         self.assertEqual(config.remove_server_id(written), raw)
 
+    def test_model_catalogs_set_only_the_models_block(self):
+        sources = {'catalog': '/var/lib/c/models.json', 'codex-catalog': '/var/lib/c/codex.json'}
+        head = '# header\nconfig-version: 8\nserver:\n  port: 8317 # keep\n'
+        cases = [
+            ('absent block is appended', head, head + 'models:\n  catalog: "/var/lib/c/models.json"\n'
+             '  codex-catalog: "/var/lib/c/codex.json"\n'),
+            ('no trailing newline', head.rstrip('\n'), None),
+            ('empty example values', 'models:\n  # c\n  catalog: ""\n  codex-catalog:\n  devin-catalog: ""\n' + head,
+             'models:\n  # c\n  catalog: "/var/lib/c/models.json"\n  codex-catalog: "/var/lib/c/codex.json"\n'
+             '  devin-catalog: ""\n' + head),
+            ('missing key inserted', 'models:\n  devin-catalog: ""\n' + head, None),
+            ('flow block refused', 'models: {catalog: ""}\n' + head, ValueError),
+            ('null block refused', 'models:\n' + head, ValueError),
+        ]
+        for name, raw, expected in cases:
+            with self.subTest(name):
+                if expected is ValueError:
+                    with self.assertRaises(ValueError):
+                        config.set_model_catalogs(raw.encode(), sources)
+                    continue
+                candidate = config.set_model_catalogs(raw.encode(), sources)
+                if expected:
+                    self.assertEqual(candidate.decode(), expected)
+                wanted = yaml.safe_load(raw)
+                wanted['models'] = {**(wanted.get('models') or {}), **sources}
+                self.assertEqual(yaml.safe_load(candidate), wanted)
+
     def test_server_id_edits_refuse_unsafe_input(self):
         raw = b'config-version: 8\nserver:\n  host: ""\n'
         for bad in ('3BB3F8D7-F3B2-4AB6-8C00-1229AEB60756', '00000000-0000-0000-0000-000000000000', 'synthetic', ''):
@@ -173,8 +200,7 @@ class GatewayConfigTests(unittest.TestCase):
     def test_layout_validation_and_missing_values(self):
         for invalid in ({'config-version': 9}, {'config-version': '8'},
                         {'config-version': 8, 'usage-statistics-enabled': True},
-                        {'management': {}, 'remote-management': {}},
-                        {'config-version': 8, 'quota-exceeded': {'antigravity-credits': False}}):
+                        {'management': {}, 'remote-management': {}}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 config.layout(invalid)
         self.assertEqual(config.layout({'management': {}}), 'v8')

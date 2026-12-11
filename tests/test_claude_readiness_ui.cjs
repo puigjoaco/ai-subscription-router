@@ -293,6 +293,31 @@ test('automatic recovery result is shown with its completion time',()=>{
   h.render();assert.match(h.get('watch-grid').innerHTML,/Cooldown cleared automatically at/);
   assert.equal(h.c.cooldownRecoveryHtml({cooldown_recovery:{outcome:'failed'}}),'');
 });
+test('an added account that is ready lets another be turned off without the last-ready prompt',async()=>{
+  const h=harness(),[a,b]=h.data.watch_accounts;b.windows[1].remaining=0;
+  h.data.providers=[{id:'claude',accounts:[a,b,{...a,id:undefined,watch_id:undefined,key:'claude-added',email:'c@example.test',routing_id:'e'.repeat(64)}]}];
+  await h.c.saveClaudeAccountRouting('claude',false);
+  assert.equal(h.sent.length,1);assert.equal(h.run("claudeRouteConfirm.size"),0);
+});
+test('turning off offers stop now or let chats finish; a draining account reads as off until stopped or turned on',async()=>{
+  const h=harness(),[a,b]=h.data.watch_accounts;
+  h.run("claudeRouteChoice.add('c'.repeat(64))");h.render();
+  assert.match(h.get('watch-grid').innerHTML,/Running chats.*data-claude-route-off="claude".*Stop now.*data-claude-route-drain="claude".*Let them finish.*Keep on/s);
+  for(const [drain,draining] of [[true,true],[false,false]]){
+    a.routing_enabled=true;a.routing_draining=false;
+    await h.c.saveClaudeAccountRouting('claude',false,false,drain);
+    assert.deepEqual({...h.sent.at(-1).body},{account_id:'c'.repeat(64),enabled:false,confirmed:false,drain});
+    assert.equal(a.routing_draining,draining);assert.equal(h.run('claudeRouteChoice.size'),0);
+  }
+  a.routing_enabled=true;a.routing_draining=true;h.render();
+  assert.equal(h.c.claudeRoutable(a),false);assert.doesNotMatch(input(h,'claude'),/\schecked(?:\s|>)/);
+  assert.match(h.get('watch-grid').innerHTML,/Finishing running chats.*data-claude-route-off="claude"/s);
+  await h.c.saveClaudeAccountRouting('claude',true);
+  assert.deepEqual({...h.sent.at(-1).body},{account_id:'c'.repeat(64),enabled:true,confirmed:false,drain:false});
+  assert.equal(a.routing_draining,false);assert.equal(h.c.claudeRoutable(a),true);
+  b.routing_draining=true;await h.c.saveClaudeAccountRouting('claude',false,false,true);
+  assert.equal(h.sent.length,3);assert.equal(h.run("claudeRouteConfirm.has('c'.repeat(64))"),true);
+});
 (async()=>{let failures=0;for(const [name,fn] of tests){try{await fn();}catch(error){failures++;console.error(name,error);}}
   console.log(`Claude readiness UI: ${tests.length-failures}/${tests.length} passed`);if(failures)process.exitCode=1;
 })().catch(error=>{console.error(error);process.exitCode=1;});

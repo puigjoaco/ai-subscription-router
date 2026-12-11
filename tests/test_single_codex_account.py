@@ -137,15 +137,15 @@ class SingleCodexTests(unittest.TestCase):
 
     def test_email_less_xai_and_unknown_providers_have_no_controls(self):
         self.rows=inventory(xai=True)
-        self.rows += [dict(type='kimi',name='kimi.json',status='error'),dict(type='antigravity',name='anti.json',disabled=True),
+        self.rows += [dict(type='kimi',name='kimi.json',status='error'),
                       dict(type='mystery',name='mystery.json')]
         data=observed(self.rows)
         groups=providers.groups(data['gateway'],data['watch_accounts'])
-        self.assertEqual([g['id'] for g in groups],['codex','claude','antigravity','kimi','mystery','xai'])
+        self.assertEqual([g['id'] for g in groups],['codex','claude','kimi','mystery','xai'])
         for p in groups[2:]:
             self.assertEqual(p['features'],[])
             self.assertFalse(p['routable'])
-            self.assertEqual(p['accent'],{'xai':'xai','kimi':'kimi','antigravity':'antigravity'}.get(p['id'],'neutral'))
+            self.assertEqual(p['accent'],{'xai':'xai','kimi':'kimi'}.get(p['id'],'neutral'))
         self.assertEqual((groups[-1]['name'],groups[-2]['name']),('Grok','mystery'))
         xai=groups[-1]['accounts'][0]
         self.assertEqual((xai['key'],xai['label']),('xai-service.json','xai-service.json'))

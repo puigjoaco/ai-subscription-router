@@ -18,6 +18,72 @@ for(const g of ['codex','claude']){
   assert.ok(css.includes(`[data-theme=light] .account-card.${g}-card,[data-theme=light] tbody tr.${g}-row{--surface:`),g);
 }
 
+// Provider accents follow Artificial Analysis's creator colours: light theme uses them as is where they read on white
+// (Gemini one step darker so it reads on its tinted card, Kimi deeper so it stays apart from Meta), dark theme lifts them.
+{
+  const tokens=theme=>{
+    const out={};
+    const blocks=[...css.matchAll(/(?:^|[}\s]):root\{([^}]*)\}/g)].map(m=>m[1]);
+    if(theme==='light')blocks.push(...[...css.matchAll(/(?:^|[}\s])\[data-theme=light\]\{([^}]*)\}/g)].map(m=>m[1]));
+    for(const b of blocks)for(const [,k,v] of b.matchAll(/--([\w-]+):(#[0-9a-f]{6}|#[0-9a-f]{3})\b/g))out[k]=v;
+    return out;
+  };
+  const hex=h=>{h=h.slice(1);if(h.length===3)h=[...h].map(c=>c+c).join('');return [0,2,4].map(i=>parseInt(h.slice(i,i+2),16)/255);};
+  const lin=c=>c<=.04045?c/12.92:((c+.055)/1.055)**2.4;
+  const lum=h=>{const [r,g,b]=hex(h).map(lin);return .2126*r+.7152*g+.0722*b;};
+  const contrast=(a,b)=>{const x=lum(a),y=lum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
+  const oklab=h=>{const [r,g,b]=hex(h).map(lin);
+    const l=Math.cbrt(.4122214708*r+.5363325363*g+.0514459929*b),m=Math.cbrt(.2119034982*r+.6806995451*g+.1073969566*b),s=Math.cbrt(.0883024619*r+.2817188376*g+.6299787005*b);
+    return [.2104542553*l+.793617785*m-.0040720468*s,1.9779984951*l-2.428592205*m+.4505937099*s,.0259040371*l+.7827717662*m-.808675766*s];};
+  // Perceptual distance (OKLab, x100): about 10 is clearly different side by side.
+  const distance=(a,b)=>{const x=oklab(a),y=oklab(b);return 100*Math.hypot(x[0]-y[0],x[1]-y[1],x[2]-y[2]);};
+  const hueOf=h=>{const [,a,b]=oklab(h);return (Math.atan2(b,a)*180/Math.PI+360)%360;};
+  const mixHex=(a,p,b)=>'#'+hex(a).map((v,i)=>Math.round((v*p+hex(b)[i]*(1-p))*255).toString(16).padStart(2,'0')).join('');
+  const dark=tokens('dark'),light=tokens('light');
+  for(const [name,value] of Object.entries({codex:'#1f1f1f',claude:'#cc785c',xai:'#736cd3',meta:'#0089f4'}))assert.equal(light[name],value,name);
+  assert.equal(dark.kimi,'#047afe');
+  // Card surfaces: Codex, Claude and xAI set theirs; the others tint a fixed base with their accent.
+  const own=(theme,g)=>{
+    const sel=theme==='light' ? `[data-theme=light] .account-card.${g}-card,[data-theme=light] tbody tr.${g}-row{` : `.account-card.${g}-card,tbody tr.${g}-row{`;
+    const at=css.indexOf(sel);return at<0 ? null : /--surface:(#[0-9a-f]{6})/.exec(css.slice(at,css.indexOf('}',at)))?.[1];
+  };
+  const tint=/\{--surface:color-mix\(in srgb,var\(--accent\) ([\d.]+)%,(#[0-9a-f]{3,6})\)/g, [darkTint,lightTint]=[...css.matchAll(tint)].map(m=>[+m[1]/100,m[2]]);
+  assert.ok(darkTint&&lightTint,'generic card tints');
+  for(const [theme,t,page,generic] of [['dark',dark,dark.surface,darkTint],['light',light,light.surface,lightTint]]){
+    for(const g of ['codex','claude','xai','gemini','meta','kimi','devin','compat']){
+      const card=own(theme,g) || mixHex(t[g],generic[0],generic[1]);
+      // Quota figures sit on the card and chart marks on the page: both need 3:1.
+      if(theme==='dark'&&g==='codex')continue; // OpenAI's black on the dark page, by choice; its text uses --text
+      assert.ok(contrast(t[g],card)>=3,`${theme} ${g} ${t[g]} on card ${card}: ${contrast(t[g],card).toFixed(2)}`);
+      assert.ok(contrast(t[g],page)>=3,`${theme} ${g} ${t[g]} on page: ${contrast(t[g],page).toFixed(2)}`);
+      assert.ok(contrast(t[`${g}-2`] || t[g],page)>=3,`${theme} ${g}-2 on page`);
+    }
+    // Codex is OpenAI's black in both themes: its four shades stay apart from each other and from faint ("Other models").
+    // In dark theme they step up from pure black and stay dark.
+    const codex=['codex','codex-2','codex-3','codex-4'].map(k=>t[k]);
+    codex.forEach((a,i)=>{
+      for(const b of codex.slice(i+1))assert.ok(distance(a,b)>=7,`${theme} codex shades ${a} ${b}: ${distance(a,b).toFixed(1)}`);
+      assert.ok(distance(a,t.faint)>=6,`${theme} ${a} vs faint: ${distance(a,t.faint).toFixed(1)}`);
+      if(theme==='dark')assert.ok(oklab(a)[0]<=.45,`dark ${a} is black-ish: L ${oklab(a)[0].toFixed(2)}`);
+    });
+    if(theme==='dark')assert.equal(t.codex,'#000000');
+    // Claude's fourth shade is a clay in Anthropic's terracotta hue (#cc785c sits at 39°), never gold or yellow, and
+    // clearly apart from the other three.
+    const c4=t['claude-4'];
+    assert.ok(hueOf(c4)>=25 && hueOf(c4)<=55,`${theme} claude-4 ${c4} hue ${hueOf(c4).toFixed(0)}° is terracotta, not yellow`);
+    for(const k of ['claude','claude-2','claude-3'])assert.ok(distance(c4,t[k])>=9,`${theme} claude-4 vs ${k}: ${distance(c4,t[k]).toFixed(1)}`);
+    assert.ok(contrast(c4,page)>=3,`${theme} claude-4 on page: ${contrast(c4,page).toFixed(2)}`);
+    assert.ok(distance(t.codex,t.xai)>=15,`${theme} Codex and xAI apart`);
+    assert.ok(distance(t.meta,t.kimi)>=12,`${theme} Meta and Kimi apart: ${distance(t.meta,t.kimi).toFixed(1)}`);
+  }
+}
+// Codex marks have no outlines or rings.
+assert.doesNotMatch(css,/--(?:codex[\w-]*-ink|mark-ink)\b/,'no Codex ink outlines');
+// Black can't be read as text on the dark page, so Codex's text there takes the page's text colour.
+assert.ok(css.includes('[data-theme=dark] :is(.codex-card .quota-value,.codex-card .small-badge,'),'dark codex text');
+// Its black switches keep a light knob so on still reads as on.
+assert.ok(css.includes('[data-theme=dark] .codex-card .account-route input[role=switch]:checked:before{background:var(--text)}'),'dark codex switch knob');
+
 const elements=new Map();
 function element(id){
   return {id,hidden:false,disabled:false,value:'',textContent:'',innerHTML:'',className:'',title:'',checked:false,style:{},
@@ -82,7 +148,7 @@ assert.equal(['claude:z.json','claude-api-key:apikey-a','mystery:m-1.json','zeta
 for(const name of ['codex','claude','xai','blue'])for(const n of [3,4])assert.match(css,new RegExp(`:root\\{[^}]*--${name}-${n}:#[0-9a-f]{6}`),name+n);
 for(const name of ['codex','claude','xai','blue'])assert.match(css,new RegExp(`\\[data-theme=light\\]\\{[^}]*--${name}-3:#[0-9a-f]{6}`),name);
 assert.match(css,/:root\{[^}]*--blue-2:#[0-9a-f]{6}/);assert.match(css,/\[data-theme=light\]\{[^}]*--blue-2:#[0-9a-f]{6}/);
-for(const name of ['gemini','meta','antigravity','kimi','devin','compat'])for(const n of [3,4])assert.match(css,new RegExp(`--${name}-${n}:color-mix\\(`),name+n);
+for(const name of ['gemini','meta','kimi','devin','compat'])for(const n of [3,4])assert.match(css,new RegExp(`--${name}-${n}:color-mix\\(`),name+n);
 // The widget legend receives the same stable account colours and unambiguous labels.
 {
   set(snapshot());const {historyKeys}=require('./helpers/board-widgets.cjs');

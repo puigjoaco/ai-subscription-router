@@ -28,7 +28,8 @@ PROJECT = Path(site_config.load().get('source_checkout', site_config.REPO))
 BACKUPS = Path('/var/lib/personal-codex-router-backups')
 STATUS = Path('/var/lib/personal-codex-router-ops/backup.json')
 USAGE_SPOOL = Path('/var/lib/personal-codex-router/usage.sqlite3.spool')
-EXCLUDE = {'.git', '__pycache__', '.codex-tmp', 'node_modules'}
+# antigravity-usage-home is a disposable copy of T3's sign-in plus Antigravity CLI conversation data.
+EXCLUDE = {'.git', '__pycache__', '.codex-tmp', 'node_modules', 'antigravity-usage-home'}
 TEMPORARY = re.compile(r'.+\.tmp\.[0-9a-f]+')
 
 

@@ -24,12 +24,14 @@ class T3HealthTests(unittest.TestCase):
         self.runtime.write_text(json.dumps({'pid': 43210, 'host': '127.0.0.1', 'port': 3773}))
 
     def test_requires_both_live_process_and_listening_port(self):
-        connection = Mock()
-        with patch.object(probe.os, 'kill') as kill, patch.object(probe.socket, 'create_connection', return_value=connection) as connect:
-            self.assertEqual(probe.t3_health(self.runtime, self.proc), {'status': 'healthy', 'client': 't3'})
-            kill.assert_called_once_with(43210, 0)
-            connect.assert_called_once_with(('127.0.0.1', 3773), timeout=2)
-            connection.close.assert_called_once()
+        for name in ('t3code', 't3'):  # newer T3 releases name the server process `t3`
+            (self.proc / '43210/comm').write_text(name + '\n')
+            connection = Mock()
+            with patch.object(probe.os, 'kill') as kill, patch.object(probe.socket, 'create_connection', return_value=connection) as connect:
+                self.assertEqual(probe.t3_health(self.runtime, self.proc), {'status': 'healthy', 'client': 't3'})
+                kill.assert_called_once_with(43210, 0)
+                connect.assert_called_once_with(('127.0.0.1', 3773), timeout=2)
+                connection.close.assert_called_once()
 
     def test_stale_pid_is_down_without_connecting(self):
         with patch.object(probe.os, 'kill', side_effect=ProcessLookupError), patch.object(probe.socket, 'create_connection') as connect:

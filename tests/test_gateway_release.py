@@ -142,6 +142,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('8.0.49', notice['message'])
         self.assertNotEqual(notice['id'], identity)
 
+    def test_upgrade_outcomes_become_notices_for_a_week(self):
+        event = dict(id='a' * 24, at=self.now, message='Gateway upgraded to 8.0.48 (from 8.0.47); smoke test passed')
+        for case, upgrade, now, expected in (
+                ('success', dict(events=[event]), self.now + 60, 'normal'),
+                ('rollback', dict(events=[dict(event, urgency='critical')]), self.now, 'critical'),
+                ('expired', dict(events=[event]), self.now + 8 * 86400, None),
+                ('malformed', dict(events=[dict(event, at='soon'), 'junk']), self.now, None),
+                ('missing', {}, self.now, None)):
+            with self.subTest(case):
+                notices = ops.candidates(dict(self.gateway, online=False), now, upgrade=upgrade)
+                self.assertEqual([n['urgency'] for n in notices.values() if n['kind'] == 'gateway_upgrade'],
+                                 [expected] if expected else [])
+        store = ops.NoticeStore(self.root / 'notices.json', self.root)
+        (self.root / 'gateway-upgrade.json').write_text(json.dumps(dict(version=1, events=[event])))
+        store.update(self.gateway, self.now)
+        notice, = store.view()['items']
+        self.assertEqual((notice['kind'], notice['message']), ('gateway_upgrade', event['message']))
+        store.update(self.gateway, self.now + 8 * 86400)
+        self.assertFalse(store.view()['items'])
+
     def test_unknown_running_versions_do_not_invent_or_clear_release_notices(self):
         self.seed()
         for version in (None, 'dev', '8.0.48-rc1', '9' * 5000 + '.0.1'):

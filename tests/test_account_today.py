@@ -27,6 +27,8 @@ class AccountTodayTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        # The live T3 Antigravity snapshot must not leak into synthetic providers.
+        self.enterContext(patch.object(app, 'antigravity_group', return_value=None))
         self.db = Path(self.temp.name) / 'usage.sqlite3'
         previous_tz = os.environ.get('TZ')
 

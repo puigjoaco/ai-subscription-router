@@ -22,6 +22,9 @@ from usage_time import timestamp_key
 
 DB = Path('/var/lib/personal-codex-router/usage.sqlite3')
 KEY = Path('/etc/cliproxyapi/dashboard-management-key')
+# T3's Antigravity calls bypass the gateway; collect-antigravity-usage.py hands them over here.
+ANTIGRAVITY = Path('/var/lib/personal-codex-router-watch/antigravity-requests.json')
+ANTIGRAVITY_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-\d{1,9}'
 CACHE_TOKEN_FIELDS = ('cache_read_tokens', 'cache_creation_tokens')
 TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_tokens', *CACHE_TOKEN_FIELDS, 'total_tokens')
 TEXT_FIELDS = ('timestamp', 'provider', 'model', 'auth_index')
@@ -186,7 +189,7 @@ def reduce_record(record):
         value = record['failed']
         result['failed'] = value if type(value) is bool else invalid_type(value)
     result.update({key: value for key, value in failure_metadata(record).items() if value is not None})
-    for field, pattern in (('request_id', r'[0-9a-f]{8}'),
+    for field, pattern in (('request_id', r'[0-9a-f]{8}|' + ANTIGRAVITY_ID),
                            ('execution_id', r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')):
         value = record.get(field)
         if isinstance(value, str) and re.fullmatch(pattern, value):
@@ -332,11 +335,13 @@ def spool_response(directory, req):
         records = json.load(response)
     if not isinstance(records, list):
         raise ValueError('Unexpected usage queue response')
-    records = [reduce_record(record) for record in records]
     # The loss window is only the milliseconds between the HTTP read and fsync;
     # invalid whole responses raise without ever spooling raw bytes.
-    path = directory / (uuid.uuid4().hex + '.json')
-    temporary = path.with_suffix('.tmp')
+    return write_spool(directory / (uuid.uuid4().hex + '.json'), [reduce_record(record) for record in records])
+
+
+def write_spool(path, records):
+    directory, temporary = path.parent, path.with_suffix('.tmp')
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     # Buffered writes either complete or raise; raw writes may be short.
     with os.fdopen(fd, 'wb') as spool:
@@ -348,6 +353,26 @@ def spool_response(directory, req):
     temporary.replace(path)
     sync_directory(directory)
     return path
+
+
+def stage_antigravity(con, directory, source):
+    """Spool each T3 Antigravity call once, named by its request id; replay_spool imports it.
+
+    usage_batches remembers every spool id, so re-reading the rolling hand-off adds nothing.
+    """
+    try:
+        records = json.loads(source.read_bytes())
+    except (OSError, ValueError, UnicodeError):
+        return  # No T3 Antigravity here, or a partial file; the next run retries.
+    for record in records if isinstance(records, list) else []:
+        request_id = record.get('request_id') if isinstance(record, dict) else None
+        if not isinstance(request_id, str) or not re.fullmatch(ANTIGRAVITY_ID, request_id):
+            continue
+        path = directory / ('antigravity-' + request_id + '.json')
+        if (path.exists() or path.with_suffix('.tmp').exists()
+                or con.execute('SELECT 1 FROM usage_batches WHERE spool_id = ?', (path.stem,)).fetchone()):
+            continue
+        write_spool(path, [reduce_record({**record, 'provider': 'antigravity', 'auth_index': 'antigravity'})])
 
 
 def replay_spool(con, path):
@@ -440,7 +465,7 @@ def write_status(db, con, directory, successful):
         temporary.unlink(missing_ok=True)
 
 
-def collect(db=DB, key_path=KEY, lock_timeout=15):
+def collect(db=DB, key_path=KEY, lock_timeout=15, antigravity=None):
     directory = db.with_name(db.name + '.spool')
     directory.mkdir(mode=0o700, exist_ok=True)
     directory.chmod(0o700)
@@ -462,6 +487,8 @@ def collect(db=DB, key_path=KEY, lock_timeout=15):
         successful = False
         try:
             con = connect(db)
+            if antigravity:
+                stage_antigravity(con, directory, antigravity)
             for path in sorted(directory.iterdir()):
                 if path.suffix in ('.json', '.tmp'):
                     count, rejected, broken = replay_spool(con, path)
@@ -517,7 +544,7 @@ if __name__ == '__main__':
     parser.add_argument('--summary', action='store_true')
     args = parser.parse_args()
     try:
-        summary() if args.summary else collect()
+        summary() if args.summary else collect(antigravity=ANTIGRAVITY)
     except Exception as exc:
         # Network errors can include sensitive response bodies; log only the type.
         print(json.dumps({'error_type': type(exc).__name__}))

@@ -1,0 +1,11 @@
+[Unit]
+Description=Read Antigravity usage with Google's official CLI, signed in through T3 Code
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/personal-codex-router/collect-antigravity-usage.py
+UMask=0027
+TimeoutStartSec=60
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+LockPersonality=true

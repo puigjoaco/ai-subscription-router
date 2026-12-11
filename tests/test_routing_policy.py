@@ -175,6 +175,18 @@ class RoutingTests(unittest.TestCase):
              'windows':[{'seconds':604800,'remaining':remaining,'resets_at':now+reset}]}
             for e,remaining,reset in ((A,a,20000),(B,b,10000))]}}
 
+    def test_preferred_account_ignores_the_other_accounts_unreadable_quota(self):
+        expired = [{'seconds': 604800, 'remaining': 50, 'resets_at': 1700000000 - 3600}]
+        for change in ({'quota_error': 'read failed'}, {'quota_checked_at': policy.stamp(1700000000 - 7200), 'windows': expired}):
+            data = self.quota_overview(); data['gateway']['accounts'][0].update(change)
+            with self.subTest(change=change):
+                plan = policy.selected_plan({'mode': 'preferred-account', 'preferred_email': B}, data, 1700000000)
+                self.assertEqual((plan['priorities'], plan['reason']), ({A: 0, B: 100}, None))
+                with self.assertRaises(policy.DataHold):
+                    policy.selected_plan({'mode': 'earliest-weekly-reset'}, data, 1700000000)
+                with self.assertRaises(policy.DataHold):  # The preferred account's own bad reading still holds.
+                    policy.selected_plan({'mode': 'preferred-account', 'preferred_email': A}, data, 1700000000)
+
     def test_aged_exhausted_quota_deferral_preserves_routing_until_expiry(self):
         now = 1700000000
         data = self.quota_overview(a=0)

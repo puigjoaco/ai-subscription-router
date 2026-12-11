@@ -529,8 +529,15 @@ def release_version(value):
     return tuple(map(int, match.groups())) if match else None
 
 
-def candidates(gateway, now, usage=None, release=None):
+def candidates(gateway, now, usage=None, release=None, upgrade=None):
     result = {}
+    # Outcomes of scripts/upgrade-gateway.py (upgraded, rolled back, needs a manual upgrade) for a week.
+    for event in (upgrade or {}).get('events', []):
+        if (isinstance(event, dict) and isinstance(event.get('id'), str) and isinstance(event.get('message'), str)
+                and type(event.get('at')) in (int, float) and 0 <= now - event['at'] <= 7 * 86400):
+            result['gateway:upgrade:' + event['id']] = dict(
+                email='Gateway', kind='gateway_upgrade', message=event['message'],
+                urgency='critical' if event.get('urgency') == 'critical' else 'normal')
     latest = (release or {}).get('latest_version')
     current = gateway.get('gateway_version')
     if (release_version(latest) is not None and release_version(current) is not None
@@ -650,7 +657,8 @@ class NoticeStore:
             # exists, unknown/stale observations retain it until confirmed recovery.
             observed_usage = usage if usage.get('checked_at') or 'usage:collection' in self.rows else None
             release = read_json(self.path.parent / 'gateway-release.json')
-            wanted = candidates(gateway, now, observed_usage, release)
+            upgrade = read_json(self.path.parent / 'gateway-upgrade.json')
+            wanted = candidates(gateway, now, observed_usage, release, upgrade)
             accounts = {a.get('email'): a for a in gateway.get('accounts', [])}
             for key, row in self.rows.items():
                 if (gateway.get('online') is True and key.startswith(('free:', 'signin:', 'exhausted:'))

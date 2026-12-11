@@ -4,7 +4,8 @@ These jobs are included in the full `scripts/install-operations.py` manifest.
 Its default invocation only previews changes. For installation and updates,
 including the final fast-mode plugin step, follow the
 [README procedure](../README.md#update-an-existing-installation). Scoped dashboard/watch installers
-do not install or enable these jobs. Nothing automatically upgrades the gateway.
+do not install or enable these jobs. The gateway itself is upgraded only by the daily
+[automatic upgrade](gateway-auto-upgrade.md) timer.
 
 ## Raw usage retention
 
@@ -106,8 +107,9 @@ becomes necessary, plan an explicit maintenance window and verified backup.
 
 ## Gateway releases
 
-`personal-codex-router-release-check.timer` runs weekly on Monday at 10:00 local
-time, with up to 30 minutes of jitter. The `cliproxyapi` oneshot anonymously reads
+`personal-codex-router-release-check.service` has no timer of its own: the daily
+[gateway upgrade](gateway-auto-upgrade.md) service starts it first, at about 04:00 local
+time. The `cliproxyapi` oneshot anonymously reads
 `https://api.github.com/repos/router-for-me/CLIProxyAPI/releases?per_page=30`.
 The upstream slug is also recorded in the gateway-upgrade documents. No GitHub
 sign-in, PAT, gateway management request, download or installation is involved.
@@ -171,3 +173,44 @@ normal desktop notification linking the log path; if the session bus is
 unavailable, the failure remains in the log and user journal. A hard systemd
 timeout or process termination can precede helper notification; inspect the
 failed user unit/journal in that case.
+
+## New Codex models
+
+`personal-codex-router-model-access.timer` (root, every five minutes) runs
+`watch-model-access.py`. The full installer ships both, creates the catalog
+directory below, and retires hand-made `codex-router-model-access.*` units once
+the new timer is active. It reads each Codex account's
+`/backend-api/codex/models` list through the management API, checking as the
+newest of the installed standalone Codex (if any), the latest stable
+`@openai/codex` on npm and the last version seen. It then writes overlay
+catalogs to `/var/lib/codex-router-model-catalog/` (2750 root:cliproxyapi).
+The desktop-only steps (router `/models` check through the shared client,
+user catalog sync, Codex daemon reload) run only when that client selects the
+gateway and their files exist; a plain install runs the overlay alone. They hold the upstream `models.json` and
+`codex_client_models.json` from router-for-me/models (ETag-cached, fallback URL,
+last good copy kept on failure), plus every account-visible slug upstream lacks.
+In `models.json` such a slug is a copy of its newest same-family sibling (else
+the channel's top model) in each Codex channel its `available_in_plans` maps to,
+with the account's name, description, context window, reasoning levels and
+input modalities. In `codex_client_models.json` it is the account's own entry.
+Upstream entries always win. `status.json`'s `catalog_overlay` lists the slugs
+added.
+
+The gateway reads the files through `models.catalog` and `models.codex-catalog`
+in `/etc/cliproxyapi/config.yaml`; the installer adds that section (same inode,
+hot reload) when it is missing and the catalogs are valid, on CLIProxyAPI
+8.0.45 or newer (the first release with both the keys and the per-catalog
+refresh report; 8.0.43 returns 404, 8.0.47, 8.0.79 and 8.1.12 accept the
+overlay). When either file changes, the watcher calls
+`POST /v8/management/routing/model-definitions/refresh` and fails unless both
+sources report the overlay path, refreshed, with no error. The gateway keeps its
+last valid catalog on a rejection; no restart is involved. A model the router
+still lacks afterwards stays in `router_pending` and sends the
+"router support is still pending" notification.
+
+**Upgrade checklist addition.** The [automatic upgrade](gateway-auto-upgrade.md)'s smoke
+test runs this check; for a manual upgrade, confirm the new release still honours `models.catalog` and `models.codex-catalog` (absolute file
+paths): POST to the refresh endpoint above with the management key and check that
+`catalogs.catalog.source` and `catalogs.codex-catalog.source` are the overlay
+paths, refreshed, with no `error`, and that `status.json` shows an empty
+`router_pending`.
