@@ -270,6 +270,14 @@ class Lab:
                 attempts = self.call(provider, model=model)
                 self.check(f'{model} reaches matching provider',
                            len(attempts) == 1 and attempts[0]['account'].startswith(provider))
+        if self.version == '8.1.23':
+            for effort in ('disabled', 'high'):
+                attempts = self.call('codex', model='gpt-6.3-astra',
+                                     extra={'reasoning': {'effort': effort, 'context': 'all_turns'}})
+                self.check(f'Astra 6.3 forwards {effort} unchanged',
+                           len(attempts) == 1 and attempts[0]['account'].startswith('codex')
+                           and attempts[0]['body']['model'] == 'gpt-6.3-astra'
+                           and attempts[0]['body']['reasoning']['effort'] == effort)
         for provider in ('codex', 'claude'):
             session = str(uuid.uuid4())
             first = self.call(provider, session)[0]['account']
@@ -324,7 +332,7 @@ class Lab:
                 self.check(path + ' rejects unauthenticated access', False)
         if tuple(map(int, self.version.split('.'))) >= (8, 0, 43):
             self.claude_wire()
-        if self.version in ('8.0.79', '8.1.12', '8.1.21'):
+        if self.version in ('8.0.79', '8.1.12', '8.1.21', '8.1.23'):
             self.request_error_rules()
         self.collect()
         logs = (self.root / 'gateway.log').read_text().lower()
@@ -349,7 +357,7 @@ class Lab:
         # v8.0.63 advances the native fingerprint baseline (b4e7dbd2).
         # Keep the rollback fixture pinned and verify the candidate's current
         # native profile, plus its deliberate normalization of the older caller.
-        candidate = self.version in ('8.0.79', '8.1.12', '8.1.21')
+        candidate = self.version in ('8.0.79', '8.1.12', '8.1.21', '8.1.23')
         version = '2.1.321' if candidate else '2.1.304'
         runtime = 'v26.12.1' if candidate else 'v26.3.0'
         ua = f'claude-cli/{version} (external, sdk-ts, agent-sdk/0.3.276)'

@@ -146,5 +146,23 @@ rejects the `server.server-id` key; for that, follow the 8.1.12 runbook's rollba
   - 8.1.21 is therefore added to `TESTED_GATEWAYS` and `MOVE_TESTED_GATEWAYS`.
   - The fast-mode and Codex WebSocket isolated harnesses were not rerun. Their version
     assertions still name 8.1.12. The live smoke test covers plugin loading.
-- 8.1.12 remains live; 8.1.21 is staged. The daily upgrade units and the one-off
-  `personal-codex-router-gateway-upgrade-8.1.21` unit are paused pending review.
+- At the time of that upstream test, 8.1.21 was staged and the upgrade units were paused pending review.
+
+## Astra 6.3 Persistent on 8.1.23 (2026-12-12)
+
+[Codex 0.177.3](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/protocol/src/openai_models/reasoning_effort.rs#L36-L37)
+encodes Persistent as `reasoning.effort = "disabled"` on the Responses API.
+[CLIProxyAPI 8.1.23](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.23/internal/thinking/validate.go#L89-L93)
+accepts that value for a Codex model advertising the Persistent mode. Leave the model catalog
+and default effort unchanged. The client selects Persistent explicitly.
+
+Verified the official Linux amd64 archive (SHA-256
+`29bf9f8e78220c627e3bb04e7a9cded00daa0286e7cbdd6fb590abbd1d01ebb2`).
+With synthetic accounts, `gateway_replace_integration.py --assume-tested` passed all 50
+randomized replacements and 12 refresh races. `gateway_upgrade_isolated.py` passed 80 checks,
+including TTL pin release for both providers and a mock upstream receiving the original
+`disabled` and `high` values. These checks qualify 8.1.23 for sign-in and moves only.
+
+For the first 8.0.79 to 8.1.x switch, use the [manual migration](gateway-upgrade-8.1.12-2026-12-02.md#cutover--agreed-window-only)
+with the chosen version. Pre-set `server.server-id` on the watched inode to avoid a startup
+rewrite. Remove just that field if reverting to 8.0.79. Automatic rollback to 8.0.x is unsupported.

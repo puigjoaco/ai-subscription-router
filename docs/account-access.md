@@ -337,7 +337,7 @@ failed still gets the **Needs a new sign-in** desktop notification when a check 
 sign-in reports that it needs one. Once approval enters `finishing`, cancel returns a fixed
 `already_finishing` conflict; pending sessions remain cancellable.
 
-**Version gate.** `signin.TESTED_GATEWAYS` (`8.0.30`, `8.0.43`, `8.0.47`, `8.0.79`, `8.1.12` and `8.1.21` in this checkout) lists the
+**Version gate.** `signin.TESTED_GATEWAYS` (`8.0.30`, `8.0.43`, `8.0.47`, `8.0.79`, `8.1.12`, `8.1.21` and `8.1.23` in this checkout) lists the
 builds validated with `tests/gateway_replace_integration.py`. The version comes
 from the `X-CPA-VERSION` header on the start preflight's `GET /config`. An
 untested build fails closed at start, before the user approves anything, and
