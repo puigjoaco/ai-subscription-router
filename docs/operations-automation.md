@@ -1,6 +1,6 @@
 # Usage retention, release notices and nightly tests
 
-These jobs are included in the full `scripts/install-operations.py` manifest.
+The systemd jobs are included in the full `scripts/install-operations.py` manifest.
 Its default invocation only previews changes. For installation and updates,
 including the final fast-mode plugin step, follow the
 [README procedure](../README.md#update-an-existing-installation). Scoped dashboard/watch installers
@@ -138,6 +138,15 @@ checks, clear on confirmed catch-up, and are superseded by a newer release.
 Notice IDs and desktop-delivery deduplication survive restarts and are retained
 per version beyond the usual 90-day notice cleanup, so one release causes one
 desktop notification. Normal `router-ops.py` delivery handles it.
+
+## Daily upkeep
+
+Only the owner’s desktop runs this daily T3 Code task. New installs omit it.
+It reports the overnight gateway upgrade, compares deployed files with the repository and deploys reviewed changes file by file.
+It never runs a full `install-operations.py --apply` or restarts `cliproxyapi`.
+It imports live-only fixes through a reviewed PR and republishes the public copy if it differs from private `main`.
+It checks the README and docs, deletes merged branches and old scratch, and removes `*.bak` files older than 14 days while keeping the newest backup per file.
+It sends one desktop notice only if something changed or failed.
 
 ## Nightly tests
 

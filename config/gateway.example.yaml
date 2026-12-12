@@ -1,4 +1,4 @@
-# CLIProxyAPI 8.1.12; replace the example client key before connecting clients.
+# CLIProxyAPI 8.1.21. Replace the example client key before connecting clients.
 config-version: 8
 models:
   # Upstream catalogs plus account-visible Codex models upstream lacks, written by

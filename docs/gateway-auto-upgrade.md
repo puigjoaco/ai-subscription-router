@@ -5,6 +5,11 @@ CLIProxyAPI the way the [8.1.12 runbook](gateway-upgrade-8.1.12-2026-12-02.md) d
 it installs the new release next to the current one, switches only when the gateway is
 idle, smoke-tests it and rolls back on its own if anything fails.
 
+**First upgrade from 8.0.79 to 8.1.x.** Use the [manual migration](gateway-upgrade-8.1.12-2026-12-02.md#cutover--agreed-window-only),
+adapting its versions, paths and checksums to the host. Set `server.server-id` during
+the cutover so the first 8.1 startup leaves the config unchanged. A startup rewrite
+triggers the automatic upgrader’s rollback. Remove the added field if reverting to 8.0.79.
+
 ## What runs when
 
 `personal-codex-router-gateway-upgrade.timer` fires daily at 04:00 local time, with up to
@@ -146,7 +151,8 @@ rejects the `server.server-id` key; for that, follow the 8.1.12 runbook's rollba
   - 8.1.21 is therefore added to `TESTED_GATEWAYS` and `MOVE_TESTED_GATEWAYS`.
   - The fast-mode and Codex WebSocket isolated harnesses were not rerun. Their version
     assertions still name 8.1.12. The live smoke test covers plugin loading.
-- At the time of that upstream test, 8.1.21 was staged and the upgrade units were paused pending review.
+- The automatic upgrader switched to 8.1.21 on 2026-12-11 at 20:37 -03. The smoke test
+  passed. The daily timer is enabled and confirmed 8.1.21 was current on 2026-12-12.
 
 ## Astra 6.3 Persistent on 8.1.23 (2026-12-12)
 
@@ -156,13 +162,16 @@ encodes Persistent as `reasoning.effort = "disabled"` on the Responses API.
 accepts that value for a Codex model advertising the Persistent mode. Leave the model catalog
 and default effort unchanged. The client selects Persistent explicitly.
 
-Verified the official Linux amd64 archive (SHA-256
-`29bf9f8e78220c627e3bb04e7a9cded00daa0286e7cbdd6fb590abbd1d01ebb2`).
+The SHA-256 of the official Linux amd64 archive,
+`29bf9f8e78220c627e3bb04e7a9cded00daa0286e7cbdd6fb590abbd1d01ebb2`,
+matches `checksums.txt` and GitHub’s asset digest. The extracted `cli-proxy-api` binary has SHA-256
+`72e45fbe237c37727c0e73936dd9610957b756c7ef34339016f6f4afd61f031f`.
+
 With synthetic accounts, `gateway_replace_integration.py --assume-tested` passed all 50
 randomized replacements and 12 refresh races. `gateway_upgrade_isolated.py` passed 80 checks,
 including TTL pin release for both providers and a mock upstream receiving the original
 `disabled` and `high` values. These checks qualify 8.1.23 for sign-in and moves only.
 
-For the first 8.0.79 to 8.1.x switch, use the [manual migration](gateway-upgrade-8.1.12-2026-12-02.md#cutover--agreed-window-only)
-with the chosen version. Pre-set `server.server-id` on the watched inode to avoid a startup
-rewrite. Remove just that field if reverting to 8.0.79. Automatic rollback to 8.0.x is unsupported.
+The upgrader pre-check passed on the test host, including the plugin ABI check.
+The live smoke test confirmed that the fast-mode plugin loaded. The separate
+fast-mode and Codex WebSocket harnesses were not rerun for 8.1.23.

@@ -106,7 +106,8 @@ class UpgradeDecisionTests(unittest.TestCase):
     def test_base_unit_switch_and_rollback(self):
         with patch.object(upgrade, 'systemctl_show', return_value=str(ROOT / 'config/cliproxyapi.example.service')):
             base = upgrade.base_selector()
-        self.assertEqual(base, ('8.1.12', ARGS))
+        current, candidate = '8.1.21', '8.1.22'
+        self.assertEqual(base, (current, ARGS))
         for case, initial in (('no drop-in directory', {}), ('non-selector drop-in', {'zz-config-write.conf': LIVE['zz-config-write.conf']})):
             with self.subTest(case), tempfile.TemporaryDirectory() as directory, \
                     patch.object(upgrade, 'DROPINS', Path(directory) / 'dropins'):
@@ -115,14 +116,14 @@ class UpgradeDecisionTests(unittest.TestCase):
                     upgrade.DROPINS.mkdir()
                     for name, text in initial.items():
                         (upgrade.DROPINS / name).write_text(text)
-                self.assertEqual(upgrade.current_version(upgrade.read_dropins(), base), '8.1.12')
-                upgrade.stage_dropin('8.1.12', '8.1.21', base)
+                self.assertEqual(upgrade.current_version(upgrade.read_dropins(), base), current)
+                upgrade.stage_dropin(current, candidate, base)
                 staged = upgrade.read_dropins()
-                upgrade.rename_dropins(upgrade.switch_plan(staged, '8.1.12', '8.1.21', base))
-                self.assertEqual(upgrade.current_version(upgrade.read_dropins(), base), '8.1.21')
-                previous, plan = upgrade.rollback_plan(upgrade.read_dropins(), '8.1.21', base)
-                self.assertEqual(previous, '8.1.12')
-                self.assertEqual(upgrade.prune_plan(['8.1.12', '8.1.21'], upgrade.read_dropins(), '8.1.21', keep=1, base=base), ([], []))
+                upgrade.rename_dropins(upgrade.switch_plan(staged, current, candidate, base))
+                self.assertEqual(upgrade.current_version(upgrade.read_dropins(), base), candidate)
+                previous, plan = upgrade.rollback_plan(upgrade.read_dropins(), candidate, base)
+                self.assertEqual(previous, current)
+                self.assertEqual(upgrade.prune_plan([current, candidate], upgrade.read_dropins(), candidate, keep=1, base=base), ([], []))
                 upgrade.rename_dropins(plan)
                 self.assertEqual(upgrade.read_dropins(), staged)
 
