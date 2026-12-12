@@ -172,6 +172,8 @@ randomized replacements and 12 refresh races. `gateway_upgrade_isolated.py` pass
 including TTL pin release for both providers and a mock upstream receiving the original
 `disabled` and `high` values. These checks qualify 8.1.23 for sign-in and moves only.
 
-The upgrader pre-check passed on the test host, including the plugin ABI check.
-The live smoke test confirmed that the fast-mode plugin loaded. The separate
+On the contributor's test host, the upgrader pre-check passed, including the plugin ABI check,
+and the live smoke test confirmed that the fast-mode plugin loaded. Both gates and the archive
+and binary hashes were rerun here on 2026-12-12 with the same results; this deployment's smoke
+test runs when the upgrader installs 8.1.23. The separate
 fast-mode and Codex WebSocket harnesses were not rerun for 8.1.23.
