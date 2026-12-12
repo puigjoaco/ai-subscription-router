@@ -17,6 +17,10 @@ Without T3's sign-in token, or without a usable CLI, it makes no Google call; th
 
 The card has no routing switch or account menu: it is not a gateway account.
 
+Click **Refresh usage** beside the card's status for a fresh reading of all model groups.
+As on the other cards, manual requests are limited to one per minute. A failed CLI read keeps
+the last known limits marked stale. If signed out, sign in through T3 Code first.
+
 ## Requests
 
 Since 2026-12-08 09:25:47 UTC (the last call through the gateway) T3's Gemini calls go straight to Google, so the gateway no longer records them. The same timer also reads the CLI's conversation databases (`<profile>/antigravity-acp/conversations/*.db`, read-only) and publishes each model call from the last seven days to `/var/lib/personal-codex-router-watch/antigravity-requests.json` (0640): time, model, request id, latency and token counts only, never prompt or response text. `collect-usage.py` (every 15 seconds, as the gateway user) spools each call once, named by its request id, through its usual spool and hourly rollup, so re-reading the file adds nothing. The requests table shows them as Antigravity, account T3 Code.
@@ -32,4 +36,11 @@ Only calls that returned a response are imported. Failed or cancelled calls carr
 
 ## Deploy
 
-`--claude-watch-only` and full installs ship the collector and its user units and enable the timer; only a full install ships `collect-usage.py`, which imports the requests. To read once by hand: `systemctl --user start personal-codex-router-antigravity-usage.service`.
+`--claude-watch-only` and full installs enable the timer and the matching user socket
+`personal-codex-router-antigravity-usage.socket`. The socket in the watch directory
+lets the dashboard start the same collector as the timer without access to T3 credentials.
+The connection carries no commands or data. The dashboard checks for a new measurement
+when systemd closes the connection. Older installs without the socket retain automatic
+updates and hide the button. Only a full install ships `collect-usage.py`, which imports
+the requests. To read once from the terminal, run
+`systemctl --user start personal-codex-router-antigravity-usage.service`.

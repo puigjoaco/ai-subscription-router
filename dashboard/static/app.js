@@ -3415,7 +3415,9 @@ async function saveGenericRouting(id, enabled, confirmed=false) {
 // The read can take a few seconds; the spinner stays until the reloaded overview shows its result.
 // "Busy" means a read is already running, so the card waits briefly and reloads too.
 async function refreshUsage(id) {
-  const at=id.indexOf(':'), provider=id.slice(0,at), key=id.slice(at+1), a=providerAccount(provider,null,null,key), info=usageRefreshInfo(provider,a);
+  const at=id.indexOf(':'), provider=id.slice(0,at), key=id.slice(at+1);
+  // A legacy gateway group can precede the T3 watch card with the same provider ID.
+  const a=providerData().flatMap(p=>p.id===provider ? p.accounts : []).find(a=>a.key===key), info=usageRefreshInfo(provider,a);
   if(!info || failed || usageRefresh.get(id)?.busy || usageRefreshUntil(info,usageRefresh.get(id))>Date.now())return;
   usageRefresh.set(id,{busy:true});render();
   let result=null;try{result=await accountCall('/api/accounts/usage/refresh',{provider,key});}catch(_){}
@@ -3428,7 +3430,7 @@ async function refreshUsage(id) {
     const limited=result?.status===429, retry=Date.parse(result?.data?.retry_at);
     const entry={limited,until:limited ? Number.isFinite(retry) ? retry : Date.now()+60000 : 0,noteUntil:Date.now()+10000};
     usageRefresh.set(id,entry);
-    if(limited && provider==='claude')await load(true);
+    if((limited && provider==='claude') || provider==='antigravity')await load(true);
     setTimeout(()=>{if(usageRefresh.get(id)!==entry)return;if(entry.until>Date.now())entry.noteUntil=0;else usageRefresh.delete(id);render();},10000);
   }
   render();

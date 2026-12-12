@@ -32,6 +32,7 @@ USER_UNIT_DIR = Path(site_config.desktop(SITE_SETTINGS).pw_dir) / '.config/syste
 USER_UNITS = ('claude-usage.service', 'claude-usage.timer', 'claude-redeemer.service',
               'claude-keepalive.service', 'claude-keepalive.timer',
               'claude-b-usage.service', 'claude-b-usage.timer', 'antigravity-usage.service', 'antigravity-usage.timer',
+              'antigravity-usage.socket',
               'nightly-tests.service', 'nightly-tests.timer')
 CLAUDE_STATE = Path(site_config.desktop(SITE_SETTINGS).pw_dir) / '.local/state/personal-codex-router'
 GUARD = Path('/etc/tailscale/host-guard.nft')
@@ -58,7 +59,7 @@ PREVIEW_BACKUPS = Path('/var/lib/personal-codex-router-backups/preview-deploymen
 T3_USAGE_FILES = ('server.py', 'series.py', 't3_usage.py', 'providers.py', 'usage_adapters.py', 'quota_headers.py', 'subscriptions.py', 'routing_policy.py', 'operations.py', 'claude_warnings.py',
                   'account_access.py', 'account_add.py', 'account_mutations.py', 'api_keys.py', 'signin.py', 'credential_replace.py', 'request_deadline.py',
                   'availability.py', 'reset_credits.py', 'fast_mode.py', 'codex_catalog.py', 'usage_time.py', 'provider_status.py')
-ANTIGRAVITY_NOTE = ('Enable/start personal-codex-router-antigravity-usage.timer (systemd --user): '
+ANTIGRAVITY_NOTE = ('Enable/start personal-codex-router-antigravity-usage.timer and its manual refresh socket (systemd --user): '
                     "Google's official CLI from T3 Code reads Antigravity limits; the gateway is not involved.")
 T3_USAGE_BACKUPS = Path('/var/lib/personal-codex-router-backups/t3-usage-deployments')
 DISCONNECTED = Path('/var/lib/personal-codex-router/disconnected')
@@ -240,6 +241,7 @@ def install_files(claude_watch_only=False, account_access_only=False, t3_usage_o
                  dest.name in ('personal-codex-router-claude-b-usage.service',
                                'personal-codex-router-claude-b-usage.timer',
                                'personal-codex-router-antigravity-usage.service',
+                               'personal-codex-router-antigravity-usage.socket',
                                'personal-codex-router-antigravity-usage.timer')]
     return files
 
@@ -743,7 +745,8 @@ def main():
         elif (USER_UNIT_DIR / 'personal-codex-router-claude-b-usage.service').exists():
             user_command(watch_user, 'disable', '--now', 'personal-codex-router-claude-b-usage.timer',
                          'personal-codex-router-claude-b-usage.service')
-        user_command(watch_user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer')
+        user_command(watch_user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer',
+                     'personal-codex-router-antigravity-usage.socket')
         command('systemctl', 'daemon-reload')
         command('systemctl', 'restart', 'personal-codex-router-dashboard.service',
                 *(['personal-codex-router-preview.service'] if SITE_SETTINGS['devices'] else []))
@@ -768,7 +771,8 @@ def main():
         user_command(watch_user, 'disable', '--now', 'personal-codex-router-claude-b-usage.timer',
                      'personal-codex-router-claude-b-usage.service')
     user_command(watch_user, 'enable', '--now', 'personal-codex-router-claude-keepalive.timer')
-    user_command(watch_user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer')
+    user_command(watch_user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer',
+                 'personal-codex-router-antigravity-usage.socket')
     configure_nightly_tests(watch_user, apply=True)
     user_command(watch_user, 'enable', '--now', 'personal-codex-router-claude-redeemer.service')
     user_command(watch_user, 'restart', 'personal-codex-router-claude-redeemer.service')

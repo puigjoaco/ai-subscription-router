@@ -821,7 +821,8 @@ class InstallOperationsTests(unittest.TestCase):
         self.assertIn(installer.DEST / 'dashboard/server.py', destinations)
         self.assertIn(installer.DEST / 'collect-claude-usage.py', destinations)
         self.assertIn(installer.DEST / 'collect-antigravity-usage.py', destinations)
-        for suffix in ('claude-b-usage.service', 'claude-b-usage.timer', 'antigravity-usage.service', 'antigravity-usage.timer'):
+        for suffix in ('claude-b-usage.service', 'claude-b-usage.timer', 'antigravity-usage.service',
+                       'antigravity-usage.timer', 'antigravity-usage.socket'):
             self.assertIn(installer.USER_UNIT_DIR / ('personal-codex-router-' + suffix), destinations)
         self.assertNotIn(installer.USER_UNIT_DIR / 'personal-codex-router-claude-redeemer.service', destinations)
         self.assertNotIn(Path('/etc/systemd/system/personal-codex-router-preview.service'), destinations)
@@ -896,7 +897,8 @@ class InstallOperationsTests(unittest.TestCase):
             self.assertIn(('systemctl', 'daemon-reload'), [c.args for c in command.call_args_list])
             self.assertEqual([c.args for c in user_command.call_args_list], [
                 (user, 'daemon-reload'), (user, 'enable', '--now', 'personal-codex-router-claude-b-usage.timer'),
-                (user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer')])
+                (user, 'enable', '--now', 'personal-codex-router-antigravity-usage.timer',
+                 'personal-codex-router-antigravity-usage.socket')])
 
     def test_pre_apply_backup_rejects_symlinked_targets(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:

@@ -83,6 +83,25 @@ function click(id,html=cards.xai()){
   // Codex cards read usage_refresh from the provider inventory and keep focus through their access-focus restore.
   assert.match(button(cards.codex(),'codex-codex-0.json'),/title="Refresh usage" data-access-focus="codex-0:usage">$/);
 
+  // The T3 observer can follow a legacy gateway group with the same provider ID.
+  const ag={provider:'antigravity',key:'antigravity',watch_only:true,label:'T3 Code',usage_refresh:{...open},
+    usage_checked_at:iso(-120),usage_status:'ok',windows};
+  const observer={id:'antigravity',watch_only:true,name:'Antigravity',accent:'gemini',accounts:[ag]};
+  c.fixture.providers.push({id:'antigravity',accounts:[{key:'old.json'}]},observer);
+  const watchCard=()=>c.genericCard(observer,ag,gateway);
+  const watchClick=()=>click('antigravity:antigravity',watchCard());
+  watchClick();watchClick();await flush();
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].body,{provider:'antigravity',key:'antigravity'});
+  assert.match(button(watchCard(),'antigravity-antigravity'),/aria-busy="true"/);
+  respond(200,{ok:true});await flush();
+  assert.deepEqual(loads,[true]);
+  assert.equal(elements.get('account-announce').textContent,'Usage refreshed · T3 Code');
+  watchClick();respond(503,{error:'usage_unavailable'});await flush();
+  assert.deepEqual(loads,[true,true]);
+  assert.match(watchCard(),/Couldn't refresh usage/);
+  reset();
+
   // A future available_at shows it disabled, with the wait in the tooltip; a click does nothing.
   xai.usage_refresh={supported:true,available_at:iso(90)};
   assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Available in 2 min" aria-disabled="true">$/);

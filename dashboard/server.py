@@ -292,6 +292,9 @@ def watch_account(path, account_id, account_label, resets_enabled, now=None, *, 
 
 
 ANTIGRAVITY_ERRORS = ('not_signed_in', 'cli_missing', 'cli_outdated', 'cli_timeout', 'cli_error', 'parse', 'no_usage_data')
+ANTIGRAVITY_SOCKET = CLAUDE_USAGE.with_name('antigravity-usage.sock')
+ANTIGRAVITY_REFRESH_LOCK = threading.Lock()
+ANTIGRAVITY_MANUAL_DUE = 0.0
 
 
 def antigravity_group():
@@ -315,13 +318,50 @@ def antigravity_group():
     error = raw.get('error') if raw.get('error') in ANTIGRAVITY_ERRORS else None
     # The collector reads every ten minutes; allow one late run before a reading counts as stale.
     fresh = (dt.datetime.fromisoformat(measured) + dt.timedelta(minutes=25)).isoformat() if measured else None
+    wait = ANTIGRAVITY_MANUAL_DUE - time.monotonic()
     # auth_index matches the request rows collect-usage.py imports from collect-antigravity-usage.py.
     account = {'key': 'antigravity', 'auth_index': 'antigravity', 'provider': 'antigravity', 'label': 'T3 Code', 'watch_only': True,
+               'usage_refresh': {'supported': ANTIGRAVITY_SOCKET.is_socket(),
+                                 'available_at': usage_adapters.stamp(time.time() + wait) if wait > 0 else None},
                'windows': windows, 'usage_checked_at': measured, 'fresh_until': fresh, 'error': error,
                'usage_status': 'error' if error or raw.get('status') != 'ok' else 'ok', 'disabled': False,
                'active': not error and bool(windows), 'availability': {'state': 'unknown', 'scope': 'account'}}
     return {'id': 'antigravity', 'name': 'Antigravity', 'accent': 'gemini', 'features': [], 'routable': False,
             'watch_only': True, 'accounts': [account]}
+
+
+def refresh_antigravity_usage(key, deadline):
+    """Trigger only the desktop user's fixed collector. Success needs a new reading."""
+    global ANTIGRAVITY_MANUAL_DUE
+    if key != 'antigravity':
+        raise usage_adapters.RefreshError('unknown_account', 404)
+    if not ANTIGRAVITY_REFRESH_LOCK.acquire(blocking=False):
+        raise usage_adapters.RefreshError('busy', 409)
+    try:
+        group = antigravity_group()
+        if not group:
+            raise usage_adapters.RefreshError('unknown_account', 404)
+        before = group['accounts'][0]
+        retry = before['usage_refresh']['available_at']
+        if retry:
+            raise usage_adapters.RefreshError('rate_limited', 429, retry)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(deadline.timeout(2))
+            client.connect(str(ANTIGRAVITY_SOCKET))
+            ANTIGRAVITY_MANUAL_DUE = time.monotonic() + 60
+            # systemd FlushPending closes waiting connections when the oneshot exits.
+            client.settimeout(deadline.timeout(40))
+            client.recv(1)
+        group = antigravity_group()
+        after = group['accounts'][0] if group else None
+        if (not after or after['usage_status'] != 'ok' or not after['windows'] or not after['usage_checked_at']
+                or after['usage_checked_at'] == before['usage_checked_at']):
+            raise usage_adapters.RefreshError('usage_unavailable', 503)
+        return {'ok': True}
+    except OSError:
+        raise usage_adapters.RefreshError('usage_unavailable', 503) from None
+    finally:
+        ANTIGRAVITY_REFRESH_LOCK.release()
 
 
 def provider_groups(gateway, watched, *args):
@@ -965,6 +1005,8 @@ class GatewayState:
 
     def refresh_usage(self, provider, key, deadline=None, *, after_reset=False):
         deadline = deadline or RequestDeadline()
+        if provider == 'antigravity':
+            return refresh_antigravity_usage(key, deadline)
         call = deadline.wrap(api)
         files = routing_policy.inventory_snapshot(call)
         matches = [f for f in files if f.get('type') == provider and f.get('name') == key]

@@ -335,6 +335,56 @@ class RefreshHTTPTests(unittest.TestCase):
         self.state.codex_billing.refresh.assert_called_once()
         self.assertEqual(self.overview()['kimi']['usage_refresh'], dict(supported=False, available_at=None))
 
+    def test_antigravity_refresh_waits_for_the_user_collector_and_never_calls_the_gateway(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, 'CLAUDE_USAGE', Path(folder)/'claude.json'), \
+                patch.object(server, 'ANTIGRAVITY_SOCKET') as sock, patch.object(server.socket, 'socket') as connect, \
+                patch.object(server, 'ANTIGRAVITY_MANUAL_DUE', 0), patch.object(server, 'api') as gateway:
+            snapshot = Path(folder)/'antigravity.json'
+            def publish(at, used):
+                snapshot.write_text(json.dumps(dict(status='ok', measured_at=usage.stamp(at),
+                    windows=[dict(group='Gemini Models', window='5h', used=used)])))
+            def refresh():
+                return self.post('antigravity', 'antigravity', {'X-Router-Read-Only': '1'})
+            self.assertEqual(refresh()[0], 404)
+            publish(NOW, 10)
+            sock.is_socket.return_value = False
+            self.assertFalse(self.overview()['antigravity']['usage_refresh']['supported'])
+            sock.is_socket.return_value = True
+            self.assertTrue(self.overview()['antigravity']['usage_refresh']['supported'])
+            self.assertEqual(self.post('antigravity', 'other')[0], 404)
+            self.assertEqual(self.post('antigravity', 'antigravity', {'Origin': 'https://invalid.test'})[0], 403)
+            connect.assert_not_called()
+            client = connect.return_value.__enter__.return_value
+            def finish(_):
+                self.assertEqual(refresh(), (409, {'error': 'busy'}))
+                publish(NOW + 1, 20)
+                return b''
+            client.recv.side_effect = finish
+            self.assertEqual(refresh(), (200, {'ok': True}))
+            card = self.overview()['antigravity']
+            self.assertEqual(card['windows'][0]['used'], 20)
+            self.assertTrue(card['usage_refresh']['available_at'])
+            self.assertEqual(refresh()[0], 429)
+            client.connect.assert_called_once_with(str(sock))
+            client.sendall.assert_not_called()
+            gateway.assert_not_called()
+
+    def test_antigravity_never_confirms_timeout_unchanged_or_failed_reading(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, 'CLAUDE_USAGE', Path(folder)/'claude.json'), \
+                patch.object(server.socket, 'socket') as connect, patch.object(server, 'ANTIGRAVITY_MANUAL_DUE', 0):
+            snapshot = Path(folder)/'antigravity.json'
+            before = dict(status='ok', measured_at=usage.stamp(NOW),
+                          windows=[dict(group='Gemini Models', window='weekly', used=50)])
+            client = connect.return_value.__enter__.return_value
+            def failed(_):
+                snapshot.write_text(json.dumps(dict(before, status='error', error='cli_error')))
+            for result in (TimeoutError('private detail'), lambda _: b'', failed):
+                server.ANTIGRAVITY_MANUAL_DUE = 0
+                snapshot.write_text(json.dumps(before))
+                client.recv.side_effect = result
+                self.assertEqual(self.post('antigravity', 'antigravity'), (503, {'error': 'usage_unavailable'}))
+                self.assertEqual(self.overview()['antigravity']['usage_checked_at'], usage.stamp(NOW))
+
     def test_provider_error_still_returns_200_and_is_published(self):
         self.response = dict(status_code=503, body='private response')
         for provider in ('codex', 'claude', 'xai'):

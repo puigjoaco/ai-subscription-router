@@ -1,0 +1,14 @@
+[Unit]
+Description=Let the dashboard request an Antigravity usage reading
+
+[Socket]
+# The setgid watch directory gives the dashboard group access. A connection
+# starts the timer's same oneshot. No payload, command or credentials cross it.
+ListenStream=/var/lib/personal-codex-router-watch/antigravity-usage.sock
+SocketMode=0660
+Accept=no
+FlushPending=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
