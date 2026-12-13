@@ -23,6 +23,27 @@ class T3HealthTests(unittest.TestCase):
         (process / 'comm').write_text('t3code\n')
         self.runtime.write_text(json.dumps({'pid': 43210, 'host': '127.0.0.1', 'port': 3773}))
 
+    def test_configured_t3_home_takes_precedence_over_a_stale_copy(self):
+        root = Path(self.tmp.name)
+        stale = root / '.t3/userdata/server-runtime.json'
+        active_home = root / 'T3 data'
+        active = active_home / 'userdata/server-runtime.json'
+        stale.parent.mkdir(parents=True)
+        active.parent.mkdir(parents=True)
+        stale.write_text(json.dumps({'pid': 98765, 'host': '127.0.0.1', 'port': 3773}))
+        active.write_bytes(self.runtime.read_bytes())
+        with patch.object(probe, 'HOME', root), patch.dict(probe.os.environ, T3CODE_HOME=str(active_home)), \
+                patch.object(probe.os, 'kill'), patch.object(probe.socket, 'create_connection') as connect:
+            self.assertEqual(probe.t3_health(proc_root=self.proc)['status'], 'healthy')
+            self.assertEqual(probe.t3_health(stale, self.proc)['status'], 'down')
+            active.unlink()
+            self.assertIsNone(probe.t3_health(proc_root=self.proc))
+            probe.os.environ['T3CODE_HOME'] = 'relative'
+            self.assertIsNone(probe.t3_health(proc_root=self.proc))
+            del probe.os.environ['T3CODE_HOME']
+            self.assertEqual(probe.t3_health(proc_root=self.proc)['status'], 'down')
+            connect.assert_called_once_with(('127.0.0.1', 3773), timeout=2)
+
     def test_requires_both_live_process_and_listening_port(self):
         for name in ('t3code', 't3'):  # newer T3 releases name the server process `t3`
             (self.proc / '43210/comm').write_text(name + '\n')

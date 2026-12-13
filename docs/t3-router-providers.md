@@ -101,14 +101,25 @@ These observations describe a configured Linux installation, not an end-to-end
 clean-machine installer test or a guarantee for future releases. No account
 identifiers, credentials, logs or host settings are included here.
 
-The dashboard's optional T3 health probe checks the desktop user's default
-`~/.t3/userdata/server-runtime.json`, the owner and name of its Linux `t3code`
-process, and the loopback listener (IPv4 or `::1`). It reports a separate
-**T3 Code server** light beside **Codex server**; the Codex daemon used by
-Phone Remote and Mac SSH is always checked as before. An unrecognized
-process/runtime reports unknown; without the T3 runtime file, no T3 light is
-shown. This is a local liveness check, not an inference or upstream status
-check.
+The **T3 Code server** light checks the local Linux process owner, process
+name (`t3code` or `t3`) and loopback listener. An unrecognized process or
+runtime reports **unknown**. This check covers only the local server.
+The **Codex server** light checks the daemon used by Phone Remote and Mac
+SSH separately.
+
+By default the probe reads `~/.t3/userdata/server-runtime.json` under the
+desktop user's home. If T3 stores its data elsewhere, set `T3CODE_HOME` to
+the absolute path of the folder containing `userdata`. The system service
+has its own environment. Run `sudo systemctl edit personal-codex-router-ops.service`
+and add the following lines with your actual path.
+
+```ini
+[Service]
+Environment="T3CODE_HOME=/path/to/t3-home"
+```
+
+The next timer run uses that folder. A relative path or missing runtime file
+hides the T3 light even if the old folder still exists.
 
 Sources:
 

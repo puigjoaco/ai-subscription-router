@@ -111,7 +111,12 @@ def write(path, data, mode=0o640):
 
 def t3_health(runtime_path=None, proc_root=Path('/proc')):
     """Check the real T3 server, not an unrelated standalone Codex daemon."""
-    runtime_path = runtime_path or HOME / '.t3/userdata/server-runtime.json'
+    if runtime_path is None:
+        configured = os.environ.get('T3CODE_HOME', '').strip()
+        home = Path(configured) if configured else HOME / '.t3'
+        if not home.is_absolute():
+            return None
+        runtime_path = home / 'userdata/server-runtime.json'
     if not runtime_path.exists():
         return None
     result = {'status': 'unknown', 'client': 't3'}
