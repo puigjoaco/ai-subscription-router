@@ -246,6 +246,118 @@ class SingleCodexTests(unittest.TestCase):
         self.assertFalse(policy.read_status(self.root/'codex')['pending_plan'])
         self.assertFalse(self.writes)
 
+    def test_codex_reconnect_preserves_original_priority_and_replans(self):
+        self.rows = inventory(codex=2)
+        row = self.rows[0]
+        row.update(priority=None, id_token={'chatgpt_account_id': 'private-workspace'})
+        directory = self.root / 'codex'
+        directory.mkdir()
+        baseline = directory / 'baseline.json'
+        policy.write_json(baseline, {A: dict(name=row['name'], priority=100)})
+        self.reconcile({'mode': 'round-robin'})
+        binding = json.loads(baseline.read_text())[A]['workspace_hash']
+        self.assertNotIn('private-workspace', baseline.read_text())
+        self.rows.remove(row)
+        self.reconcile()
+        self.rows.append(row)
+        row.update(name='codex-free.json', auth_index='new-index')
+        state = policy.read_status(directory)
+        state.update(pending_plan=True, intended_priorities={A: 0, B: 100}, plan_status='active')
+        policy.write_json(directory / 'status.json', state)
+        policy.write_json(directory / 'selection.json', {'mode': 'preferred-account', 'preferred_email': A})
+        data = observed(self.rows)
+        account = next(a for a in data['gateway']['accounts'] if a['email'] == A)
+        account['access_identity'] = policy.codex_identity(row)
+        result = self.reconcile(data=policy.observations(data['gateway']))
+        self.assertEqual(result['status'], 'active')
+        self.assertEqual(self.writes, [dict(name=row['name'], priority=100)])
+        self.assertEqual(json.loads(baseline.read_text())[A],
+                         dict(name=row['name'], priority=100, workspace_hash=binding))
+        self.assertFalse(policy.read_status(directory)['pending_plan'])
+        self.assertNotIn('private-workspace', (directory / 'status.json').read_text())
+        self.reconcile(data=data)
+        self.assertEqual(len(self.writes), 1)
+        row.update(name='codex-pro.json', auth_index='another-index', priority=None)
+        policy.rollback(self.call, directory)
+        self.assertIn(dict(name='codex-pro.json', priority=100), self.writes)
+        self.assertTrue(all(set(w) == {'name', 'priority'} for w in self.writes))
+
+    def test_codex_reconnect_requires_prior_proof_even_for_same_email(self):
+        directory = self.root / 'codex'
+        row = self.rows[0]
+        self.reconcile({'mode': 'round-robin'})
+        original = row['name']
+        row.update(name='new.json', chatgpt_account_id='workspace', priority=100)
+        with self.assertRaises(policy.Hold):
+            self.reconcile()
+        self.assertFalse(policy.read_status(directory)['pending_plan'])
+        row.update(name=original, priority=0)
+        self.reconcile()
+        saved = (directory / 'baseline.json').read_bytes()
+        for change in [dict(chatgpt_account_id='another'),
+                       dict(name='new.json', chatgpt_account_id='another'),
+                       dict(name='new.json', chatgpt_account_id=None),
+                       dict(name='new.json', id_token={'chatgpt_account_id': 'different'}),
+                       dict(name='new.json', auth_index=''),
+                       dict(name='new.json', priority=17),
+                       dict(name='new.json', auth_index=self.rows[1]['auth_index'])]:
+            with self.subTest(change=change):
+                self.rows[0] = {**row, 'priority': 100, **change}
+                with self.assertRaises(policy.Hold):
+                    self.reconcile()
+                with self.assertRaises(policy.Hold):
+                    policy.rollback(self.call, directory)
+                self.assertEqual((directory / 'baseline.json').read_bytes(), saved)
+        self.rows[0] = dict(row, name='new.json', priority=100)
+        self.rows.append(dict(type='other', name=original))
+        with self.assertRaises(policy.Hold):
+            self.reconcile()
+        self.assertFalse(self.writes)
+
+    def test_codex_reconnect_rechecks_workspace_before_binding_and_patch(self):
+        row = self.rows[0]
+        row.update(chatgpt_account_id='first')
+        self.reconcile({'mode': 'round-robin'})
+        directory = self.root / 'codex'
+        baseline = directory / 'baseline.json'
+        saved = baseline.read_bytes()
+        row.update(name='replacement.json', auth_index='new-index', priority=100)
+        plan = policy.priority_plan(None, inventory=self.rows)
+        for switch_at in (1, 2):
+            reads = 0
+            def replace(path, *args):
+                nonlocal reads
+                result = self.call(path, *args)
+                if path == '/auth-files':
+                    reads += 1
+                    if reads == switch_at:
+                        result['files'][0]['chatgpt_account_id'] = 'second'
+                return result
+            with self.assertRaises(policy.Hold):
+                policy.apply_plan(plan, replace, directory, inventory=self.rows)
+            if switch_at == 1:
+                self.assertEqual(baseline.read_bytes(), saved)
+            self.assertFalse(self.writes)
+
+    def test_codex_workspace_change_invalidates_pending_plan_and_cached_quota(self):
+        self.rows = inventory(codex=2)
+        row = self.rows[0]
+        row.update(chatgpt_account_id='first')
+        self.reconcile({'mode': 'round-robin'})
+        directory = self.root / 'codex'
+        status = policy.read_status(directory)
+        status.update(pending_plan=True, intended_priorities={A: 100, B: 0}, plan_status='active')
+        policy.write_json(directory / 'status.json', status)
+        policy.write_json(directory / 'selection.json', {'mode': 'highest-remaining-quota'})
+        data = observed(self.rows)
+        data['gateway']['accounts'][0]['access_identity'] = policy.codex_identity(row)
+        row['chatgpt_account_id'] = 'second'
+        result = self.reconcile(data=policy.observations(data['gateway']))
+        self.assertEqual(result['status'], 'held')
+        self.assertIn('workspace', result['hold_reason'])
+        self.assertFalse(policy.read_status(directory)['pending_plan'])
+        self.assertFalse(self.writes)
+
     def test_rollback_restores_only_current_snapshot_and_email_state(self):
         self.rows[0]['priority']=100
         self.reconcile({'mode':'round-robin'})

@@ -19,6 +19,22 @@ Healthy existing sessions keep their current account, including subagent affinit
 
 The underlying selector remains round-robin within an equal-priority tier. The controller determines priority using reset times; there is no invented `earliest-reset` native strategy setting.
 
+## Codex reconnection
+
+The controller records a hash of the account email and workspace ID alongside
+the original priority. When a sign-in changes the filename or gateway index,
+the controller discards the old pending plan. It can follow a new filename
+when the workspace matches, the old file has disappeared from inventory and
+the new entry is unambiguous. The original priority remains available for
+rollback. Both paths recheck live identity before changing priorities.
+
+An older baseline can learn the workspace at its recorded filename. If that
+file has already changed, verify the original account and workspace against a
+trusted backup before repairing the record. A matching email or plan label
+alone cannot authorize that change. A different workspace also stops routing
+updates and rollback at the original filename. For an intentional workspace
+switch, verify the replacement and record its own original priority separately.
+
 ## Validation
 
 - Ten unit tests passed, covering quota rollover, exhausted short and weekly windows, missing/stale observations, interrupted-update recovery, manual priority protection, and credential-safe rollback, alongside the existing dashboard tests.

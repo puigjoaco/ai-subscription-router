@@ -9,6 +9,7 @@ import copy
 from contextlib import contextmanager
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -17,7 +18,7 @@ import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from account_access import claude_routing_id, runtime_matches
+from account_access import claude_routing_id, identity as codex_identity, runtime_matches
 from request_deadline import RequestDeadline
 import usage_adapters
 import api_keys
@@ -59,10 +60,29 @@ def identities(provider, inventory):
                  if a.get('type', a.get('provider')) == provider and a.get('email') and not api_keys.is_api_key_row(a))
 
 
+def codex_workspace(row):
+    """Stable across a re-login, unlike the gateway filename and auth index."""
+    claims = row.get('id_token')
+    workspace = claims.get('chatgpt_account_id') if isinstance(claims, dict) else None
+    workspace = row.get('chatgpt_account_id') if workspace is None else workspace
+    if workspace is None:
+        return None
+    if (not isinstance(workspace, str) or not workspace.strip()
+            or row.get('chatgpt_account_id', workspace) != workspace):
+        raise Hold('Codex workspace identity is ambiguous')
+    return hashlib.sha256(json.dumps([row['email'], workspace]).encode()).hexdigest()
+
+
 def membership(inventory, provider):
-    return [{k: a.get(k) for k in ('name', 'email', 'auth_index')}
-            for a in sorted(inventory, key=lambda a: a.get('name') or '')
-            if a.get('type') == provider and not api_keys.is_api_key_row(a)]
+    members = []
+    for row in sorted(inventory, key=lambda a: a.get('name') or ''):
+        if row.get('type') != provider or api_keys.is_api_key_row(row):
+            continue
+        member = {k: row.get(k) for k in ('name', 'email', 'auth_index')}
+        if provider == 'codex' and (workspace := codex_workspace(row)):
+            member['workspace_hash'] = workspace
+        members.append(member)
+    return members
 
 
 def state_path(provider='codex'):
@@ -72,6 +92,10 @@ def state_path(provider='codex'):
 
 class Hold(Exception):
     """A safe, non-secret reason not to change routing."""
+
+
+class OwnershipHold(Hold):
+    """A priority plan cannot be applied to an unverified replacement."""
 
 
 class DataHold(Hold):
@@ -126,8 +150,8 @@ def observations(gateway):
     together. Never make cached quota appear fresh when constructing input.
     """
     result = {k: copy.deepcopy(gateway[k]) for k in ('online', 'checked_at', 'inventory') if k in gateway}
-    fields = ('key', 'provider', 'id', 'label', 'email', 'active', 'disabled', 'access_state', 'auth_state', 'priority',
-              'quota_checked_at', 'fresh_until', 'quota_error', 'windows', 'availability')
+    fields = ('key', 'provider', 'id', 'label', 'email', 'active', 'disabled', 'access_identity', 'access_state',
+              'auth_state', 'priority', 'quota_checked_at', 'fresh_until', 'quota_error', 'windows', 'availability')
     result['accounts'] = [{k: copy.deepcopy(account[k]) for k in fields if k in account}
                           for account in gateway.get('accounts', [])]
     return {'gateway': result}
@@ -272,6 +296,9 @@ def eligible_accounts(overview, now, provider='codex', inventory=None, model_spe
         if provider == 'codex' and account.get('id') != row.get('auth_index'):
             excluded[email] = 'no_data'
             continue
+        if (provider == 'codex' and codex_workspace(row)
+                and account.get('access_identity') != codex_identity(row)):
+            raise DataHold('Account observations no longer match the Codex workspace')
         reason = ineligible_reason(account)
         # Disabled/revoked credentials cannot serve regardless of quota. Other
         # active accounts still need valid observations before changing priority.
@@ -414,6 +441,12 @@ def records(call=None, provider='codex', inventory=None):
     if any(not isinstance(a.get('name'), str) or not a['name']
            or sum(f.get('name') == a['name'] for f in inventory) != 1 for a in rows):
         raise Hold('Gateway account filenames are incomplete or ambiguous')
+    if provider == 'codex':
+        for row in rows:
+            index = row.get('auth_index')
+            if codex_workspace(row) and (not isinstance(index, str) or not index.strip()
+                    or sum(f.get('auth_index') == index for f in inventory) != 1):
+                raise Hold('Codex account indices are incomplete or ambiguous')
     return {a['email']: a for a in rows}
 
 
@@ -574,6 +607,67 @@ def finish_drains(call, state_dir=None, now=None):
                 write_json(state_dir / 'draining.json', draining)
 
 
+def verified_rows(call, provider, rows, retired=()):
+    """Recheck the entire mutation target, including workspace and manual overrides."""
+    inventory = inventory_snapshot(call)
+    actual = records(provider=provider, inventory=inventory)
+    if (membership(actual.values(), provider) != membership(rows.values(), provider)
+            or any(row.get('name') in retired for row in inventory)):
+        raise Hold('Gateway account identity changed; priorities left on hold')
+    check_priorities(actual, provider)
+    return actual
+
+
+def check_priorities(rows, provider):
+    allowed = (None, 0, 100, DRAIN) if provider == 'claude' else (None, 0, 100)
+    if any(isinstance(row.get('priority'), bool) or row.get('priority') not in allowed for row in rows.values()):
+        raise Hold('Unexpected manual priority; policy did not overwrite it')
+
+
+def priority_baseline(call, state_dir, provider, inventory, rows):
+    """Bind original priorities to the account, retaining absent accounts for rollback."""
+    check_priorities(rows, provider)
+    path = state_dir / 'baseline.json'
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    updated = saved.copy()
+    retired = set()
+    for email, row in rows.items():
+        name = row['name']
+        entry = saved.get(email, {'name': name, 'priority': row.get('priority')})
+        if provider != 'codex':
+            if name != entry['name']:
+                raise Hold('Account files changed; check policy ownership before continuing')
+            updated[email] = entry
+            continue
+        workspace = codex_workspace(row)
+        if 'priority' not in entry or not isinstance(entry.get('name'), str) or not entry['name']:
+            raise OwnershipHold('Saved Codex routing identity is incomplete')
+        check_priorities({email: entry}, provider)
+        if any(other != email and (old['name'] == name or other.casefold() == email.casefold())
+               for other, old in saved.items()):
+            raise OwnershipHold('Codex account conflicts with a saved routing identity')
+        if 'workspace_hash' in entry and (not workspace or entry['workspace_hash'] != workspace):
+            raise OwnershipHold('Codex workspace changed or cannot be verified')
+        if name != entry['name']:
+            # A legacy baseline may learn a workspace only at its original filename.
+            if 'workspace_hash' not in entry:
+                raise OwnershipHold('Account files changed; check policy ownership before continuing')
+            retired.add(entry['name'])
+            entry = dict(entry, name=name)
+        if workspace:
+            entry = dict(entry, workspace_hash=workspace)
+        updated[email] = entry
+    if updated != saved:
+        if provider == 'codex':
+            if any(row.get('name') in retired for row in inventory):
+                raise OwnershipHold('Previous Codex account file is still present')
+            actual = verified_rows(call, provider, rows, retired)
+            if any(row.get('priority') != actual[e].get('priority') for e, row in rows.items()):
+                raise Hold('Priorities changed before the routing baseline was saved')
+        write_json(path, updated)
+    return updated
+
+
 def apply_plan(plan, call, state_dir, provider='codex', inventory=None):
     inventory = inventory_snapshot(call) if inventory is None else inventory
     emails = identities(provider, inventory)
@@ -582,46 +676,22 @@ def apply_plan(plan, call, state_dir, provider='codex', inventory=None):
                                   (row.get('disabled') is True or row.get('status') == 'disabled')
                                   for email, row in rows.items()):
         raise Hold('Claude account was disabled before priority promotion')
-    for row in rows.values():
-        if row.get('priority') not in (None, 0, 100) + ((DRAIN,) if provider == 'claude' else ()):
-            raise Hold('Unexpected manual priority; policy did not overwrite it')
-    baseline_path = state_dir / 'baseline.json'
-    if baseline_path.exists():
-        baseline = json.loads(baseline_path.read_text())
-        if any(e in baseline and baseline[e]['name'] != rows[e]['name'] for e in emails):
-            raise Hold('Account files changed; check policy ownership before continuing')
-        # An identity configured after the baseline was captured starts from its current priority.
-        added = {e: {'name': rows[e]['name'], 'priority': rows[e].get('priority')}
-                 for e in emails if e not in baseline}
-        if added:
-            write_json(baseline_path, {**baseline, **added})
-    else:
-        write_json(baseline_path, {e: {'name': rows[e]['name'], 'priority': rows[e].get('priority')}
-                                  for e in emails})
+    priority_baseline(call, state_dir, provider, inventory, rows)
     changed = []
-
-    def verified_rows():
-        actual = records(call, provider)
-        if set(actual) != set(rows):
-            raise Hold('Gateway membership changed; priorities left on hold')
-        if any(any(actual[email].get(k) != rows[email].get(k)
-                   for k in ('type', 'email', 'name', 'auth_index')) for email in emails):
-            raise Hold('Gateway account identity changed; priorities left on hold')
-        return actual
 
     # Promote first, then demote: a partial failure never leaves both demoted.
     for email in sorted(emails, key=lambda e: -plan['priorities'][e]):
         wanted = plan['priorities'][email]
         if (rows[email].get('priority') or 0) != wanted:
-            current = verified_rows()[email]
+            current = verified_rows(call, provider, rows)[email]
             if provider == 'claude' and wanted > 0 and (
                     current.get('disabled') is True or current.get('status') == 'disabled'):
                 raise Hold('Claude account was disabled before priority promotion')
             call('/auth-files/fields', {'name': rows[email]['name'], 'priority': wanted}, 'PATCH')
             changed.append(email)
-            if not runtime_matches(verified_rows()[email], {'priority': wanted}):
+            if not runtime_matches(verified_rows(call, provider, rows)[email], {'priority': wanted}):
                 raise Hold('Gateway has not confirmed the requested priority')
-    actual = verified_rows()
+    actual = verified_rows(call, provider, rows)
     if any(not runtime_matches(actual[email], {'priority': plan['priorities'][email]}) for email in emails):
         raise Hold('Gateway has not confirmed the requested priorities')
     return changed
@@ -636,27 +706,22 @@ def rollback(call, state_dir):
             raise Hold('Routing update already in progress; try again') from None
         baseline_path = state_dir / 'baseline.json'
         recorded = baseline_path.exists()
-        baseline = json.loads(baseline_path.read_text()) if recorded else None
         inventory = inventory_snapshot(call)
         emails = identities('codex', inventory)
         rows = records(inventory=inventory)
-        if any(rows[e].get('priority') not in (None, 0, 100) or
-               (recorded and e in baseline and rows[e]['name'] != baseline[e]['name']) for e in emails):
-            raise Hold('Account files or priorities changed; rollback left them untouched')
         if recorded:
-            baseline = {**{e: {'name': rows[e]['name'], 'priority': rows[e].get('priority')}
-                           for e in emails if e not in baseline}, **baseline}
-        if not recorded:
+            baseline = priority_baseline(call, state_dir, 'codex', inventory, rows)
+        else:
+            check_priorities(rows, 'codex')
             if call('/config').get('routing', {}).get('strategy') != 'round-robin':
                 raise Hold('Gateway strategy changed; inspect before applying priorities')
             baseline = {e: {'name': rows[e]['name'], 'priority': 0} for e in emails}
             write_json(state_dir / 'selection.json', validate_selection({'mode': 'round-robin'}, inventory=inventory))
         write_json(state_dir / 'suspension.json', {'suspended': True})
         for email in emails:
-            call('/auth-files/fields', baseline[email], 'PATCH')
-        actual = records(call)
-        if set(actual) != set(rows):
-            raise Hold('Gateway membership changed during rollback')
+            verified_rows(call, 'codex', rows)
+            call('/auth-files/fields', {'name': rows[email]['name'], 'priority': baseline[email]['priority']}, 'PATCH')
+        actual = verified_rows(call, 'codex', rows)
         if any(not runtime_matches(actual[email], {'priority': baseline[email]['priority']}) for email in emails):
             raise Hold('Gateway has not confirmed restored priorities')
         write_json(state_dir / 'status.json', {
@@ -789,6 +854,11 @@ def reconcile(overview, selected=None, call=request, state_dir=None, provider='c
             write_json(state_dir / 'status.json', status)
             try:
                 changed = apply_plan(plan, call, state_dir, provider, inventory)
+            except OwnershipHold as error:
+                status.update(status='held', hold_reason=str(error), pending_plan=False,
+                              held_since=status.get('held_since') or stamp(now))
+                write_json(state_dir / 'status.json', status)
+                raise
             except Exception:
                 status.update(status='held', hold_reason='Routing update incomplete; automatic retry pending',
                               held_since=status.get('held_since') or stamp(now))
@@ -866,6 +936,9 @@ def reconcile_providers():
             observed = observations(overview.get('gateway', {})) if provider == 'codex' else overview
             deadline = RequestDeadline()
             results[provider] = reconcile(observed, call=deadline.wrap(request, maximum=15), provider=provider, inventory=inventory)
+        except OwnershipHold as error:
+            results[provider] = {'status': 'held', 'reason': str(error)}
+            failed = True
         except Exception:
             results[provider] = {'status': 'held', 'reason': 'Routing check could not be completed'}
             failed = True
