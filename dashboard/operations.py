@@ -140,6 +140,7 @@ class AllowanceForecastStore:
                 if not isinstance(history, list) or len(history) > HISTORY_MAX_POINTS:
                     raise ValueError('Invalid allowance history')
                 previous = -1
+                row['history'] = []
                 for point in history:
                     if (not isinstance(point, list) or len(point) != 3
                             or not usage_adapters.number(point[0]) or point[0] < 0 or not previous < point[0] <= latest
@@ -148,6 +149,7 @@ class AllowanceForecastStore:
                                 not usage_adapters.number(point[2]) or point[2] <= point[0])):
                         raise ValueError('Invalid allowance history point')
                     previous = point[0]
+                    self._append_point(row['history'], point)
             self.series = rows
         except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             # Forecasts can safely relearn; no account or notification state is lost.
@@ -155,14 +157,19 @@ class AllowanceForecastStore:
 
     @staticmethod
     def _remember(row, at, used):
-        # Keep actual endpoints, including both sides of a reset or usage drop.
-        history = row['history']
         remaining = 100 - used * 100
-        point = [at, round(remaining, 10) or remaining, row['reset']]
-        if (len(history) >= 2 and history[-1][0] // 1800 == at // 1800
-                and history[-2][2] == history[-1][2] == point[2]
-                and history[-2][1] >= history[-1][1] >= point[1]):
-            history.pop()
+        AllowanceForecastStore._append_point(row['history'], [at, round(remaining, 10) or remaining, row['reset']])
+
+    @staticmethod
+    def _append_point(history, point):
+        # Older collectors recorded a new future reset at every idle poll.
+        # Compact those too, without losing either side of a refill or an elapsed reset.
+        if len(history) >= 2 and history[-1][0] // 1800 == point[0] // 1800:
+            first, last = history[-2:]
+            idle = (first[1] == last[1] == point[1] == 100
+                    and all(p[2] is None or p[2] > point[0] for p in (first, last)))
+            if idle or first[2] == last[2] == point[2] and first[1] >= last[1] >= point[1]:
+                history.pop()
         history.append(point)
         del history[:-HISTORY_MAX_POINTS]
 

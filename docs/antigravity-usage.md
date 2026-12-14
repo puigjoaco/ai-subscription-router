@@ -14,6 +14,16 @@ fails or still reports the expired window, the next regular read checks again.
 Only a new measurement can confirm a refill. The conversation databases keep
 their separate ten-minute interval.
 
+The paths below use T3's default home, `~/.t3`. If T3 stores its data elsewhere,
+set the same absolute path with
+`systemctl --user edit personal-codex-router-antigravity-usage.service` on that machine.
+The collector uses that directory for the CLI, profiles and request history.
+
+```ini
+[Service]
+Environment="T3CODE_HOME=/absolute/path/to/t3-home"
+```
+
 1. It finds T3's managed CLI through `~/.t3/tools/antigravity-acp/linux-x64/active.json` and needs version 1.5.22 or newer for `usage`.
 2. It copies T3's sign-in token (`~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp/antigravity-oauth-token`) into a private home, `~/.local/state/personal-codex-router/antigravity-usage-home/.gemini/antigravity-cli/` (directories 0700, file 0600). T3's profile and token are never changed.
 3. It runs `antigravity usage --json` there with a clean environment, closed stdin and a 30-second limit.
@@ -23,7 +33,11 @@ Without T3's sign-in token or a usable CLI, it makes no Google call. The card sh
 
 The card has no routing switch or account menu: it is not a gateway account.
 
-The large percentage shows Gemini's weekly balance. Either empty window can
+The large percentage shows Gemini's weekly balance. **Weekly reset** counts down
+to the time the CLI reports for that window. **Updated** shows the age of
+the last reading. As in T3, a full window with no description and a deadline
+one full period from the request (within a minute) has no fixed reset to show.
+Either empty window can
 block use. The card names the limit and its reset time when known. A fresh
 reading below 10% on either limit triggers one low-quota notice. At zero,
 **Notify when available** requests a desktop alert for this computer. Both

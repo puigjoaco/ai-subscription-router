@@ -571,9 +571,9 @@ function duration(seconds) {
   return days ? `${days}d ${hours%24}h` : hours ? `${hours}h ${minutes%60}m` : `${minutes}m`;
 }
 const modelGroup = w => String(w?.slot || '').split(':')[0];
-const quotaNumber = n => n > 0 && n < 1 ? '<1' : number(Math.round(n));
-const quotaShare = n => n > 0 && n < 1 ? '<1%' : percent(n);
-const usedShare = n => n > 99 && n < 100 ? '>99%' : percent(n);
+const quotaNumber = n => n > 0 && n < 1 ? '<1' : n > 99.9 && n < 100 ? '>99' : number(Math.round(n*10)/10);
+const quotaShare = n => quotaNumber(n)+'%';
+const usedShare = n => n > 0 && n < .1 ? '<0.1%' : n > 99 && n < 100 ? '>99%' : percent(n);
 const isGemini = w => /^gemini( models)?$/i.test(modelGroup(w));
 
 function quotaHistory(windows, now=Date.now()/1000) {
@@ -583,7 +583,7 @@ function quotaHistory(windows, now=Date.now()/1000) {
     if(!samples.length)return '';
     let path='',last=null,dots='';
     for(const [t,r,reset] of samples) {
-      const gap=!last || reset!==last.reset || r>last.r || last.reset && last.reset<=t || t-last.t>5400;
+      const gap=!last || (reset!==last.reset && !(r===100 && last.r===100)) || r>last.r || last.reset && last.reset<=t || t-last.t>5400;
       const x=(3+294*(t-start)/604800).toFixed(1), y=(57-r*.54).toFixed(1);
       path+=`${gap?'M':'L'}${x} ${y}`;
       if(gap || t===samples.at(-1)[0])dots+=`<circle cx="${x}" cy="${y}" r="2"/>`;
@@ -753,7 +753,7 @@ function forecastHtml(f) {
 }
 // Phones show the reset countdown on the hero's foot line, in place of "N% used" (style.css); the ticker updates it.
 function resetsIn(epoch) { const t=countdown(epoch);return /^\d/.test(t) ? 'Resets in '+t : t; }
-function footReset(w) { return w?.resets_at ? `<span class="foot-reset" data-reset-in="${esc(w.resets_at)}">${esc(resetsIn(w.resets_at))}</span>` : ''; }
+function footReset(w, title) { return w?.resets_at ? `<span class="foot-reset" data-reset-in="${esc(w.resets_at)}"${title ? ` title="${esc(title)}"` : ''}>${esc(resetsIn(w.resets_at))}</span>` : ''; }
 // The hero's hover, on its bar and foot line: the forecast sentence, then the pace figures.
 function heroTitle(f, p) { const t=[f?.title,p?.title].filter(Boolean).join(' · ');return t ? ` title="${esc(t)}"` : ''; }
 // Pace fits the five-hour and weekly windows. Claude's older reads leave out the length; the kind gives it.
@@ -2309,7 +2309,7 @@ function renderAccountsContent(gateway) {
     return `<article data-provider="codex" data-account-key="${esc(a.key || a.id)}" class="account-card codex-card${off?' is-off':''}${codexOut?' is-out':''}" data-cardid="${esc(a.id)}" data-access-focus="${esc(a.id+':card')}" tabindex="-1">
       <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(accountName(a))}">${esc(shortName(accountName(a)))}</span></div></div>${planBadge(a.plan,{href:'https://chatgpt.com/#settings/Billing',label:`${a.plan} · Billing`,title:`Open ChatGPT billing · ${billingCheck}`,attrs:`data-access-focus="${esc(a.id+':plan')}"`,browser:accountBrowserAttrs('codex',a)})}${cardMenuButton('codex',a,accountName(a),`data-access-focus="${esc(a.id+':menu')}"`)}</div>
       <div class="account-body">${session?signinPanel(a,view,gateway):`<div class="account-hero"><div class="quota-label" title="${esc((a.usage_source==='headers'?'Headers · ':'')+'As of '+dateTime(a.usage_checked_at || a.checked_at || a.quota_checked_at))}">${esc(w?.label || 'Subscription')} allowance${stale && remaining!=null ? ' · last known' : ''}</div>
-      <div class="quota-value">${remaining == null ? '—' : esc(remaining>0 && remaining<1 ? '<1' : number(remaining))}${remaining==null?'':'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
+      <div class="quota-value">${remaining == null ? '—' : esc(quotaNumber(remaining))}${remaining==null?'':'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
       <div class="quota-track${p ? ' has-pace' : ''}" role="progressbar" aria-label="Codex · ${esc(accountName(a))} ${esc(w?.label || '')} allowance remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null?'':`aria-valuenow="${remaining}"`}${paceValueText(p, remaining, f)}${heroTitle(f,p)}><span style="width:${remaining ?? 0}%"></span>${paceBar(p)}</div>
       <div class="quota-used"${heroTitle(f,p)}>${forecastHtml(f)}<span class="used-figure">${w?.used == null ? a.disabled?'Not available while disabled':'Waiting for quota data' : esc(usedShare(w.used))+' used'}</span>${footReset(w)}</div></div>`}
       <div class="account-side">${session?'':`${other.length?`<div class="limit-rows">${other.map(o=>limitRow(o.label==='5-hour'?'5-hour limit':o.label,o,false,!off && !stale,a.fresh_until,codexOut && left(o)!==0,!!a.credit_spending?.paused)).join('')}</div>`:''}
@@ -2632,14 +2632,17 @@ function genericCard(p, a, gateway) {
   const paced=!!u && !u.stale && !u.pending && !a.disabled && !rejected && !failed && (watch || gateway.online!==false);
   const live=paced && !u.out, pacing=live ? windowPace(u.w,remaining) : null;
   const f=u ? forecast(u.w,remaining,live) : null;
+  const weekly=watch && u?.w.kind==='seven_day';
+  const resetLabel=weekly ? 'Weekly reset' : u?.credits ? 'Credits reset' : 'Resets';
+  const resetTitle=u?.w.resets_at ? (weekly ? 'Reported by Antigravity · ' : '')+dateTime(u.w.resets_at*1000) : '';
   const hero=u ? `<div class="account-hero"><div class="quota-label">${esc(u.label)}${u.stale ? ' · last known' : ''}</div>
       <div class="quota-value">${remaining==null ? '—' : esc(quotaNumber(remaining))+'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
       <div class="quota-track${pacing ? ' has-pace' : ''}" role="progressbar" aria-label="${esc(name)} ${esc(u.label)} remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null ? '' : `aria-valuenow="${remaining}"`}${paceValueText(pacing,remaining,f)}${heroTitle(f,pacing)}><span style="width:${remaining ?? 0}%"></span>${paceBar(pacing)}</div>
-      <div class="quota-used"${heroTitle(f,pacing)}>${f?.long ? forecastHtml(f) : watch ? '' : `<span class="requests-today">${esc(number(requests))} ${requests===1 ? 'request' : 'requests'} today</span>`}<span class="used-figure">${u.w.used==null ? 'Waiting for usage data' : esc(usedShare(u.w.used))+' used'}</span>${footReset(u.w)}</div></div>`
+      <div class="quota-used"${heroTitle(f,pacing)}>${f?.long ? forecastHtml(f) : watch ? '' : `<span class="requests-today">${esc(number(requests))} ${requests===1 ? 'request' : 'requests'} today</span>`}<span class="used-figure">${u.w.used==null ? 'Waiting for usage data' : esc(usedShare(u.w.used))+' used'}</span>${footReset(u.w,resetTitle)}</div></div>`
     : watch ? '<div class="account-hero"><div class="quota-label">Usage</div><div class="quota-value">—</div></div>'
     : `<div class="account-hero"><div class="quota-label">Requests today</div>
       <div class="quota-value">${esc(number(requests))}<span class="remaining-word">${success==null ? '' : esc(success)+' success'}</span></div></div>`;
-  const facts=u ? `<div class="reset-block allowance-reset"><span>${watch && u.w.kind==='seven_day' ? 'Weekly resets' : u.credits ? 'Credits reset' : 'Resets'}</span><strong class="countdown" data-reset="${u.w.resets_at || ''}" title="${u.w.resets_at ? esc(dateTime(u.w.resets_at*1000)) : ''}">${countdown(u.w.resets_at)}</strong></div>${watch ? '' : renews || `<div class="reset-block"><span>Success today</span><strong>${esc(success ?? '—')}</strong></div>`}`
+  const facts=u ? `<div class="reset-block allowance-reset"><span>${resetLabel}</span><strong class="countdown" data-reset="${u.w.resets_at || ''}" title="${esc(resetTitle)}">${countdown(u.w.resets_at)}</strong></div>${watch ? '' : renews || `<div class="reset-block"><span>Success today</span><strong>${esc(success ?? '—')}</strong></div>`}`
     : watch ? '' : `<div class="reset-block"><span>Last request</span><strong>${esc(lastRequest(t.last_request_at))}</strong></div>${renews}${host ? `<div class="reset-block endpoint"><span>Endpoint</span><strong title="${esc(a.base_url)}">${esc(host)}</strong></div>` : ''}`;
   return `<article class="account-card generic-card ${providerAccent(p)}-card${a.disabled || rejected ? ' is-off' : ''}" data-provider="${esc(p.id)}" data-account-key="${esc(a.key)}"${key && a.auth_index ? ` data-auth-index="${esc(a.auth_index)}"` : ''}>
       <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${planBadge(badge,{title:planTitle})}${cardMenuButton(p.id,a,name,focus('menu'))}</div>

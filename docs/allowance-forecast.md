@@ -53,7 +53,9 @@ The chart retains real observations from the past seven days, including the
 first and last reading of a series and the last sample in each half-hour.
 Reset changes and drops in usage keep separate endpoints. Start a new line
 when the reset changes, a reset has elapsed between points, or remaining quota
-increases. An empty interval provides no evidence of a reset or recovery.
+increases. Adjacent full readings with moving future deadlines count as
+one idle stretch for the chart. The forecast keeps its own reset boundary.
+An empty interval provides no evidence of a reset or recovery.
 Failed, stale and conflicting observations never extend the chart. Old samples
 can still be visible while the current reading is stale.
 

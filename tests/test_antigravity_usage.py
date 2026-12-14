@@ -64,6 +64,27 @@ class AntigravityUsageTests(unittest.TestCase):
     def install(self, version):
         (self.binary.parent / '.install-complete.json').write_text(json.dumps({'version': version}))
 
+    def test_managed_cli_and_profiles_follow_the_same_absolute_t3_home(self):
+        for configured, home in (('', self.root / '.t3'), (str(self.root / 'custom'), self.root / 'custom')):
+            with patch.dict(os.environ, HOME=str(self.root), T3CODE_HOME=configured):
+                module = importlib.util.module_from_spec(collector.__spec__)
+                collector.__spec__.loader.exec_module(module)
+                self.assertEqual(module.TOOLS, home / 'tools/antigravity-acp/linux-x64')
+                self.assertEqual(module.PROFILES, home / 'userdata/providers/antigravity')
+        with patch.dict(os.environ, T3CODE_HOME='relative'), self.assertRaisesRegex(ValueError, 'absolute'):
+            collector.__spec__.loader.exec_module(importlib.util.module_from_spec(collector.__spec__))
+
+    def test_only_unused_rolling_deadlines_are_hidden(self):
+        for name, seconds in [('5h', 18000), ('weekly', 604800)]:
+            for fraction, offset, extra, hidden in [(1, 3, {}, True), (1, -400, {}, False),
+                                                     (.928, 3, {}, False), (.99999, 3, {}, False),
+                                                     (1, 3, {'description': 'Fixed'}, False)]:
+                reset = NOW + seconds + offset
+                raw = payload(group('Gemini', bucket(name, fraction, reset, **extra)))
+                row, = collector.parse_usage(raw, NOW)
+                self.assertEqual(row['resets_at'], None if hidden else reset)
+                self.assertEqual(row['used'] == 0, fraction == 1)
+
     def test_parser_allowlists_groups_windows_and_resets(self):
         gemini = group('Gemini Models', bucket('weekly', .799136757850647, '2026-12-14T16:18:44.123456789Z'),
                        bucket('5h', .9856430888175964))

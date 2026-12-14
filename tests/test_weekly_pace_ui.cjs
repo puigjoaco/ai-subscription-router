@@ -131,8 +131,8 @@ const unknownFable=render('claude',[short,w,{...fable,resets_at:null,measured_at
 assert.match(unknownFable,/<span>Weekly · Fable · last known<\/span><span>—<\/span>/);
 assert.doesNotMatch(render('claude', [{...legacy, seconds: 0}]), /pace-bar/);
 const fractional = {...w, ...weekly(50.4), remaining: 54.6, used: 45.4};
-assert.match(render('claude', [fractional]), /title="Forecast unavailable · 50% of the week left · 55% of the allowance left"/);
-assert.match(render('codex', [fractional]), /title="Forecast unavailable · 50% of the week left · 55% of the allowance left"/);
+assert.match(render('claude', [fractional]), /title="Forecast unavailable · 50% of the week left · 54\.6% of the allowance left"/);
+assert.match(render('codex', [fractional]), /title="Forecast unavailable · 50% of the week left · 54\.6% of the allowance left"/);
 const under = {...w, ...weekly(50), remaining: 58, used: 42};
 assert.match(render('codex', [under]), /aria-valuetext="58% remaining, 50% of the week left"/);
 assert.match(render('codex', [under]), /<span style="width:58%"><\/span><i class="pace-bar" style="width:50.00%"/);

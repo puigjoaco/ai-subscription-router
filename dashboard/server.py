@@ -815,6 +815,7 @@ def claude_routing_projection(files, checked_at):
     draining = routing_policy.drains(rows=verified)
     return [dict({k: f.get(k) for k in ('name', 'auth_index', 'email', 'priority', 'disabled', 'status')},
                  key=f.get('name'), provider='claude', priority_checked_at=checked_at,
+                 quota_profile=account_access.claude_routing_id(f),
                  routing_id=account_access.claude_routing_id(f) if f.get('email') in verified else None,
                  routing_enabled=(f.get('disabled') is not True and f.get('status') != 'disabled')
                                  if f.get('email') in verified else None,

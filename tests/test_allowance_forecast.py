@@ -196,6 +196,25 @@ class ForecastStoreTests(unittest.TestCase):
         self.assertEqual(next(iter(operations.AllowanceForecastStore(self.path).series.values()))['history'],
                          expected[2:])
 
+    def test_moving_idle_resets_do_not_evict_earlier_usage(self):
+        start = NOW - 6 * 86400
+        with patch.object(self.store, '_save'):
+            for tick in range(865):
+                at = start + tick * 600
+                self.observe(tick + 1 if tick < 30 else 0, at, (start if tick < 30 else at) + 18000)
+        points = self.row()['history']
+        self.assertLessEqual(len(points), operations.HISTORY_MAX_POINTS)
+        self.assertEqual(points[0], [start, 99, start + 18000])
+        self.assertIn([start + 29 * 600, 70, start + 18000], points)
+        self.assertEqual(points[-1], [NOW, 100, NOW + 18000])
+        self.assertEqual(self.row()['samples'], [[NOW, 0]])
+        self.row()['history'] = points[:-1] + [[NOW + i, 100, NOW + i + 18000] for i in range(-60, 1)]
+        self.store._save()
+        restored = operations.AllowanceForecastStore(self.path)
+        compacted = next(iter(restored.series.values()))['history']
+        self.assertEqual(compacted[:-2], points[:-2])
+        self.assertEqual(compacted[-2:], [[NOW - 1, 100, NOW + 17999], points[-1]])
+
     def test_dense_week_is_bounded_and_only_keeps_real_points_per_group_and_profile(self):
         with patch.object(self.store, '_save'):
             for at in range(NOW - 7 * 86400, NOW + 1, 300):

@@ -963,6 +963,10 @@ class ClaudeRoutingTests(unittest.TestCase):
         self.assertEqual(len(self.writes), before)
 
     def test_claude_projection_fails_closed_for_unverified_pair(self):
+        valid = app.claude_routing_projection(self.rows, p.stamp(NOW))[1]
+        identity = app.AllowanceForecastStore.identity
+        weekly = {'kind': 'seven_day'}
+        original = identity(dict(valid, quota_profile=None), weekly)
         for cause in ('missing-name', 'extra'):
             files = copy.deepcopy(self.rows)
             if cause == 'unknown': files[2]['email'] = 'other@example.test'
@@ -972,6 +976,10 @@ class ClaudeRoutingTests(unittest.TestCase):
             with self.subTest(cause=cause):
                 projected = app.claude_routing_projection(files, p.stamp(NOW))
                 self.assertTrue(all(r['routing_enabled'] is None and r['routing_id'] is None for r in projected))
+                self.assertEqual(identity(projected[1], weekly), original)
+                files[3]['email'] = 'replacement@example.test'
+                changed = app.claude_routing_projection(files, p.stamp(NOW))[1]
+                self.assertNotEqual(identity(changed, weekly), original)
 
     def test_overview_claude_runtime_and_unknown_routing_projection(self):
         for change, available in (({}, True), ({'unavailable': True}, False),

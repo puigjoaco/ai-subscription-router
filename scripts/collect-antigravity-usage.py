@@ -20,7 +20,9 @@ import subprocess
 import tempfile
 import time
 
-T3 = Path.home() / '.t3'
+T3 = Path(os.environ.get('T3CODE_HOME', '').strip() or Path.home() / '.t3')
+if not T3.is_absolute():
+    raise ValueError('T3CODE_HOME must be an absolute path')
 TOOLS = T3 / 'tools/antigravity-acp/linux-x64'
 PROFILES = T3 / 'userdata/providers/antigravity'
 USAGE_HOME = Path.home() / '.local/state/personal-codex-router/antigravity-usage-home'
@@ -32,7 +34,7 @@ REQUEST_DAYS = 7  # The hand-off keeps a week; collect-usage.py imports each cal
 INTERVAL = 600
 MIN_INTERVAL = 60
 MIN_VERSION = (1, 5, 22)  # First CLI with `usage`.
-WINDOWS = {'5h': 'five_hour', 'weekly': 'seven_day'}
+WINDOWS = {'5h': 5 * 3600, 'weekly': 7 * 86400}
 GROUP = re.compile(r'[A-Za-z0-9][A-Za-z0-9 .,&()+/-]{0,63}')
 
 
@@ -52,7 +54,7 @@ def epoch(value):
     return value if value is not None and math.isfinite(value) and value > 0 else None
 
 
-def parse_usage(payload):
+def parse_usage(payload, requested_at=None):
     """Allowlist `usage --json` output: group name, window, used %, reset."""
     data = payload.get('command') if isinstance(payload, dict) else None
     data = data.get('data') if isinstance(data, dict) else None
@@ -71,9 +73,13 @@ def parse_usage(payload):
             if (bucket.get('window') not in WINDOWS or type(fraction) not in (int, float)
                     or not 0 <= fraction <= 1 or any(w['group'] == name and w['window'] == bucket['window'] for w in windows)):
                 continue
+            # Like T3, ignore a full unused window whose deadline advances with every poll.
+            if (fraction == 1 and not bucket.get('description') and requested_at is not None
+                    and reset is not None and abs(reset - requested_at - WINDOWS[bucket['window']]) <= 60):
+                reset = None
             used = round((1 - fraction) * 100, 2)
             remaining = round(100 - used, 2)
-            if fraction and used == 100:  # A small positive balance still permits work.
+            if 0 < fraction < 1 and used in (0, 100):  # Keep both endpoints exact.
                 used, remaining = 100 - fraction * 100, fraction * 100
             windows.append({'group': name, 'window': bucket['window'], 'used': used,
                             'remaining': remaining, 'resets_at': reset})
@@ -336,7 +342,7 @@ def collect(snapshot=SNAPSHOT, now=None, run=run_usage, *, manual=False):
     binary, version, error = cli()
     if error is None:
         try:
-            windows, measured = parse_usage(run(binary, token)), now
+            windows, measured = parse_usage(run(binary, token), now), now
         except (OSError, ValueError) as exc:
             error = str(exc) if str(exc) in ('cli_timeout', 'cli_error', 'parse', 'no_usage_data') else 'cli_error'
         current = selected_profile()

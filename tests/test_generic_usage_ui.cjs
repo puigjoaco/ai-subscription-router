@@ -133,6 +133,12 @@ assert.doesNotMatch(signedOut,/Last request|Requests today/);
 // Keep the familiar weekly percentage. A blocked shorter window gets the
 // forecast line, the real reset, and a one-shot opt-in.
 const short=agAccount.windows[0], week=agAccount.windows[1];
+const fractional=used=>agCard({windows:[{...short,used_pct:0,resets_at:null},{...week,used_pct:used}]});
+assert.match(fractional(7.2),/quota-value">92\.8<span[^]*7\.2% used[^]*title="Reported by Antigravity · [^]*Weekly reset<\/span>[^]*title="Reported by Antigravity · /);
+assert.match(fractional(.4),/quota-value">99\.6<span[^]*0\.4% used/);
+assert.match(fractional(.01),/quota-value">&gt;99<span[^]*&lt;0\.1% used/);
+assert.match(fractional(0),/quota-value">100<span[^]*0% used/);
+assert.match(c.quotaHistory([{history:[[now-600,100,now+17400],[now,100,now+18000]]}],now),/<path d="M[^M]+L[^M]+"/);
 const blocked={quota_profile:'a'.repeat(64),windows:[
   agAccount.windows[2],{...short,used_pct:100,resets_at:now+3600},{...week,used_pct:20}]};
 c.fixture.notifications={available:true};
