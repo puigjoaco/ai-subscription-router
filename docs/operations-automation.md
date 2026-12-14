@@ -205,6 +205,14 @@ input modalities. In `codex_client_models.json` it is the account's own entry.
 Upstream entries always win. `status.json`'s `catalog_overlay` lists the slugs
 added.
 
+The **Models** panel reads the watcher's `dashboard-access.json` in the
+catalog directory. It contains per-account model IDs and Persistent support,
+keyed by an opaque account identity. A failed check or a reading older than
+15 minutes leaves access unconfirmed. A **Persistent?** hint in Usage means
+the recorded effort was `disabled` and the current account advertises
+Persistent for that model. The log alone cannot confirm the original choice.
+This display never sets an effort or changes routing.
+
 The gateway reads the files through `models.catalog` and `models.codex-catalog`
 in `/etc/cliproxyapi/config.yaml`; the installer adds that section (same inode,
 hot reload) when it is missing and the catalogs are valid, on CLIProxyAPI

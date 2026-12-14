@@ -6,11 +6,14 @@ This runs as the desktop user, copies T3's token into a private home for the CLI
 and never writes or logs the token, the email, project IDs or raw CLI output.
 """
 import datetime as dt
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -26,6 +29,8 @@ REQUESTS = SNAPSHOT.with_name('antigravity-requests.json')
 # Earlier calls went through the gateway and are already in the usage table.
 CUTOVER = dt.datetime.fromisoformat('2026-12-08T09:25:47.628947+00:00').timestamp()
 REQUEST_DAYS = 7  # The hand-off keeps a week; collect-usage.py imports each call once.
+INTERVAL = 600
+MIN_INTERVAL = 60
 MIN_VERSION = (1, 5, 22)  # First CLI with `usage`.
 WINDOWS = {'5h': 'five_hour', 'weekly': 'seven_day'}
 GROUP = re.compile(r'[A-Za-z0-9][A-Za-z0-9 .,&()+/-]{0,63}')
@@ -52,7 +57,7 @@ def parse_usage(payload):
     data = payload.get('command') if isinstance(payload, dict) else None
     data = data.get('data') if isinstance(data, dict) else None
     groups = data.get('groups') if isinstance(data, dict) else None
-    if not isinstance(groups, list):
+    if not isinstance(groups, list) or payload.get('status') not in (None, 'SUCCESS'):
         raise ValueError('parse')
     windows = []
     for group in groups:
@@ -67,8 +72,11 @@ def parse_usage(payload):
                     or not 0 <= fraction <= 1 or any(w['group'] == name and w['window'] == bucket['window'] for w in windows)):
                 continue
             used = round((1 - fraction) * 100, 2)
+            remaining = round(100 - used, 2)
+            if fraction and used == 100:  # A small positive balance still permits work.
+                used, remaining = 100 - fraction * 100, fraction * 100
             windows.append({'group': name, 'window': bucket['window'], 'used': used,
-                            'remaining': round(100 - used, 2), 'resets_at': reset})
+                            'remaining': remaining, 'resets_at': reset})
     if not windows:
         raise ValueError('no_usage_data')
     # Each group's 5-hour window leads its weekly one, as in T3; groups keep the CLI's order.
@@ -79,6 +87,8 @@ def parse_usage(payload):
 def previous_windows(path):
     try:
         raw = json.loads(path.read_text())
+        if raw['windows'] == []:
+            return [], raw
         return parse_usage({'command': {'data': {'groups': [
             {'name': w['group'], 'buckets': [{'window': w['window'], 'remaining_fraction': w['remaining'] / 100,
                                               'reset_time': w['resets_at']}]}
@@ -104,6 +114,38 @@ def cli():
 def token_file():
     tokens = [p for p in PROFILES.glob('*/antigravity-acp/antigravity-oauth-token') if p.is_file()]
     return max(tokens, key=lambda p: p.stat().st_mtime) if tokens else None
+
+
+def selected_profile():
+    """Keep a stable binding across renewals without publishing account metadata."""
+    try:
+        token = token_file()
+        if token:
+            folder = token.parent.parent
+            info = folder.stat()
+            try:
+                metadata = json.loads(token.read_bytes())
+            except (ValueError, RecursionError):
+                metadata = None
+            owner = metadata.get('id_token_email') if isinstance(metadata, dict) else None
+            if isinstance(owner, str) and owner.strip():
+                owner = owner.strip().casefold()
+            else:
+                # For an opaque token, a replacement might be a different user.
+                source = token.stat()
+                owner = [source.st_ino, source.st_ctime_ns]
+            identity = [folder.name, info.st_dev, info.st_ino, owner]
+            return token, hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    except FileNotFoundError:
+        pass  # Sign-out raced enumeration.
+    return None, None
+
+
+def manual_request():
+    # systemd passes the listening socket to timer starts too. Only a queued
+    # connection asks for an immediate read. Leave it for FlushPending.
+    return (os.getenv('LISTEN_PID') == str(os.getpid()) and os.getenv('LISTEN_FDS') == '1'
+            and bool(select.select([3], [], [], 0)[0]))
 
 
 def run_usage(binary, token):
@@ -261,22 +303,48 @@ def collect_requests(output=REQUESTS, now=None):
     return records
 
 
-def collect(snapshot=SNAPSHOT, now=None, run=run_usage):
-    if not PROFILES.is_dir():
-        return None  # No Antigravity in T3 here: no card.
-    now = time.time() if now is None else now
+def collect(snapshot=SNAPSHOT, now=None, run=run_usage, *, manual=False):
     windows, raw = previous_windows(snapshot)
-    measured = raw.get('measured_at') if epoch(raw.get('measured_at')) else None
+    if not PROFILES.is_dir():
+        # Never delete an arbitrary --output file or the independent request feed.
+        if (snapshot.name == SNAPSHOT.name and raw.get('status') in ('ok', 'error')
+                and 'attempted_at' in raw and 'cli_version' in raw and not snapshot.is_symlink()):
+            snapshot.unlink(missing_ok=True)
+        return None
+    now = time.time() if now is None else now
+    token, tag = selected_profile()
+    profile_id = raw.get('profile_id')
+    same = (tag is not None and tag == raw.get('profile_tag') and isinstance(profile_id, str)
+            and re.fullmatch('[0-9a-f]{64}', profile_id) is not None)
+    measured = epoch(raw.get('measured_at')) if same else None
+    attempted = epoch(raw.get('attempted_at'))
+    elapsed = now - attempted if attempted and attempted <= now else INTERVAL
+    # A failed check or an unchanged past reset must not create a retry loop.
+    reset_due = (attempted and measured and 0 <= now - measured <= 25 * 60
+                 and raw.get('status') == 'ok' and not raw.get('error')
+                 and any(attempted < w['resets_at'] <= now for w in windows if w['resets_at']))
+    if not token or elapsed < MIN_INTERVAL or same and elapsed < INTERVAL and not (manual or reset_due):
+        if same:
+            return None
+        data = dict(status='error', error='not_signed_in' if not token else 'no_usage_data',
+                    measured_at=None, attempted_at=stamp(attempted) if attempted else None, cli_version=None, windows=[])
+        if data != raw:
+            publish(snapshot, data)
+        return data
+    if not same:
+        windows, profile_id = [], secrets.token_hex(32)
     binary, version, error = cli()
-    token = token_file()
-    if token is None:
-        windows, measured, error = [], None, 'not_signed_in'  # No Google call without T3's sign-in.
-    elif error is None:
+    if error is None:
         try:
-            windows, measured = parse_usage(run(binary, token)), stamp(now)
+            windows, measured = parse_usage(run(binary, token)), now
         except (OSError, ValueError) as exc:
             error = str(exc) if str(exc) in ('cli_timeout', 'cli_error', 'parse', 'no_usage_data') else 'cli_error'
-    data = {'status': 'ok' if error is None else 'error', 'error': error, 'measured_at': measured,
+        current = selected_profile()
+        if current != (token, tag):
+            error = 'no_usage_data' if current[0] else 'not_signed_in'
+            windows, measured, tag, profile_id = [], None, None, None
+    data = {'status': 'ok' if error is None else 'error', 'error': error,
+            'profile_id': profile_id, 'profile_tag': tag, 'measured_at': stamp(measured) if measured else None,
             'attempted_at': stamp(now), 'cli_version': version, 'windows': windows}
     publish(snapshot, data)
     return data
@@ -288,10 +356,16 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, default=SNAPSHOT)
     parser.add_argument('--requests', type=Path, default=REQUESTS)
     args, failed = parser.parse_args(), False
-    for step, target, message in ((collect, args.output, 'usage snapshot'), (collect_requests, args.requests, 'requests')):
-        try:
-            step(target)
-        except Exception:
-            print(f'Antigravity {message} could not be published')
-            failed = True
+    try:
+        if not args.requests.exists() or not 0 <= time.time() - args.requests.stat().st_mtime < INTERVAL:
+            collect_requests(args.requests)
+    except Exception:
+        print('Antigravity requests could not be published')
+        failed = True
+    try:
+        # Also catch manual requests that arrived during a conversation scan.
+        collect(args.output, manual=manual_request())
+    except Exception:
+        print('Antigravity usage snapshot could not be published')
+        failed = True
     raise SystemExit(1 if failed else 0)

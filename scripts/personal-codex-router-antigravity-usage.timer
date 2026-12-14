@@ -1,10 +1,9 @@
 [Unit]
-Description=Read Antigravity usage every ten minutes
+Description=Check for Antigravity resets each minute and read usage every ten minutes
 
 [Timer]
 OnStartupSec=60
-OnUnitActiveSec=10min
-RandomizedDelaySec=30
+OnUnitActiveSec=1min
 AccuracySec=5
 Unit=personal-codex-router-antigravity-usage.service
 

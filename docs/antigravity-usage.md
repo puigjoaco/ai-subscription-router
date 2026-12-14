@@ -6,20 +6,43 @@ The Overview's Antigravity card shows T3 Code's Antigravity limits: each model g
 
 Google's terms forbid using an Antigravity sign-in through third-party proxies, so the gateway holds no Antigravity login and never reads these limits. T3 Code signs its Antigravity agent in to Google directly, and the dashboard reads the limits the way T3 does: with Google's official CLI.
 
-`scripts/collect-antigravity-usage.py` runs every ten minutes as the desktop user (`personal-codex-router-antigravity-usage.timer`, systemd `--user`):
+The desktop user's `personal-codex-router-antigravity-usage.timer` starts
+`scripts/collect-antigravity-usage.py` every minute to check whether a read is
+due. The usual interval between CLI calls is ten minutes. A fresh successful
+reading schedules one earlier check when a reported reset passes. If the CLI
+fails or still reports the expired window, the next regular read checks again.
+Only a new measurement can confirm a refill. The conversation databases keep
+their separate ten-minute interval.
 
 1. It finds T3's managed CLI through `~/.t3/tools/antigravity-acp/linux-x64/active.json` and needs version 1.5.22 or newer for `usage`.
 2. It copies T3's sign-in token (`~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp/antigravity-oauth-token`) into a private home, `~/.local/state/personal-codex-router/antigravity-usage-home/.gemini/antigravity-cli/` (directories 0700, file 0600). T3's profile and token are never changed.
 3. It runs `antigravity usage --json` there with a clean environment, closed stdin and a 30-second limit.
-4. It publishes only group names, windows, used and remaining percentages, reset times, the measurement time, the CLI version and an error code to `/var/lib/personal-codex-router-watch/antigravity.json` (0640, readable by the dashboard). The token, email, project IDs and raw CLI output are never written or logged.
+4. It publishes group names, windows, used and remaining percentages, reset times, measurement and attempt times, the CLI version and an error code to `/var/lib/personal-codex-router-watch/antigravity.json` (0640, readable by the dashboard). The snapshot also holds a directory fingerprint and a random identifier for the current profile. Only the random identifier reaches the overview as `quota_profile`. The token, email, project IDs and raw CLI output stay out of the snapshot and logs.
 
-Without T3's sign-in token, or without a usable CLI, it makes no Google call; the card shows "Signed out in T3" or the CLI problem. A failed read keeps the last good reading, marked last known. A reading older than 25 minutes is stale. Hosts without T3's Antigravity get no card.
+Without T3's sign-in token or a usable CLI, it makes no Google call. The card shows "Signed out in T3" or the CLI problem. A failed read keeps the last good reading for the same profile, marked last known. A reading older than 25 minutes is stale. An observed sign-out or profile change clears the old readings and starts a separate chart on the next read. If T3's Antigravity profiles directory disappears, the collector removes its usage snapshot and the card disappears.
 
 The card has no routing switch or account menu: it is not a gateway account.
 
+The large percentage shows Gemini's weekly balance. Either empty window can
+block use. The card names the limit and its reset time when known. A fresh
+reading below 10% on either limit triggers one low-quota notice. At zero,
+**Notify when available** requests a desktop alert for this computer. Both
+windows of the same group must have quota in a later reading. Use
+the same switch to cancel the alert. Desktop delivery uses the existing router
+notification service.
+
+The collector hashes the profile directory identity together with the account
+identifier in T3's sign-in metadata. Renewing a token for the same account
+preserves the chart and pending alert. If that identifier is unavailable,
+changing the file starts a separate history. A new profile is checked as soon
+as the one-minute minimum allows. If an older installation has a gateway
+account, its controls remain accessible under the same provider. When T3
+is signed out, only the existing gateway account appears in that case.
+
 Click **Refresh usage** beside the card's status for a fresh reading of all model groups.
-As on the other cards, manual requests are limited to one per minute. A failed CLI read keeps
-the last known limits marked stale. If signed out, sign in through T3 Code first.
+A queued socket request bypasses the ten-minute interval. Manual, scheduled and
+reset checks share a one-minute minimum between attempts. If signed out, sign in
+through T3 Code first.
 
 ## Requests
 
@@ -42,5 +65,5 @@ lets the dashboard start the same collector as the timer without access to T3 cr
 The connection carries no commands or data. The dashboard checks for a new measurement
 when systemd closes the connection. Older installs without the socket retain automatic
 updates and hide the button. Only a full install ships `collect-usage.py`, which imports
-the requests. To read once from the terminal, run
-`systemctl --user start personal-codex-router-antigravity-usage.service`.
+the requests. Starting the service from the terminal checks the same schedule
+as the timer. Use **Refresh usage** for an early reading.

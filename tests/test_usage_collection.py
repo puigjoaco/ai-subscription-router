@@ -180,7 +180,9 @@ class UsageCollectionTests(unittest.TestCase):
             path = db.with_name('collector-status.json')
             status = json.loads(path.read_text())
             self.assertEqual(set(status), {'quarantined_total', 'failed_spools',
-                                           'last_success_at', 'last_run_at'})
+                                           'last_success_at', 'last_run_at',
+                                           'queue_checked_at', 'queue_complete_since'})
+            self.assertIsNone(status['queue_checked_at'])
             self.assertEqual(status['quarantined_total'], 2)
             self.assertEqual(status['failed_spools'], 1)
             self.assertEqual(status['last_success_at'], status['last_run_at'])
@@ -194,6 +196,40 @@ class UsageCollectionTests(unittest.TestCase):
             self.assertEqual(repeated['quarantined_total'], 2)
             self.assertEqual(repeated['failed_spools'], 1)
             self.assertGreaterEqual(repeated['last_success_at'], status['last_success_at'])
+
+    def test_idle_coverage_uses_queue_read_start_and_restarts_after_gaps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db, key = Path(directory) / 'usage.sqlite3', Path(directory) / 'key'
+            key.write_text('test-fixture-key')
+            request = dict(provider='claude', auth_index='a', timestamp='2026-10-03T03:00:00Z')
+            for now, events, expected in (
+                    (100, [], 100), (115, [request], 100), (180, [], 180),
+                    (195, [request] * collector.QUEUE_LIMIT, None), (210, [], 210),
+                    (225, [dict(request, timestamp='invalid')], None),
+                    (235, [dict(request, auth_index=None)], None),
+                    (240, ['invalid'], None), (255, [], 255), (270, [], 255),
+                    (285, [dict(request, provider=None)], None), (300, [{'auth_index': 'a'}], None)):
+                with self.subTest(now=now), patch.object(collector.time, 'time', return_value=now), \
+                        patch.object(collector.urllib.request, 'urlopen',
+                                     return_value=io.BytesIO(json.dumps(events).encode())), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    collector.collect(db, key)
+                    status = json.loads(db.with_name('collector-status.json').read_text())
+                    self.assertEqual(status['queue_checked_at'], now if expected else None)
+                    self.assertEqual(status['queue_complete_since'], expected)
+
+    def test_queue_read_revokes_previous_proof_before_consumption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db, key = Path(directory) / 'usage.sqlite3', Path(directory) / 'key'
+            key.write_text('fixture-key')
+            status = db.with_name('collector-status.json')
+            status.write_text(json.dumps(dict(queue_checked_at=100, queue_complete_since=10)))
+            def observe(*args, **kwargs):
+                self.assertIsNone(json.loads(status.read_text())['queue_complete_since'])
+                return io.BytesIO(b'[]')
+            with patch.object(collector.urllib.request, 'urlopen', side_effect=observe), \
+                    patch.object(collector.time, 'time', return_value=115), contextlib.redirect_stdout(io.StringIO()):
+                collector.collect(db, key)
 
     def test_failed_run_updates_status_without_erasing_last_success(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
@@ -211,6 +247,7 @@ class UsageCollectionTests(unittest.TestCase):
                     collector.collect(db, key)
             status = json.loads(path.read_text())
             self.assertEqual(status['last_success_at'], previous['last_success_at'])
+            self.assertIsNone(status['queue_checked_at'])
             self.assertGreater(status['last_run_at'], previous['last_run_at'])
             self.assertEqual(status['quarantined_total'], 1)
             self.assertEqual(status['failed_spools'], 0)

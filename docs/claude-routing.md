@@ -91,13 +91,28 @@ requires confirmation. Unknown or stale allowance on the other account also
 requires confirmation. A disabled preferred account is excluded and the saved
 policy can choose the other eligible account. Codex credentials are never targets
 of this endpoint. Turning the switch off offers Stop now (disable at once, cutting
-running chats) or Let them finish (2026-12-10): the account stays enabled at
+running chats) or Let them finish. The account stays enabled at
 priority -1, below every other account in every mode, so the gateway keeps its
-pinned sessions (bindings outrank priority) while new ones go elsewhere; with no
-other usable account it still takes new sessions as the last fallback. The
-minute timer disables it once the usage database shows no request on it for the
-1-hour session-affinity TTL. Drain state is `draining.json` in the Claude state
-directory.
+pinned sessions (bindings outrank priority) while new ones go elsewhere. With no
+other usable account it still takes new sessions as the last fallback.
+
+The minute timer waits one full hour of observed inactivity, matching the
+session-affinity TTL. The Claude state file `draining.json` binds each request to
+the credential's routing ID and creation time and records its gateway activity
+counters. Missing counters defer shutdown. A counter change restarts the idle
+hour. Turning the switch back on cancels the request.
+An identity change, a priority change away from -1 or a legacy email-only
+request cancels automatic shutdown. Choose Let them finish again to renew it.
+
+The timer requires healthy collection and complete request history for that
+hour. In `collector-status.json`, `queue_checked_at` records when a complete
+queue read began and `queue_complete_since` marks the start of consecutive
+complete reads, both in epoch seconds. A gap over 45 seconds, a full 1,000-row
+batch, a failed run, a failed spool, a new quarantine or unusable Claude
+request metadata breaks that interval. The account stays enabled until the
+collector again covers an idle hour. The timer rechecks identity, activity,
+priority and collection immediately before disabling the account.
+
 CLIProxyAPI 8.0.30 has no conditional mutation API, so identity checks immediately
 before a status or priority PATCH and identity-bound readback detect replacements
 but cannot eliminate a replacement between the final GET and PATCH.
@@ -147,9 +162,10 @@ and the preview proxy's 50-second account-mutation timeout.
   a fresh overview. Invalid input returns 400; unconfirmed mutations return 503
   `{"error": "Account change could not be confirmed. Try again."}`.
 
-No new deployed source file, migration, timer, or gateway restart is required.
-The linked flag is created on the first explicit link/split change; the existing
-scoped installer already includes all changed backend and proxy files.
+No new deployed source file, migration, timer or gateway restart is required.
+The linked flag is created on the first explicit link/split change. Deploy
+`scripts/collect-usage.py` alongside the dashboard for graceful shutdown.
+The account-access manifest alone omits the collector.
 
 ## Upstream priority scope
 

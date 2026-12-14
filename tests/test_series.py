@@ -340,8 +340,14 @@ class SeriesTests(unittest.TestCase):
             for i, stamp in enumerate(('2026-11-01T01:00:00Z', '2026-11-02T01:00:00Z')):
                 con.execute('INSERT INTO usage_retry_events VALUES (?, ?, ?, ?, ?, ?, ?)', (i*2+1, f'c{i}a', 'inv', f'req{i}', stamp, 'upstream_429', 429))
                 con.execute('INSERT INTO usage_retry_events VALUES (?, ?, ?, ?, ?, ?, ?)', (i*2+2, f'c{i}b', 'inv', f'req{i}', stamp, 'response', 200))
+            for i, stamp in enumerate(('2026-11-01T23:59:59.999999+00:00', '2026-11-02T00:00:00+00:00')):
+                con.execute('INSERT INTO usage_retry_events VALUES (?, ?, ?, ?, ?, ?, ?)',
+                            (i+5, f't{i}', 'inv', f'end{i}', stamp, 'response', 429))
         result = self.query('retry')
         self.assertEqual(result['recovered_requests'], 1)
         self.assertEqual(result['recovered_upstream_429s'], 1)
+        self.assertEqual(result['final_429_without_retry_evidence'], 1)
+        self.assertFalse(result['partial'])
+        self.assertEqual(self.query('retry', until='2026-11-01T20:59:59.999999-03:00')['final_429_without_retry_evidence'], 0)
         with contextlib.closing(sqlite3.connect(self.db)) as con:
             self.assertEqual(set(result), set(app.usage_retry_recovery(con, '2026-11-01')))

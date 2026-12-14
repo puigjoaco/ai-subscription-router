@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('antigravity_usage', ROOT / 'scripts/collect-antigravity-usage.py')
@@ -73,6 +73,8 @@ class AntigravityUsageTests(unittest.TestCase):
              [('Gemini Models', '5h', 1.44, 1796741775.0), ('Gemini Models', 'weekly', 20.09, 1797265124.123456),
               ('Claude and GPT models', '5h', 0, None), ('Claude and GPT models', 'weekly', 0, None)]),
             ('omitted fraction with a reset is exhausted', payload(group('G', bucket('5h'))), [('G', '5h', 100, 1796741775.0)]),
+            ('tiny positive fraction is still usable', payload(group('G', bucket('5h', .00001))),
+             [('G', '5h', 99.999, 1796741775.0)]),
             ('invalid buckets and names are dropped', payload(
                 group('G', bucket('monthly', .5), bucket('5h', 1.5), bucket('5h', True), bucket('5h', '0.5'),
                       bucket('5h', .25), bucket('5h', .75), bucket('weekly', .5, 'soon')),
@@ -84,7 +86,8 @@ class AntigravityUsageTests(unittest.TestCase):
                 rows = collector.parse_usage(raw)
                 self.assertEqual([(w['group'], w['window'], w['used'], w['resets_at']) for w in rows], expected)
                 self.assertEqual({tuple(w) for w in rows}, {('group', 'window', 'used', 'remaining', 'resets_at')})
-        for raw, error in ((None, 'parse'), ({'status': 'ERROR'}, 'parse'), (payload(group('G', bucket('day', .5))), 'no_usage_data')):
+        for raw, error in ((None, 'parse'), (dict(payload(gemini), status='ERROR'), 'parse'),
+                           (payload(group('G', bucket('day', .5))), 'no_usage_data')):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 collector.parse_usage(raw)
 
@@ -109,20 +112,117 @@ class AntigravityUsageTests(unittest.TestCase):
                  ('unknown failure text is not published', fail('token ' + TOKEN), None, 'cli_error'),
                  ('outdated CLI', unused, '1.5.21', 'cli_outdated'),
                  ('missing CLI', unused, 'broken', 'cli_missing')]
-        for name, run, version, error in cases:
+        for index, (name, run, version, error) in enumerate(cases, 1):
             with self.subTest(name):
                 self.install(version or '1.5.26')
-                data = collector.collect(self.snapshot, NOW + 600, run=run)
+                data = collector.collect(self.snapshot, NOW + index * 600, run=run)
                 self.assertEqual((data['status'], data['error']), ('error', error))
                 self.assertEqual((data['windows'], data['measured_at']), (first['windows'], first['measured_at']))
                 self.assertNotIn(TOKEN, self.snapshot.read_text())
         self.install('1.5.26')
         self.token.unlink()
-        data = collector.collect(self.snapshot, NOW + 1200, run=unused)
+        data = collector.collect(self.snapshot, NOW + 3000, run=unused)
         self.assertEqual((data['error'], data['windows'], data['measured_at']), ('not_signed_in', [], None))
         with patch.object(collector, 'PROFILES', self.root / 'missing'):
             self.assertIsNone(collector.collect(self.root / 'none.json', NOW, run=unused))
         self.assertFalse((self.root / 'none.json').exists())
+
+    def test_reset_triggers_one_read_even_if_still_expired_and_shares_budget_with_manual(self):
+        run = Mock(return_value=payload(group('Gemini Models', bucket('weekly', .8, NOW + 150),
+                                              bucket('5h', 0, NOW + 90))))
+        first = collector.collect(self.snapshot, NOW, run)
+        with patch.object(app, 'CLAUDE_USAGE', self.snapshot), patch.object(app.time, 'time', return_value=NOW + 5):
+            account = app.antigravity_group()['accounts'][0]
+            self.assertEqual(account['usage_refresh']['available_at'], collector.stamp(NOW + 60))
+            self.assertEqual(account['quota_profile'], first['profile_id'])
+            self.assertNotIn(first['profile_tag'], json.dumps(account))
+        for elapsed, manual, calls in ((59, True, 1), (60, False, 1), (90, False, 2), (149, True, 2),
+                                       (150, False, 3), (210, False, 3), (211, True, 4), (810, False, 4),
+                                       (811, False, 5)):
+            collector.collect(self.snapshot, NOW + elapsed, run, manual=manual)
+            self.assertEqual(run.call_count, calls)
+
+    def test_error_stale_or_changed_profile_cannot_drive_reset_read_or_leak_old_quota(self):
+        run = Mock(return_value=payload(group('G', bucket('weekly', 0, NOW + 90))))
+        first = collector.collect(self.snapshot, NOW, run)
+        for changes in (dict(measured_at=collector.stamp(NOW - 1800)), dict(status='error', error='cli_timeout')):
+            collector.publish(self.snapshot, dict(first, **changes))
+            self.assertIsNone(collector.collect(self.snapshot, NOW + 100, run))
+        collector.publish(self.snapshot, first)
+        folder = self.token.parent.parent
+        folder.rename(folder.with_name('another'))
+        changed = collector.collect(self.snapshot, NOW + 50, run)
+        self.assertEqual((changed['windows'], changed['measured_at'], run.call_count), ([], None, 1))
+        run.side_effect = ValueError('cli_timeout')
+        failed = collector.collect(self.snapshot, NOW + 60, run)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(failed['windows'], [])
+        self.assertNotEqual(first['profile_id'], failed['profile_id'])
+        self.assertNotIn('another', self.snapshot.read_text())
+
+    def test_observed_signout_rotates_chart_and_profile_removal_clears_only_own_snapshot(self):
+        run = Mock(return_value=payload(group('G', bucket('5h', .8))))
+        first = collector.collect(self.snapshot, NOW, run)
+        self.token.unlink()
+        self.assertEqual(collector.collect(self.snapshot, NOW + 60, run)['windows'], [])
+        self.token.touch()
+        second = collector.collect(self.snapshot, NOW + 120, run, manual=True)
+        self.assertNotEqual(first['profile_id'], second['profile_id'])
+        handoff = self.snapshot.with_name('antigravity-requests.json')
+        handoff.write_text('[]')
+        with patch.object(collector, 'PROFILES', self.root / 'missing'):
+            collector.collect(self.snapshot, NOW + 121, run)
+            collector.collect(handoff, NOW + 121, run)
+        self.assertFalse(self.snapshot.exists())
+        self.assertEqual(handoff.read_text(), '[]')
+        self.assertEqual(run.call_count, 2)
+
+    def test_only_queued_socket_requests_bypass_ten_minute_interval(self):
+        with patch.dict(os.environ, LISTEN_PID=str(os.getpid()), LISTEN_FDS='1'), \
+                patch.object(collector.select, 'select', side_effect=[([], [], []), ([3], [], [])]):
+            self.assertFalse(collector.manual_request())
+            self.assertTrue(collector.manual_request())
+
+    def test_profile_replaced_during_read_discards_result(self):
+        def replace(binary, token):
+            token.rename(token.with_name('previous'))
+            token.touch()
+            return payload(group('G', bucket('5h', .8)))
+        data = collector.collect(self.snapshot, NOW, replace)
+        self.assertEqual((data['error'], data['profile_id'], data['windows']), ('no_usage_data', None, []))
+
+    def test_same_profile_replacement_cannot_inherit_alert_or_history(self):
+        run = Mock(return_value=payload(group('Gemini', bucket('5h', .9))))
+        first = collector.collect(self.snapshot, NOW, run)
+        self.token.rename(self.token.with_name('previous'))
+        self.token.touch()
+        second = collector.collect(self.snapshot, NOW + 600, run)
+        self.assertNotEqual(first['profile_id'], second['profile_id'])
+
+    def test_renewal_keeps_low_notice_and_refill_alert_but_switching_owner_does_not(self):
+        run = Mock(return_value=payload(group('Gemini', bucket('5h', 0), bucket('weekly', .9))))
+        notices = app.NoticeStore(self.root / 'notices.json', self.root)
+        with patch.object(app, 'CLAUDE_USAGE', self.snapshot):
+            self.token.write_text(json.dumps(dict(id_token_email='one@example.test')))
+            first = collector.collect(self.snapshot, NOW, run)
+            arm = dict(profile=first['profile_id'], enabled=True, measured=first['measured_at'])
+            notices.gemini(app.antigravity_group, now=NOW, change=arm)
+            initial = notices.view()
+            self.assertEqual(initial['items'][0]['kind'], 'gemini_low')
+            for offset, owner in [(600, 'ONE@example.test'), (1200, 'one@example.test')]:
+                if offset == 1200:
+                    self.token.rename(self.token.with_name('previous'))
+                self.token.write_text(json.dumps(dict(id_token_email=owner, access_token=TOKEN)))
+                renewed = collector.collect(self.snapshot, NOW + offset, run)
+                self.assertEqual(first['profile_id'], renewed['profile_id'])
+                self.assertNotIn('example.test', self.snapshot.read_text())
+                notices.gemini(app.antigravity_group, now=NOW + offset)
+                self.assertEqual(notices.view(), initial)
+            self.token.write_text(json.dumps(dict(id_token_email='two@example.test')))
+            switched = collector.collect(self.snapshot, NOW + 1260, run)
+            self.assertNotEqual(first['profile_id'], switched['profile_id'])
+            notices.gemini(app.antigravity_group, now=NOW + 1260)
+            self.assertIsNone(notices.view()['gemini_waiting'])
 
     def test_cli_runs_like_t3_with_a_private_token_copy(self):
         probe = self.root / 'probe.json'
@@ -224,10 +324,19 @@ print(json.dumps({{'command': {{'data': {{'groups': [{{'name': 'G', 'buckets': [
             self.assertNotIn('person@example.com', json.dumps(account))
             groups = app.provider_groups({'inventory': []}, [])
             self.assertEqual([(g['id'], g['accent'], g['routable']) for g in groups], [('antigravity', 'gemini', False)])
+            old = {'inventory': [dict(type='antigravity', name='old.json', auth_index='x')]}
+            groups = app.provider_groups(old, [])
+            self.assertEqual([g['id'] for g in groups], ['antigravity'])
+            self.assertTrue(groups[0]['watch_only'])
+            self.assertEqual([a['key'] for a in groups[0]['accounts']], ['antigravity', 'old.json'])
+            self.assertTrue(groups[0]['accounts'][1]['routing_enabled'])
+            self.assertEqual(len(old['inventory']), 1)
             for error, shown in (('not_signed_in', 'not_signed_in'), ('<script>', None)):
                 self.snapshot.write_text(json.dumps({'status': 'error', 'error': error, 'windows': []}))
                 account = app.antigravity_group()['accounts'][0]
                 self.assertEqual((account['error'], account['usage_status'], account['active']), (shown, 'error', False))
+                if error == 'not_signed_in':
+                    self.assertEqual([a['key'] for a in app.provider_groups(old, [])[0]['accounts']], ['old.json'])
             self.snapshot.unlink()
             self.assertIsNone(app.antigravity_group())
 

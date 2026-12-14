@@ -14,9 +14,10 @@ import math
 import os
 from pathlib import Path
 import time
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from account_access import runtime_matches
+from account_access import claude_routing_id, runtime_matches
 from request_deadline import RequestDeadline
 import usage_adapters
 import api_keys
@@ -32,6 +33,7 @@ PROVIDERS = {
 # priority) but sits below every other tier for new ones, until the binding TTL passes idle.
 DRAIN = -1
 DRAIN_IDLE = 3600  # The gateway's session-affinity-ttl.
+COLLECTOR_STATUS = Path('/var/lib/personal-codex-router/collector-status.json')
 
 
 def inventory_snapshot(call=None):
@@ -445,47 +447,130 @@ def set_routing_linked(linked, deadline=None):
     return {'linked': linked}
 
 
-def drains(state_dir=None):
-    """Draining Claude accounts as {email: started epoch}; a damaged file ends every drain."""
+def claude_routing_records(call):
+    """Require unambiguous management mutation targets for switches and deferred stops."""
+    response = call('/auth-files')
+    files = response.get('files') if isinstance(response, dict) else None
+    if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+        raise Hold('Gateway inventory is unavailable')
+    rows = records(lambda _: {'files': files}, 'claude')
+    for row in rows.values():
+        if (claude_routing_id(row) is None
+                or sum(f.get('name') == row['name'] for f in files) != 1
+                or sum(f.get('auth_index') == row['auth_index'] for f in files) != 1):
+            raise Hold('Claude account identity is incomplete or ambiguous')
+    return rows
+
+
+def drain_activity(row):
+    counters = [row.get('success'), row.get('failed')]
+    if any(v is not None and (type(v) is not int or v < 0) for v in counters):
+        raise Hold('Invalid Claude activity counters')
+    return counters
+
+
+def start_drain(row, now):
+    return dict(routing_id=claude_routing_id(row), created=row.get('created_at'),
+                since=now, activity=drain_activity(row))
+
+
+def drain_matches(row, entry):
+    return (row is not None and isinstance(entry, dict) and entry.get('routing_id')
+            and entry['routing_id'] == claude_routing_id(row)
+            and entry.get('created') == row.get('created_at')
+            and row.get('priority') == DRAIN and row.get('disabled') is False
+            and row.get('status') != 'disabled' and finite(entry.get('since')) and entry['since'] > 0)
+
+
+def drains(state_dir=None, rows=None):
+    """Only matching, still demoted credentials can inherit a pending stop."""
     try:
         value = json.loads(((state_path('claude') if state_dir is None else state_dir) / 'draining.json').read_text())
-        return value if isinstance(value, dict) else {}
+        if not isinstance(value, dict):
+            return {}
+        return value if rows is None else {e: v for e, v in value.items() if drain_matches(rows.get(e), v)}
     except (OSError, ValueError, UnicodeError):
         return {}
 
 
-def last_request(auth_index):
-    """Newest request time on one credential from the dashboard's request history, or None."""
-    req = Request(f'http://127.0.0.1:8320/api/requests?provider=claude&limit=1&account={auth_index}',
+def idle_cutoff(now):
+    """Measure the hour through the start of a complete queue read, never through wall time."""
+    status = json.loads(COLLECTOR_STATUS.read_text())
+    checked, since = status.get('queue_checked_at'), status.get('queue_complete_since')
+    completed = usage_adapters.epoch(status.get('last_success_at'))
+    if (finite(checked) and finite(since) and 0 < since <= checked - DRAIN_IDLE
+            and completed is not None and now - 45 <= checked <= completed <= now
+            and type(status.get('failed_spools')) is int and not status['failed_spools']
+            and type(status['quarantined_total']) is int and status['quarantined_total'] >= 0
+            and status['last_run_at'] == status['last_success_at']):
+        return checked - DRAIN_IDLE
+    return None
+
+
+def idle_since(auth_index, cutoff):
+    """Require coverage of the full idle interval, including any newer requests."""
+    query = urlencode(dict(provider='claude', limit=1, account=auth_index, since=stamp(cutoff)))
+    req = Request(f'http://127.0.0.1:8320/api/requests?{query}',
                   headers={'X-Router-Request': '1'})
     with urlopen(req, timeout=15) as response:
-        rows = json.load(response)['rows']
-    return dt.datetime.fromisoformat(rows[0]['timestamp']) if rows else None
+        page = json.load(response)
+    boundary = page['archived_before']
+    if boundary is not None:
+        parsed = dt.datetime.fromisoformat(boundary)
+        if parsed.tzinfo is None or parsed.timestamp() > cutoff:
+            return False
+    rows = page['rows']
+    if rows == []:
+        return page['next'] is None
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get('auth_index') != auth_index or rows[0].get('provider') != 'claude'):
+        return False
+    latest = dt.datetime.fromisoformat(rows[0]['timestamp'])
+    return latest.tzinfo is not None and latest.timestamp() <= cutoff
 
 
-def finish_drains(call, inventory, state_dir=None, now=None):
+def finish_drains(call, state_dir=None, now=None):
     """Turn off each draining account once no request has used it for the binding TTL."""
     state_dir = state_path('claude') if state_dir is None else state_dir
     if not drains(state_dir):
         return
-    now = time.time() if now is None else now
     with controller_flock(state_dir=state_dir):
-        draining, rows = drains(state_dir), records(provider='claude', inventory=inventory)
+        rows = claude_routing_records(call)
+        pending = drains(state_dir)
+        draining = {e: v for e, v in pending.items() if drain_matches(rows.get(e), v)}
         try:
-            for email, since in list(draining.items()):
-                row = rows.get(email)
-                if row and row.get('disabled') is not True:
-                    # The dashboard owns the usage database; this service cannot open its WAL read-only.
-                    latest = last_request(row['auth_index'])
-                    if now - max(since, latest.timestamp() if latest else 0) < DRAIN_IDLE:
-                        continue
-                    call('/auth-files/status', {'name': row['name'], 'auth_index': row['auth_index'],
-                                                'disabled': True}, 'PATCH')
-                    if not runtime_matches(records(call, 'claude').get(email, {}), {'disabled': True}):
-                        raise Hold('Gateway has not confirmed the finished drain')
+            for email, entry in list(draining.items()):
+                clock = time.time() if now is None else now
+                row = rows[email]
+                # Gateway counters also see traffic awaiting the next collection.
+                if None in drain_activity(row):
+                    continue
+                if entry.get('activity') != drain_activity(row):
+                    draining[email] = start_drain(row, clock)
+                    continue
+                if clock - entry['since'] < DRAIN_IDLE:
+                    continue
+                cutoff = idle_cutoff(clock)
+                if cutoff is None or entry['since'] > cutoff or not idle_since(row['auth_index'], cutoff):
+                    continue
+                current = claude_routing_records(call).get(email)
+                if not drain_matches(current, entry):
+                    del draining[email]
+                    continue
+                if (entry['activity'] != drain_activity(current)
+                        or idle_cutoff(time.time() if now is None else now) != cutoff
+                        or drains(state_dir) != pending):
+                    continue
+                call('/auth-files/status', {'name': current['name'], 'auth_index': current['auth_index'],
+                                            'disabled': True}, 'PATCH')
+                actual = claude_routing_records(call).get(email, {})
+                if (claude_routing_id(actual) != entry['routing_id']
+                        or not runtime_matches(actual, {'disabled': True})):
+                    raise Hold('Gateway has not confirmed the finished drain')
                 del draining[email]
         finally:
-            write_json(state_dir / 'draining.json', draining)
+            if draining != pending and drains(state_dir) == pending:
+                write_json(state_dir / 'draining.json', draining)
 
 
 def apply_plan(plan, call, state_dir, provider='codex', inventory=None):
@@ -665,7 +750,9 @@ def reconcile(overview, selected=None, call=request, state_dir=None, provider='c
                             hold_reason=None, held_since=None, pending_plan=False)
             write_json(state_dir / 'status.json', previous)
             return public_status(previous)
-        inventory = inventory_snapshot(call) if inventory is None else inventory
+        # A switch may have started draining after the caller read its inventory.
+        if inventory is None or (provider == 'claude' and drains(state_dir)):
+            inventory = inventory_snapshot(call)
         emails = identities(provider, inventory)
         wanted = validate_selection(selected, provider, inventory) if selected is not None else selection(state_dir, provider, inventory)
         if not any(a.get('type') == provider and not api_keys.is_api_key_row(a) for a in inventory):
@@ -722,7 +809,7 @@ def reconcile(overview, selected=None, call=request, state_dir=None, provider='c
             # Fresh inventory owns runtime identity and state; cached usage must
             # be rebound before gateway/watch precedence selects an observation.
             # A draining account is never chosen; it is planned below every other account.
-            draining = drains(state_dir)
+            draining = drains(state_dir, rows)
             claude_accounts = usage_adapters.bind_claude_usage(
                 [dict(row, disabled=True) if row['email'] in draining else dict(row) for row in rows.values()],
                 gateway.get('usage_accounts', []))
@@ -763,12 +850,13 @@ def reconcile_providers():
             overview = json.load(response)
     except Exception:
         pass  # Each policy reports a hold and retains its saved selection.
-    inventory = inventory_snapshot()
     results, failed = {}, False
     try:
-        finish_drains(request, inventory)
+        if overview.get('health', {}).get('usage_collection', {}).get('status') == 'healthy':
+            finish_drains(request)
     except Exception:
         failed = True  # Drains stay on; the next tick retries.
+    inventory = inventory_snapshot()
     for provider in PROVIDERS:
         if provider == 'claude' and not (state_path(provider) / 'selection.json').exists():
             results[provider] = {'status': 'unchanged', 'reason': 'No Claude selection saved'}

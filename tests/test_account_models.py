@@ -54,6 +54,14 @@ class ModelsTests(unittest.TestCase):
         self.cache.fetch(self.rows[0], self.call)
         self.assertEqual(self.view(), dict(count=0, items=[]))
 
+    def test_filename_reused_does_not_grant_previous_registry(self):
+        self.cache.fetch(self.rows[0], self.call)
+        self.rows[0]['auth_index'] = 'replacement'
+        self.assertIsNone(self.view())
+        self.call.return_value = {'models': [dict(id='new')]}
+        self.cache.fetch(self.rows[0], self.call)
+        self.assertEqual(self.view()['items'], [dict(id='new')])
+
     def test_transport_and_malformed_errors_keep_last_good(self):
         self.cache.fetch(self.rows[0], self.call)
         expected = self.view()

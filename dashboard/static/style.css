@@ -468,7 +468,7 @@ main{padding-top:22px}
 .codex-card .small-badge{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
 [data-theme=dark] :is(.codex-card .quota-value,.codex-card .small-badge,.codex-card .resets-button:hover,.codex-row .gateway-name,.rc-legend .legend-group.codex b,.out-switch svg){color:var(--text)}
 [data-theme=dark] .codex-card .small-badge{border-color:var(--line);background:none}
-/* Black controls and bars on the charcoal card: a lighter track behind the bars, and light knobs and stops on black, like
+/* Black controls on the charcoal card with light knobs and stops on black, like
    OpenAI's white mark on its black tile. */
 [data-theme=dark] .account-card.codex-card{--track:#3d3d3d}
 [data-theme=dark] .codex-card .account-route input[role=switch]:checked:before{background:var(--text)}
@@ -1196,3 +1196,36 @@ footer .health-item i{width:6px;height:6px}
 .menu-pop.credits-pop .speed-retry:hover{background:none}
 [data-theme=light] .credits-pop .reset-auto-setting small.warn{color:#8a6100}
 @media(max-width:760px){.credits-pop .reset-auto-setting label{font-size:14px}.credits-pop .reset-auto-setting small,.credits-pop .fast-usage{font-size:12px}}
+
+/* Retain the provider palette, typography and large weekly figure. Subtle
+   highlights follow the existing accent in either theme. */
+.account-card:has(.quota-track){
+  --quota-caption:color-mix(in srgb,var(--muted) 74%,var(--text));
+  background-image:linear-gradient(145deg,color-mix(in srgb,var(--accent) 4%,transparent),transparent 54%);
+  box-shadow:inset 0 1px 0 #ffffff09,0 4px 16px #00000008
+}
+.account-card:has(.quota-track) :is(.secondary-quota,.secondary-quota>span:last-child,.quota-used,.quota-label,.reset-block>span){font-size:11px;color:var(--quota-caption)}
+.account-card:has(.quota-track) .secondary-quota>span.low{color:var(--amber);font-weight:600}
+.account-card:has(.quota-track) :is(.quota-track,.limit-track)>span{box-shadow:inset 0 1px 0 #ffffff20}
+[data-theme=dark] .codex-card:has(.quota-track){
+  --pace-under:color-mix(in srgb,var(--text) 45%,var(--track))
+}
+[data-theme=dark] .codex-card:has(.quota-track):not(.is-off,.is-out) :is(.quota-track,.limit-track){--accent:var(--text)}
+.account-card:has(.quota-track) .limit-rows{margin-top:13px;gap:9px}
+.account-card:has(.quota-track) .limit-track{height:4px}
+.quota-details{--quota-ink:var(--text);font-size:13px;line-height:1.55;color:color-mix(in srgb,var(--muted) 70%,var(--text));overflow-wrap:anywhere}
+.quota-details.claude-details{--quota-ink:var(--claude)}
+.quota-details.gemini-details{--quota-ink:var(--gemini)}
+#card-menu{max-height:calc(100dvh - 16px);max-width:calc(100vw - 16px);overflow:auto}
+.quota-details p{margin:0 0 6px}
+.quota-details p:first-child,.quota-history b{color:var(--text);font-weight:600}
+.quota-details ul{padding:0;list-style:none;margin:0 0 6px}
+.quota-details li,.quota-history :is(figcaption,div){display:flex;gap:6px;justify-content:space-between;align-items:baseline}
+.quota-details li{padding:3px 0;font-family:var(--mono);color:var(--text)}
+.quota-details li b{color:var(--quota-ink);font-size:11px}
+.quota-history{margin:4px 0 12px}
+.quota-history>div{font-size:11px}
+.quota-history svg{width:100%;height:auto;display:block;color:var(--quota-ink);fill:currentColor;margin:5px 0}
+.quota-history path{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.quota-history .quota-guides{stroke:var(--line);stroke-width:1;stroke-dasharray:3 3}
+.quota-history b{text-align:right}

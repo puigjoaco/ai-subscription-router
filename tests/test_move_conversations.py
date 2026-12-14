@@ -790,7 +790,8 @@ class MoveFixtureIsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             signin = types.SimpleNamespace(credential_replace=types.SimpleNamespace(AUTH_DIR=None))
-            app = types.SimpleNamespace(routing_policy=types.SimpleNamespace(), signin=signin)
+            app = types.SimpleNamespace(routing_policy=types.SimpleNamespace(), signin=signin,
+                                        codex_catalog=types.SimpleNamespace())
             isolate(app, directory)
             for name in ('MOVE_REQUEST_DIR', 'MOVE_RESULT', 'MOVE_HELPER'):
                 self.assertIn(directory, getattr(app, name).parents, name)

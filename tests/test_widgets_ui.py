@@ -207,7 +207,11 @@ const allowed={'/api/series':['since','until','tz','metric','group','bucket','co
 assert(all.length>=6);
 for(const {path,params} of all){assert(allowed[path],path);for(const k of Object.keys(params))assert(allowed[path].includes(k),path+' '+k);assert.match(params.since,/T\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);}
 assert(all.some(c=>c.path==='/api/series'&&c.params.tz==='America/Sao_Paulo'));
-const retry=await defs.get('retry').table(ctxFor('retry',{},{replies}));assert.deepEqual(plain(retry.rows[0]),['6','4','60%']);
+assert.equal(all.filter(c=>c.path==='/api/retry').length,1,'Usage success rate excludes journal recoveries');
+const ctx=ctxFor('retry',{},{replies});
+const retry=await defs.get('retry').table(ctx);
+assert.deepEqual(ctx.calls.map(x=>x.path),['/api/retry']);
+assert.deepEqual(plain(retry.rows).map(x=>x[1]), ['6','—','—','—','Partial']);
 """)
 
     def test_series_model_today_padding_and_history_caption(self):
@@ -256,22 +260,26 @@ for(const metric of ['success_rate','cache_hit_rate','avg_duration','requests','
 }
 """)
 
-    def test_retry_partial_evidence_withholds_share_in_tile_and_table(self):
+    def test_retry_uses_distinct_http_outcomes_and_journal_coverage(self):
         self.run_js(r"""
 const body={innerHTML:'',classList:{toggle(){}},querySelector(){return null}},title={textContent:''};
 const root={dataset:{shell:'retry:tile'},style:{setProperty(){}},querySelector:s=>s==='.rc-body'?body:s==='.rc-stat-label'?title:null};
 const host={__rcw:{drawn:true,seq:0},isConnected:true,querySelector:()=>root};
 const range={key:'7d',since:new Date('2026-10-25T00:00:00Z'),until:new Date('2026-11-01T00:00:00Z'),label:'7 days'};
-for(const evidence of [
- {evidence_since:'2026-10-28T00:00:00Z',last_scanned_at:'2026-11-01T00:00:00Z'},
- {evidence_since:'2026-10-24T00:00:00Z',last_scanned_at:'2026-10-31T00:00:00Z'},
- {evidence_since:null,last_scanned_at:null}]){
- const ctx=ctxFor('retry',{},{range,replies:{'/api/retry':{available:true,recovered_requests:6,...evidence},'/api/breakdown':{rows:[{key:'failure_reason:rate_limit',value:4}]}}});
- await defs.get('retry').render(host,ctx);assert.doesNotMatch(body.innerHTML,/>60%</);assert.match(body.innerHTML,/partial/i);assert.doesNotMatch(body.innerHTML,/class="rc-seg"/);
- const table=await defs.get('retry').table(ctx);assert.match(table.rows[0][2],/partial/i);assert.doesNotMatch(table.rows[0][2],/%/);
+for(const partial of [true,false]){
+ const r={available:true,partial,recovered_requests:10,final_429_after_retry:4,final_429_without_retry_evidence:78,upstream_429s:17};
+ const ctx=ctxFor('retry',{},{range,replies:{'/api/retry':r}});
+ await defs.get('retry').render(host,ctx);
+ assert.doesNotMatch(body.innerHTML,/%|gave up/i);assert.equal(/partial/i.test(body.innerHTML),partial);
+ assert.match(body.innerHTML,/>10</);assert.match(body.innerHTML,/4 final 429/);assert.match(body.innerHTML,/78 final 429/);
+ const table=await defs.get('retry').table(ctx);
+ assert.deepEqual(plain(table.rows).map(x=>x[1]),['10','4','78','17',partial?'Partial':'Selected range']);
+ const stat=await defs.get('stat').table(ctxFor('stat',{metric:'retry_recoveries',delta:true},{range,replies:{'/api/retry':r}}));
+ assert.equal(stat.rows[0][2],partial?'—':'10');assert.equal(stat.rows[1]?.[1],partial?'Partial':undefined);
 }
-const ctx=ctxFor('retry',{},{range,replies:{'/api/retry':{available:true,recovered_requests:6,evidence_since:'2026-10-24T00:00:00Z',last_scanned_at:'2026-11-01T00:00:00Z'},'/api/breakdown':{rows:[{key:'failure_reason:rate_limit',value:4}]}}});
-await defs.get('retry').render(host,ctx);assert.match(body.innerHTML,/>60%</);assert.equal((await defs.get('retry').table(ctx)).rows[0][2],'60%');
+const ctx=ctxFor('retry',{},{range,replies:{'/api/retry':{available:false}}});
+await defs.get('retry').render(host,ctx);assert.match(body.innerHTML,/isn’t available/);
+assert.deepEqual(plain((await defs.get('retry').table(ctx)).rows).map(x=>x[1]),['—','—','—','—','Unavailable']);
 """)
 
     def test_allowances_health_and_removed_references(self):
@@ -289,6 +297,22 @@ const f=RW.statFilter(ctxFor('stat'),{filter:'account:xai:xd'});assert.equal(f.l
 assert.equal(RW.statFilter(ctxFor('stat'),{filter:'account:claude:zz'}).removed,true);
 const rows=RW.healthRows(ctx);assert.deepEqual(plain(rows.map(r=>r.name)),['Gateway','Codex server','Usage collection','Backup','Gateway releases']);
 assert.equal(rows[0].word,'Online · 8.0.47');assert.equal(rows[4].word,'8.0.50 available');assert.equal(rows[4].tone,'warn');
+""")
+
+    def test_quota_state_matches_cards_after_reset_or_lost_observation(self):
+        self.run_js(r"""
+const a=overview.providers[0].accounts[0],w=a.windows[0];
+a.watch_only=true;
+Object.assign(w,{used:99.7,remaining:.3,measured_at:new Date(Date.now()-1200e3).toISOString()});
+for(const t of ['gauge','timeline']){
+  const table=async()=>plain((await defs.get(t).table(ctxFor(t))).rows[0]);
+  let r=await table();assert.equal(r[2],'<1%');assert.equal(r.at(-1),'—');
+  a.usage_status='error';r=await table();assert.equal(r[2],'—');delete a.usage_status;
+  w.resets_at=Date.now()/1000-1;r=await table();assert.equal(r[2],'—');assert.equal(r.at(-1),'—');
+  w.resets_at=Date.now()/1000+12000;
+}
+assert(RW.allowanceStale(ctxFor('timeline'),w,{provider:'claude',status:'stale'}));
+assert(RW.allowanceStale(ctxFor('timeline'),{...w,invalid_reset:true},{provider:'claude'}));
 """)
 
     def test_chart_primitives(self):

@@ -170,9 +170,61 @@ class ForecastStoreTests(unittest.TestCase):
                 self.store.decorate({}, [], [dict(id='claude', accounts=[item])], NOW + elapsed)
                 expected = 'stale' if elapsed > 900 else 'learning'
                 self.assertEqual(item['windows'][0]['forecast']['state'], expected)
+                self.assertEqual(item['windows'][0]['history'], [[NOW, 80, RESET]])
             save.assert_not_called()
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.row()['samples'], [[NOW, .2]])
+
+    def test_v1_chart_preserves_observations_across_resets_without_crossing_forecast_periods(self):
+        self.observe(70, NOW - 3600)
+        raw = json.loads(self.path.read_text())
+        next(iter(raw['series'].values())).pop('history')
+        self.path.write_text(json.dumps(raw))
+        self.store = operations.AllowanceForecastStore(self.path)
+        self.observe(100, NOW - 300)
+        self.assertEqual(self.observe(0.4, NOW, None)['state'], 'learning')
+        restored = operations.AllowanceForecastStore(self.path)
+        item = account([window(20, NOW + 300, None)])
+        restored.decorate({}, [], [dict(id='claude', accounts=[item])], NOW + 300)
+        expected = [[NOW - 3600, 30, RESET], [NOW - 300, 0, RESET], [NOW, 99.6, None], [NOW + 300, 80, None]]
+        self.assertEqual(item['windows'][0]['history'], expected)
+        item['windows'][0]['history'][0][1] = 999
+        restored.decorate({}, [], [dict(id='claude', accounts=[item])], NOW + 300)
+        self.assertEqual(item['windows'][0]['history'], expected)
+        restored.decorate({}, [], [dict(id='claude', accounts=[item])], NOW + 7 * 86400)
+        self.assertEqual(item['windows'][0]['history'], expected[2:])
+        self.assertEqual(next(iter(operations.AllowanceForecastStore(self.path).series.values()))['history'],
+                         expected[2:])
+
+    def test_dense_week_is_bounded_and_only_keeps_real_points_per_group_and_profile(self):
+        with patch.object(self.store, '_save'):
+            for at in range(NOW - 7 * 86400, NOW + 1, 300):
+                self.observe(20, at, quota_profile='profile-A')
+        self.observe(30, NOW + 1, quota_profile='profile-A')
+        points = self.row()['history']
+        self.assertLessEqual(len(points), operations.HISTORY_MAX_POINTS)
+        self.assertTrue(NOW - 7 * 86400 < points[0][0] <= NOW - 7 * 86400 + 1800)
+        self.assertEqual(points[-1][0], NOW + 1)
+        self.assertTrue(all((NOW - at) % 300 == 0 and pct == 80 for at, pct, _ in points[:-1]))
+        item = account([window(50, slot='G:weekly'), window(25, slot='H:weekly')], quota_profile='profile-B')
+        self.store.decorate({}, [], [dict(id='claude', accounts=[item])], NOW)
+        self.assertEqual([row['history'] for row in item['windows']], [[[NOW, 50, RESET]], [[NOW, 75, RESET]]])
+        item.update(windows=[window(90, NOW + 1, slot='G:weekly')], quota_profile='profile-C')
+        self.store.decorate({}, [], [dict(id='claude', accounts=[item])], NOW + 1)
+        self.assertEqual(item['windows'][0]['history'], [[NOW + 1, 10, RESET]])
+        self.assertNotIn('profile-', self.path.read_text())
+
+    def test_chart_budget_retains_complete_recent_series_and_rejects_invalid_points(self):
+        self.observe(20, NOW - 300)
+        with patch.object(operations, 'FORECAST_MAX_BYTES', 350):
+            self.observe(40, NOW, key='recent.json')
+            self.assertLess(self.path.stat().st_size, 350)
+            row, = operations.AllowanceForecastStore(self.path).series.values()
+            self.assertEqual(row['history'], [[NOW, 60, RESET]])
+        raw = json.loads(self.path.read_text())
+        next(iter(raw['series'].values()))['history'][0][1] = 'secret'
+        self.path.write_text(json.dumps(raw))
+        self.assertEqual(operations.AllowanceForecastStore(self.path).series, {})
 
     def test_unchanged_new_measurements_are_sampled_every_five_minutes(self):
         self.observe(20, NOW - 1800)
@@ -217,6 +269,13 @@ class ForecastStoreTests(unittest.TestCase):
         combined = account([item['windows'][0] for item in rows[:5]])
         self.store.decorate({}, [], [dict(id='claude', accounts=[combined] + rows[6:])], NOW)
         self.assertEqual(len(self.store.series), 7)
+
+    def test_same_file_replacement_does_not_inherit_chart(self):
+        for field in ('access_identity', 'routing_id', 'email'):
+            for n in (1, 2):
+                a = account([window(n, NOW + n)]) | {field: f'{field}{n}'}
+                self.store.decorate({}, [], [dict(id='claude', accounts=[a])], NOW + n)
+                self.assertEqual(len(a['windows'][0]['history']), 1)
 
     def test_reload_rejects_clock_rollback_until_new_measurements_catch_up(self):
         self.observe(20, NOW - 1800)
@@ -291,6 +350,7 @@ class ForecastStoreTests(unittest.TestCase):
                                            (dict(measured_at=usage.stamp(NOW + 1)), {}, 'unavailable'),
                                            (dict(measured_at=usage.stamp(NOW - 901)), {}, 'stale'),
                                            ({}, dict(quota_error='unavailable'), 'stale'),
+                                           ({}, dict(status='stale'), 'stale'),
                                            ({}, dict(status='error'), 'stale')):
             item = account([window() | overrides]) | fields
             self.store.decorate({}, [], [dict(id='claude', accounts=[item])], NOW)
@@ -386,7 +446,9 @@ class ForecastOverviewTests(unittest.TestCase):
                                       dict(type='claude', name=claude['key'], auth_index='claude-a',
                                            email=claude['email'])])
             watched = [account([window(20, NOW - 3600)], email=claude['email'], id='claude')]
-            groups = server.providers.groups(gateway, watched)
+            watched[0]['checked_at'] = usage.stamp(NOW - 3600)
+            with patch.object(operations.time, 'time', return_value=NOW - 3600):
+                groups = server.providers.groups(gateway, watched)
             store.decorate(copy.deepcopy(gateway), copy.deepcopy(watched), groups, NOW - 3600)
             # Exercise a restart between observations, including Codex's checked-at fallback.
             store = operations.AllowanceForecastStore(path)
@@ -427,6 +489,8 @@ class ForecastOverviewTests(unittest.TestCase):
                                                        'rate_per_hour', 'basis_minutes', 'observed_at'})
                 self.assertEqual(row['forecast']['state'], 'runs_out')
                 self.assertEqual(row['forecast']['basis_minutes'], 60)
+                self.assertEqual([p[0] for p in row['history']], [NOW - 3600, NOW])
+            self.assertNotIn('history', data['gateway']['accounts'][0]['windows'][0])
             self.assertAlmostEqual(cards['codex']['windows'][0]['forecast']['rate_per_hour'], .2)
             self.assertAlmostEqual(cards['codex']['windows'][1]['forecast']['rate_per_hour'], .1)
             self.assertEqual(data['gateway']['accounts'][0]['windows'][0]['forecast'],

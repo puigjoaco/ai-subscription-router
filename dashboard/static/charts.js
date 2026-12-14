@@ -683,7 +683,7 @@ function timeline(host, lanes, opts = {}) {
         const ox = X(l.runsOutAt);
         s += `<rect x="${x0}" y="${yc - 2}" width="${Math.max(2, ox - x0).toFixed(1)}" height="4" rx="2" fill="${l.color}"/>`;
         if (rx - ox > 6) s += `<rect x="${(ox + 2).toFixed(1)}" y="${yc - 5}" width="${(rx - ox - 4).toFixed(1)}" height="10" rx="3" fill="url(#tl-dry-${uid})" stroke="var(--amber)" stroke-opacity=".55"/>`;
-      } else s += `<rect x="${x0}" y="${yc - 2}" width="${Math.max(2, rx - x0).toFixed(1)}" height="4" rx="2" fill="${l.color}"${l.muted ? ' fill-opacity=".45"' : ''}/>`;
+      } else if (l.state !== 'unknown') s += `<rect x="${x0}" y="${yc - 2}" width="${Math.max(2, rx - x0).toFixed(1)}" height="4" rx="2" fill="${l.color}"${l.muted ? ' fill-opacity=".45"' : ''}/>`;
       if (reset && !past) s += `<circle cx="${rx.toFixed(1)}" cy="${yc}" r="5.5" fill="var(--text)" stroke="var(--surface)" stroke-width="2.5"><title>${esc(l.title || '')}</title></circle>`;
       else if (past) s += `<path d="M${(rx - 1).toFixed(1)},${yc - 4}l5,4l-5,4" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><title>${esc(l.title || '')}</title></path>`;
       s += `<text class="when ${l.state === 'out' ? 'bad' : ''}" x="${(rx + 10).toFixed(1)}" y="${yc + 3}">${esc(l.resetText || '')}</text>`;

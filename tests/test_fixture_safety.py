@@ -16,10 +16,11 @@ class FixtureSafetyTests(unittest.TestCase):
         self.addCleanup(sys.path.remove, dashboard)
         import server
         with tempfile.TemporaryDirectory() as directory:
-            app = SimpleNamespace(routing_policy=SimpleNamespace(),
+            app = SimpleNamespace(routing_policy=SimpleNamespace(), codex_catalog=SimpleNamespace(),
                                   signin=SimpleNamespace(credential_replace=SimpleNamespace()))
             isolate(app, Path(directory))
             self.assertEqual(app.CLAUDE_USAGE, Path(directory) / 'claude.json')
+            self.assertEqual(app.codex_catalog.ACCESS, Path(directory) / 'dashboard-access.json')
             with patch.object(server, 'CLAUDE_USAGE', app.CLAUDE_USAGE):
                 self.assertEqual(server.watch_accounts(), [])
 

@@ -2,7 +2,7 @@
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),assert=require('node:assert/strict');
 const source=fs.readFileSync(path.join(__dirname,'../scripts/router-preview.mjs'),'utf8');
 const allowed=vm.runInNewContext(source.match(/function dashboardRequestAllowed\(req\) \{[\s\S]*?\n\}/)[0]+'\ndashboardRequestAllowed');
-for(const route of ['/api/claude-warnings/dismiss','/api/accounts/billing','/api/layout','/api/accounts/add/start','/api/accounts/add/callback','/api/accounts/add/cancel','/api/accounts/routing','/api/accounts/usage/refresh','/api/accounts/disconnect','/api/accounts/api-keys/add']){
+for(const route of ['/api/gemini/notify','/api/claude-warnings/dismiss','/api/accounts/billing','/api/layout','/api/accounts/add/start','/api/accounts/add/callback','/api/accounts/add/cancel','/api/accounts/routing','/api/accounts/usage/refresh','/api/accounts/disconnect','/api/accounts/api-keys/add']){
   assert(allowed({method:'POST',url:route}));
   assert(allowed({method:'POST',url:route+'?test=1'}));
   assert(!allowed({method:'POST',url:route+'/extra'}));

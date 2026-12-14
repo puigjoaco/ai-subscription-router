@@ -38,11 +38,36 @@ requiring at least 15 minutes and one percentage point of increase. Idle require
 30 unchanged observed minutes. Measurements older than 15 minutes cannot train
 or produce a forecast. No token-to-allowance conversion or provider call is used.
 
+## Seven-day chart
+
+Open the account's three-dot menu and choose **7-day usage**. The chart opens
+in the existing account dialog. **Models** and **Why this account** use the
+same dialog where available. Closing it returns focus to the account menu.
+
+Each selected `providers[].accounts[].windows[]` also has a `history` array.
+Each entry is `[observed_at, remaining_percent, resets_at]`, in chronological
+order. Times are Unix seconds UTC. A missing reset is null. The gateway and watch
+mirrors omit the array to keep overview responses small.
+
+The chart retains real observations from the past seven days, including the
+first and last reading of a series and the last sample in each half-hour.
+Reset changes and drops in usage keep separate endpoints. Start a new line
+when the reset changes, a reset has elapsed between points, or remaining quota
+increases. An empty interval provides no evidence of a reset or recovery.
+Failed, stale and conflicting observations never extend the chart. Old samples
+can still be visible while the current reading is stale.
+
+## Storage
+
 `operations.AllowanceForecastStore` persists hashed account/window identities and
-timestamp/fraction pairs in the existing private service state directory at
+numeric measurements in the existing private service state directory at
 `/var/lib/personal-codex-router/allowance-samples.json`. It retains at most 256
-series with 256 samples each, expires unseen series after eight days, and rejects
-files over 4 MiB. Writes use a private `0600` sibling file, fsync, atomic replace,
+series with 256 forecast samples and 384 chart points each. Each key includes
+the available account or profile identity. Existing v1 samples seed a chart
+only when the key matches. A newly bound account starts with its own readings,
+even if it reuses the old filename and index. Unseen series expire after
+eight days. The file holds the most recent complete series that fit in 4 MiB.
+Writes use a private `0600` sibling file, fsync, atomic replace,
 and directory fsync. Missing/corrupt state relearns. Failed writes retain samples
 in memory and retry after five minutes. The store has one dashboard writer.
 

@@ -34,6 +34,41 @@ def upstream(*slugs):
 
 
 class OverlayTests(unittest.TestCase):
+    def test_dashboard_bound_to_access_identity_not_just_filename_or_auth_index(self):
+        import sys
+        with patch.object(sys, 'path', [str(ROOT / 'dashboard'), *sys.path]):
+            import account_access
+            import codex_catalog
+        row = dict(type='codex', name='a.json', email='a@example.test', auth_index='idx',
+                   id_token={'chatgpt_account_id': 'a'})
+        visible = dict(account_entry('model-A'), supported_reasoning_levels=[dict(effort='persistent')])
+        models = [visible, dict(account_entry('model-B'), visibility='hidden')]
+        response = dict(status_code=200, header={'ETag': 'tag'}, body={'models': models})
+        with tempfile.TemporaryDirectory() as directory, patch.object(watch, 'AUTH_DIR', Path(directory)), \
+                patch.object(codex_catalog, 'ACCESS', Path(directory) / 'dashboard-access.json'), \
+                patch.object(watch, 'management', side_effect=[{'files': [row]}, response]) as call:
+            account, = watch.fetch_accounts({}, '1')
+            watch.atomic_json(codex_catalog.ACCESS, watch.dashboard_access([account]))
+            self.assertEqual(codex_catalog.ACCESS.stat().st_mode & 0o777, 0o640)
+            projection = json.loads(codex_catalog.ACCESS.read_text())
+            key = account_access.identity(row)
+            self.assertEqual(projection, {key: dict(checked_at=account['checked_at'], current=True,
+                                                    items=[dict(id='model-A', persistent=True)])})
+            target = dict(access_identity=key)
+            codex_catalog.attach_access([target], account['checked_at'] + 900)
+            self.assertTrue(target['model_access']['current'])
+            codex_catalog.attach_access([target], account['checked_at'] + 901)
+            self.assertFalse(target['model_access']['current'])
+            changed = dict(row, id_token={'chatgpt_account_id': 'b'})
+            other = dict(access_identity=account_access.identity(changed))
+            codex_catalog.attach_access([other])
+            self.assertNotIn('model_access', other)
+            call.side_effect = [{'files': [changed]}, {'status_code': 304}]
+            stale, = watch.fetch_accounts({account['key']: account}, '1')
+            self.assertNotIn('If-None-Match', call.call_args.args[1]['header'])
+            self.assertEqual((stale['models'], stale['checked_at']), ([], None))
+            self.assertFalse(watch.dashboard_access([stale])[other['access_identity']]['current'])
+
     def test_merge_cases(self):
         cases = [
             # name, upstream slugs, client slugs, account slug, plans, channels, template, client added
@@ -155,7 +190,7 @@ class PortableUpdateTests(unittest.TestCase):
                 async def snapshot():
                     return {'running': False, 'idle': False, 'models': set()}
                 daemon = Mock(side_effect=snapshot)
-                with patch.object(watch, 'STATE', state), \
+                with patch.object(watch, 'STATE', state), patch.object(watch, 'CATALOG', state), \
                         patch.object(watch, 'request_json', return_value={'version': '0.178.0'}), \
                         patch.object(watch, 'fetch_accounts', return_value=[account]) as fetch, \
                         patch.object(watch, 'refresh_overlay', return_value=(

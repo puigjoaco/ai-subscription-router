@@ -216,7 +216,17 @@ def fetch_accounts(cache, version):
         name = Path(str(file.get('name', ''))).name
         local = read_json(AUTH_DIR / name, {}) if name else {}
         prefix = str(local.get('prefix', '')).strip()
-        entry = {'key': key, 'prefix': prefix, 'label': str(file.get('email') or '').strip() or 'Connected account'}
+        # Match account_access.identity without importing dashboard code into
+        # the root watcher. Reused auth indexes must not inherit a 304 result.
+        token = file.get('id_token')
+        subject = (token.get('chatgpt_account_id') if isinstance(token, dict) else None) or file.get('chatgpt_account_id')
+        fields = [file.get(k) for k in ('name', 'auth_index', 'email')]
+        fields.append(subject if isinstance(subject, str) else None)
+        identity = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+        entry = {'key': key, 'prefix': prefix, 'identity': identity,
+                 'label': str(file.get('email') or '').strip() or 'Connected account'}
+        if previous.get('identity') != identity:
+            previous = {}
         try:
             meta = account_metadata(file)
             auth = meta.get('https://api.openai.com/auth') or {}
@@ -249,7 +259,7 @@ def fetch_accounts(cache, version):
                 raise ValueError('Account access check failed')
             response_headers = response.get('header', {})
             etag = next((value for key, value in response_headers.items()
-                         if key.lower() == 'etag'), previous.get('etag'))
+                         if key.lower() == 'etag'), previous.get('etag') if status == 304 else None)
             if isinstance(etag, list):
                 etag = etag[0] if etag else None
             entry.update(models=models, etag=etag, checked_at=time.time(), failures=0,
@@ -273,6 +283,25 @@ def fetch_accounts(cache, version):
 def visible_models(accounts):
     return {model['slug']: model for account in accounts for model in account.get('models', [])
             if model.get('visibility') == 'list'}
+
+
+def dashboard_access(accounts):
+    """Only advertised slugs and capabilities. Never share the private model cache."""
+    result = {}
+    for account in accounts:
+        items = []
+        for slug, model in sorted(visible_models([account]).items()):
+            if not re.fullmatch(r'[a-zA-Z0-9._/-]{1,120}', slug):
+                continue
+            levels = model.get('supported_reasoning_levels')
+            persistent = isinstance(levels, list) and any(
+                isinstance(level, dict) and level.get('effort') == 'persistent' for level in levels)
+            items.append(dict(id=slug, persistent=persistent))
+        if not account.get('identity'):
+            continue
+        result[account['identity']] = dict(checked_at=account.get('checked_at'), items=items[:200],
+                                      current=account.get('status') == 'current' and len(items) <= 200)
+    return result
 
 
 def router_models(version):
@@ -524,6 +553,10 @@ def update():
     previous = read_json(STATE / 'state.json', {})
     version, latest_codex = access_client_version(installed, previous.get('latest_codex') or {})
     accounts = fetch_accounts(previous.get('accounts', {}), version)
+    try:
+        atomic_json(CATALOG / 'dashboard-access.json', dashboard_access(accounts))
+    except OSError:
+        print('Dashboard model list could not be updated')
     available = visible_models(accounts)
     if not available:
         raise ValueError('No confirmed account models; preserving the catalog')

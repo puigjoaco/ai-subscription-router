@@ -15,6 +15,7 @@ import time
 from fast_mode import normalize_model, write_json
 
 STATE = Path('/var/lib/personal-codex-router/codex-model-catalog.json')
+ACCESS = Path('/var/lib/codex-router-model-catalog/dashboard-access.json')
 CLIENT_VERSION = '0.166.0'
 URL = 'https://chatgpt.com/backend-api/codex/models?client_version=' + CLIENT_VERSION
 # Re-read every 6 hours, once per dashboard start, and whenever the plan changes.
@@ -24,6 +25,31 @@ RETRY_AFTER = 15 * 60
 TIMEOUT = 10
 SLUG_LIMIT = 120
 MODEL_LIMIT = 200
+
+
+def attach_access(accounts, now=None):
+    """The five-minute watcher sees newer model releases than the speed-policy client."""
+    now = time.time() if now is None else now
+    try:
+        indexes = json.loads(ACCESS.read_text())
+    except (OSError, ValueError):
+        return
+    for account in accounts:
+        auth = account.get('access_identity')
+        if not isinstance(indexes, dict) or not auth or account.get('disabled'):
+            continue
+        entry = indexes.get(auth)
+        if not isinstance(entry, dict):
+            continue
+        checked = entry.get('checked_at')
+        items = entry.get('items')
+        if not isinstance(items, list) or type(checked) not in (float, int) or not 0 <= checked <= now:
+            continue
+        account['model_access'] = dict(
+            current=entry.get('current') is True and now - checked <= 900,
+            checked_at=checked, items=[dict(id=m['id'], persistent=m.get('persistent') is True)
+                                       for m in items[:MODEL_LIMIT] if isinstance(m, dict)
+                                       and isinstance(m.get('id'), str) and 0 < len(m['id']) <= SLUG_LIMIT])
 
 
 def stamp(epoch):

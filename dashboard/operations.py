@@ -29,6 +29,8 @@ FORECAST_MAX_SERIES = 256
 FORECAST_MAX_SAMPLES = 256
 FORECAST_MAX_BYTES = 4 * 1024 * 1024
 FORECAST_RETENTION = 8 * 86400
+HISTORY_RETENTION = 7 * 86400
+HISTORY_MAX_POINTS = 384  # 336 half-hours, plus room for reset boundaries.
 
 
 def allowance_forecast(window, checked_at, samples, now):
@@ -112,7 +114,8 @@ class AllowanceForecastStore:
                     or not isinstance(rows, dict) or len(rows) > FORECAST_MAX_SERIES):
                 raise ValueError('Invalid allowance history')
             for key, row in rows.items():
-                if (not isinstance(key, str) or len(key) != 64 or not isinstance(row, dict)
+                if (not re.fullmatch('[0-9a-f]{64}', key) or not isinstance(row, dict)
+                        or row.keys() - {'reset', 'samples', 'latest_at', 'history'}
                         or 'reset' not in row or row['reset'] is not None and (
                             not usage_adapters.number(row['reset']) or row['reset'] < 0)
                         or not isinstance(row.get('samples'), list)
@@ -129,10 +132,39 @@ class AllowanceForecastStore:
                 latest = row.get('latest_at')
                 if not usage_adapters.number(latest) or latest < previous_at:
                     raise ValueError('Invalid allowance observation')
+                if 'history' not in row:  # Original v1 files contain only this reset period.
+                    row['history'] = []
+                    for at, used in row['samples']:
+                        self._remember(row, at, used)
+                history = row['history']
+                if not isinstance(history, list) or len(history) > HISTORY_MAX_POINTS:
+                    raise ValueError('Invalid allowance history')
+                previous = -1
+                for point in history:
+                    if (not isinstance(point, list) or len(point) != 3
+                            or not usage_adapters.number(point[0]) or point[0] < 0 or not previous < point[0] <= latest
+                            or not usage_adapters.number(point[1]) or not 0 <= point[1] <= 100
+                            or point[2] is not None and (
+                                not usage_adapters.number(point[2]) or point[2] <= point[0])):
+                        raise ValueError('Invalid allowance history point')
+                    previous = point[0]
             self.series = rows
         except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             # Forecasts can safely relearn; no account or notification state is lost.
             pass
+
+    @staticmethod
+    def _remember(row, at, used):
+        # Keep actual endpoints, including both sides of a reset or usage drop.
+        history = row['history']
+        remaining = 100 - used * 100
+        point = [at, round(remaining, 10) or remaining, row['reset']]
+        if (len(history) >= 2 and history[-1][0] // 1800 == at // 1800
+                and history[-2][2] == history[-1][2] == point[2]
+                and history[-2][1] >= history[-1][1] >= point[1]):
+            history.pop()
+        history.append(point)
+        del history[:-HISTORY_MAX_POINTS]
 
     @staticmethod
     def identity(account, window):
@@ -145,6 +177,10 @@ class AllowanceForecastStore:
                     window.get('kind'), window.get('slot'), str(window.get('model') or '').casefold(),
                     window.get('seconds'), window.get('label')
                     if not window.get('kind') and not window.get('slot') else None]
+        binding = (account.get('quota_profile') or account.get('access_identity')
+                   or account.get('routing_id') or account.get('email'))
+        if binding:
+            identity.append(binding)
         return hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
 
     def _window(self, account, window, now, record, binding=None):
@@ -154,7 +190,7 @@ class AllowanceForecastStore:
         status = account.get('usage_status', account.get('status')
                              if account.get('provider') == 'claude' else None)
         if (account.get('quota_error') or account.get('error')
-                or status in ('error', 'unavailable', 'expired_token', 'missing_token')):
+                or status in ('error', 'stale', 'unavailable', 'expired_token', 'missing_token')):
             forecast.update(state='stale', reason='source_error')
             return forecast
         if forecast['state'] in ('stale', 'unavailable'):
@@ -170,8 +206,9 @@ class AllowanceForecastStore:
             # Late/contradictory snapshots must not roll a newer series backwards.
             return dict(forecast, state='learning', reason='superseded_observation')
         if row is None or row['reset'] != reset or used < row['samples'][-1][1]:
-            row = dict(reset=reset, samples=[[at, used]], latest_at=at)
+            row = dict(reset=reset, samples=[[at, used]], latest_at=at, history=row['history'] if row else [])
             if record:
+                self._remember(row, at, used)
                 self.series[key] = row
                 self.dirty = True
         elif record:
@@ -181,6 +218,7 @@ class AllowanceForecastStore:
                 row['samples'].append([at, used])
                 row['samples'] = [sample for sample in row['samples']
                                   if sample[0] >= at - FORECAST_HORIZON][-FORECAST_MAX_SAMPLES:]
+                self._remember(row, at, used)
                 self.dirty = True
         return allowance_forecast(window, checked, row['samples'], now)
 
@@ -190,7 +228,16 @@ class AllowanceForecastStore:
         try:
             with os.fdopen(fd, 'w') as stream:
                 os.fchmod(stream.fileno(), 0o600)
-                json.dump(dict(version=1, series=self.series), stream, allow_nan=False, separators=(',', ':'))
+                # At maximum density the per-series caps can exceed the file cap.
+                # Keep complete series, most recently observed first.
+                parts, budget = [], FORECAST_MAX_BYTES - 32
+                for key, row in sorted(self.series.items(), key=lambda pair: -pair[1]['latest_at']):
+                    encoded = json.dumps({key: row}, allow_nan=False, separators=(',', ':'))[1:-1]
+                    budget -= len(encoded) + 1
+                    if budget < 0:
+                        break
+                    parts.append(encoded)
+                stream.write('{"version":1,"series":{' + ','.join(parts) + '}}')
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(name, self.path)
@@ -211,16 +258,23 @@ class AllowanceForecastStore:
         """
         now = time.time() if now is None else now
         with self.lock:
+            for row in self.series.values():
+                if row['history'] and row['history'][0][0] < now - HISTORY_RETENTION:
+                    row['history'] = [p for p in row['history'] if p[0] >= now - HISTORY_RETENTION]
+                    self.dirty = True
             canonical = {(group['id'], account.get('key')): account
                          for group in groups for account in group['accounts']}
 
-            def annotate(account, *, record, binding=None):
+            def annotate(account, *, record, binding=None, chart=False):
                 for window in account.get('windows', []):
                     window['forecast'] = self._window(account, window, now, record, binding)
+                    if chart:
+                        row = self.series.get(self.identity(account, window))
+                        window['history'] = [p.copy() for p in row['history'] if p[0] <= now] if row else []
 
             for group in groups:
                 for account in group['accounts']:
-                    annotate(account, record=True)
+                    annotate(account, record=True, chart=True)
             for account in watched:
                 binding = canonical.get((account.get('provider'), account.get('key')))
                 annotate(account, record=binding is None, binding=binding)
@@ -704,7 +758,7 @@ class NoticeStore:
                 elif key.startswith('usage:'):
                     if usage['status'] == 'healthy':
                         row['active'] = False
-                elif not key.startswith(('signin:', 'claude:')):
+                elif not key.startswith(('signin:', 'claude:', 'gemini:')):
                     row['active'] = key in wanted
             for key, values in wanted.items():
                 row = self.rows.get(key)
@@ -730,6 +784,65 @@ class NoticeStore:
                 except OSError:
                     self.rows = before
                     self.error = True
+
+    def gemini(self, read_group, *, change=None, now=None):
+        """Watch the two Gemini limits together, including while the panel is closed."""
+        with self.lock:
+            if self.error:
+                if change is None:
+                    return
+                raise OSError('Notification store unavailable')
+            now = time.time() if now is None else now
+            group = read_group()
+            account = group['accounts'][0] if group else {}
+            profile = account.get('quota_profile')
+            measured = usage_adapters.epoch(account.get('usage_checked_at'))
+            groups = sorted({w['slot'].split(':')[0] for w in account.get('windows', [])})
+            selected = next((name for name in groups if name.casefold() in ('gemini', 'gemini models')), None)
+            limits = [w for w in account.get('windows', []) if w['slot'].split(':')[0] == selected]
+            fresh = (profile and account.get('usage_status') == 'ok'
+                     and measured is not None and 0 <= now - measured <= 1500
+                     and len(limits) == 2 and {w['kind'] for w in limits} == {'five_hour', 'seven_day'}
+                     and all(w.get('resets_at') is None or w['resets_at'] > now for w in limits))
+            left = min(w['remaining'] for w in limits) if fresh else None
+            before = copy.deepcopy(self.rows)
+            if change and (not profile or change['profile'] != profile or
+                           change['enabled'] and (left != 0 or change['measured'] != account['usage_checked_at'])):
+                raise ValueError('Refresh this reading')
+            for key in ('gemini:low', 'gemini:back'):
+                row = self.rows.get(key)
+                if row and (account.get('error') == 'not_signed_in' or profile and row.get('profile') != profile):
+                    self.rows.pop(key)
+                elif row:
+                    row['hidden'] = not fresh
+
+            def notice(kind, message, active):
+                return dict(id=os.urandom(12).hex(), kind=kind, email='Gemini', profile=profile,
+                            message=message, created_at=now, dismissed=False, active=active, hidden=False)
+
+            waiting = self.rows.get('gemini:back')
+            if change and not change['enabled']:
+                self.rows.pop('gemini:back', None)
+            elif change and (not waiting or waiting['active']):
+                self.rows['gemini:back'] = dict(notice('gemini_available', 'Both limits have quota again.', False),
+                                                measured=measured)
+            elif waiting and fresh:
+                if waiting['active']:
+                    if left == 0 or now - waiting['created_at'] > 1800:
+                        self.rows.pop('gemini:back')
+                elif left > 0 and measured > waiting['measured']:
+                    waiting.update(active=True, created_at=now)
+            if fresh:
+                if left >= 10:
+                    self.rows.pop('gemini:low', None)
+                elif 'gemini:low' not in self.rows:
+                    self.rows['gemini:low'] = notice('gemini_low', 'Less than 10% left on a Gemini limit.', True)
+            if self.rows != before:
+                try:
+                    self.save()
+                except OSError:
+                    self.rows = before
+                    raise
 
     def claude_view(self, gateway, watched=(), now=None):
         with self.lock:
@@ -814,7 +927,10 @@ class NoticeStore:
     def view(self):
         # Honor saved dismissals from older dashboards for desktop delivery.
         with self.lock:
-            return {'available': not self.error, 'items': [
+            pending = self.rows.get('gemini:back')
+            return {'available': not self.error,
+                    'gemini_waiting': pending.get('profile') if pending and not pending['active'] else None,
+                    'items': [
                 {k: r[k] for k in ('id', 'email', 'kind', 'message', 'created_at', 'urgency', 'accounts', 'action') if k in r}
                 for r in claude_warnings.coalesce_history(self.rows).values()
                 if r.get('active') and not r.get('dismissed') and not r.get('hidden')]}

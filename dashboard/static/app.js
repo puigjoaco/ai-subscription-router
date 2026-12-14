@@ -37,9 +37,14 @@ async function openAccountPage(event) {
   } catch (_) {if(!popup.closed)popup.location.replace(url);}
 }
 accountEvents.addEventListener('click',openAccountPage,true);
-function reasoningCell(value) {
+function reasoningCell(value, row) {
   if (typeof value !== 'string' || !value.trim()) return '<span class="mono" title="Reasoning effort was not recorded" aria-label="Reasoning effort not recorded">—</span>';
   const effort = value.trim();
+  if(effort==='disabled' && row?.provider==='codex' && row.auth_index) {
+    const a=current?.gateway?.accounts?.find(x=>x.id===row.auth_index);
+    if(currentModels(a)?.some(m=>m.id===row.model && m.persistent))
+      return '<span class="mono" title="Recorded: disabled. Codex also sends this for Persistent. The original setting is unknown.">Persistent?</span>';
+  }
   const label = effort === 'xhigh' ? 'Extra high' : effort.charAt(0).toUpperCase() + effort.slice(1);
   return `<span class="mono" title="Reasoning effort: ${esc(effort)}">${esc(label)}</span>`;
 }
@@ -216,7 +221,7 @@ function actionAccount(provider, key, authIndex) {
   return matches.length===1 ? matches[0] : null;
 }
 function cardMenuButton(provider, a, name, attrs='') {
-  if(!accountActions() || !a?.key)return '';
+  if(!a?.key || !accountActions() && !quotaMenu(provider,a))return '';
   const authIndex=isKeyAccount(a) ? a.auth_index : undefined;
   const open=cardMenu?.provider===provider && cardMenu.key===a.key && cardMenu.authIndex===authIndex;
   return `<button type="button" class="card-menu" id="${esc(menuId(provider,a.key,authIndex))}" data-menu-provider="${esc(provider)}" data-menu-key="${esc(a.key)}"${authIndex ? ` data-menu-auth-index="${esc(authIndex)}"` : ''} aria-label="Account actions · ${esc(name)}" aria-haspopup="menu" aria-controls="card-menu" aria-expanded="${open}"${attrs ? ' '+attrs : ''}>${icon('more')}</button>`;
@@ -565,6 +570,120 @@ function duration(seconds) {
   const hours = Math.floor(minutes/60), days = Math.floor(hours/24);
   return days ? `${days}d ${hours%24}h` : hours ? `${hours}h ${minutes%60}m` : `${minutes}m`;
 }
+const modelGroup = w => String(w?.slot || '').split(':')[0];
+const quotaNumber = n => n > 0 && n < 1 ? '<1' : number(Math.round(n));
+const quotaShare = n => n > 0 && n < 1 ? '<1%' : percent(n);
+const usedShare = n => n > 99 && n < 100 ? '>99%' : percent(n);
+const isGemini = w => /^gemini( models)?$/i.test(modelGroup(w));
+
+function quotaHistory(windows, now=Date.now()/1000) {
+  const start=now-604800;
+  const charts=windows.map(w=>{
+    const samples=(w.history || []).filter(([t,r])=>Number.isFinite(t) && t>=start && t<=now && Number.isFinite(r) && r>=0 && r<=100);
+    if(!samples.length)return '';
+    let path='',last=null,dots='';
+    for(const [t,r,reset] of samples) {
+      const gap=!last || reset!==last.reset || r>last.r || last.reset && last.reset<=t || t-last.t>5400;
+      const x=(3+294*(t-start)/604800).toFixed(1), y=(57-r*.54).toFixed(1);
+      path+=`${gap?'M':'L'}${x} ${y}`;
+      if(gap || t===samples.at(-1)[0])dots+=`<circle cx="${x}" cy="${y}" r="2"/>`;
+      last={t,r,reset};
+    }
+    const title=`${w.label || 'Allowance'} · ${quotaShare(last.r)} left · ${dateTime(last.t*1000)}`;
+    return `<figure class="quota-history"><figcaption>${esc(w.label || 'Allowance')}<b>${esc(quotaShare(last.r))} left · ${esc(relative(last.t*1000))}</b></figcaption>
+      <svg viewBox="0 0 300 60" role="img" aria-label="${esc(title)}"><title>${esc(title)}</title><path class="quota-guides" d="M3 3H297M3 30H297M3 57H297"/><path d="${path}"/>${dots}</svg>
+      <div><span>7 days ago</span><span>Now</span></div></figure>`;
+  }).join('');
+  return charts || 'Waiting for the first quota reading.';
+}
+function currentModels(a) {
+  const catalog=a?.model_access, age=Date.now()/1000-catalog?.checked_at;
+  return !failed && catalog?.current && age>=0 && age<=900 ? catalog.items : null;
+}
+function modelList(provider,a) {
+  const codex=provider==='codex', items=codex ? currentModels(a) : a.models?.items;
+  if(!items)return codex ? 'Account catalog unconfirmed. Waiting for the next check.' : 'Gateway model list unavailable.';
+  const note=codex ? 'Account catalog · '+relative(a.model_access.checked_at*1000) : 'Gateway registry · access unconfirmed';
+  const missing=new Set();
+  if(codex)for(const other of current?.gateway?.accounts || [])for(const m of currentModels(other) || [])
+    if(!items.some(x=>x.id===m.id))missing.add(m.id);
+  return `<p>${esc(note)}</p><ul>${items.map(m=>`<li>${esc(m.id)}${m.persistent ? '<b>Persistent</b>' : ''}</li>`).join('')}</ul>`+
+    (missing.size ? `<p>Only listed on other accounts · ${esc([...missing].join(', '))}</p>` : '');
+}
+function accountReason(provider,a,g) {
+  const p=provider==='claude' ? g.claude_preference : g.preference, r=g.routing;
+  const age=Date.now()-Date.parse(g.checked_at);
+  const unconfirmed=failed || !g.online || !(age>=-30000 && age<=180000);
+  const policy={'earliest-weekly-reset':'Earliest reset','highest-remaining-quota':'Higher remaining quota',
+    'round-robin':'Round-robin','preferred-account':'Manually selected'}[p?.policy];
+  const status=unconfirmed ? 'Routing unconfirmed' : a.routing_draining ? 'Finishing existing chats' :
+    a.disabled || a.routing_enabled===false ? 'Routing off' : routingState({preference:p}) ||
+    (p?.status!=='active' ? 'Priority unconfirmed' : !p.preferred_email ? 'No preferred account' :
+      p.preferred_email===a.email ? 'Preferred for new chats' : 'New chats prefer '+shortName(p.preferred_email));
+  const lines=[status];
+  if(!unconfirmed && p?.status==='active' && p.drift==null && p.preferred_email && !a.disabled && a.routing_enabled!==false && !a.routing_draining)
+    lines[0]='Policy choice for new chats · '+shortName(p.preferred_email);
+  if(!unconfirmed && p)lines.push([policy,p.reason,p.checked_at && relative(p.checked_at)].filter(Boolean).join(' · '));
+  const checked=a.usage_checked_at || a.quota_checked_at || a.checked_at;
+  if(checked)lines.push('Quota · '+relative(checked));
+  if(!unconfirmed && r?.['session-affinity']===true)
+    lines.push('Existing chats can stay on their original account'+(r['session-affinity-ttl'] ? ' · idle timeout '+String(r['session-affinity-ttl']).replace(/h0m0s$/,'h') : '')+'.');
+  const rr=current?.usage?.retry_recovery, s=rr?.sessions?.[provider];
+  if(s && (s.reused || s.new_binding))lines.push(`${providerName(provider)} across all accounts · ${number(s.reused)} reused, ${number(s.new_binding)} new sessions${rr.sessions_since ? ' since '+dateTime(rr.sessions_since) : ''}${rr.partial?' · partial':''}`);
+  return lines.filter(Boolean).map(text=>`<p>${esc(text)}</p>`).join('');
+}
+
+// Open one detail in the existing dialog. Cards keep their size, even on split boards.
+const quotaTitles={why:'Why this account',models:'Models',history:'7-day usage'};
+function quotaMenu(provider,a) {
+  if(isKeyAccount(a) || !a.watch_only && !['claude','codex'].includes(provider))return '';
+  const options=[];
+  if(!a.watch_only)options.push('why');
+  if(provider==='codex' || a.models?.items?.length)options.push('models');
+  if(a.windows?.length)options.push('history');
+  return options.map(key=>`<button type="button" role="menuitem" data-menu-quota="${key}" aria-haspopup="dialog">${quotaTitles[key]}</button>`).join('');
+}
+const quotaBinding=a=>a.quota_profile || a.access_identity || a.routing_id || a.auth_index || a.email;
+function quotaContent(f,a) {
+  if(f.detail==='why')return accountReason(f.provider,a,current.gateway);
+  if(f.detail==='models')return modelList(f.provider,a);
+  return quotaHistory(a.watch_only ? watchWindows(f.provider,a) : a.windows || []);
+}
+function updateQuotaDialog(f) {
+  const a=actionAccount(f.provider,f.key);
+  if(!a || quotaBinding(a)!==f.binding){closeAccountDialog();return;}
+  const panel=$('account-dialog').querySelector('.quota-details');
+  if(panel)panel.innerHTML=quotaContent(f,a);
+}
+
+let notifyPending=false;
+function geminiAlert(a,u) {
+  const profile=a.quota_profile, waiting=profile && current?.notifications?.gemini_waiting===profile;
+  if(!profile || current?.read_only || !current?.notifications?.available ||
+      !waiting && !(u?.out && !u.stale && !u.pending && isGemini(u.w) && new Set(u.primary.map(w=>w.kind)).size===2))return '';
+  return `<div class="account-route"><span class="route-toggle">
+    <label for="gemini-notify">Notify when available</label>
+    <input type="checkbox" role="switch" id="gemini-notify" data-notify="${esc(profile)}" ${waiting?'checked':''} ${failed || notifyPending?'disabled':''} ${notifyPending?'aria-busy="true"':''} title="One desktop alert when both Gemini limits have quota">
+  </span></div>`;
+}
+accountEvents.addEventListener('change',async event=>{
+  const input=event.target.closest?.('[data-notify]');
+  if(!input || input.disabled || notifyPending || failed || current.read_only)return;
+  const profile=input.dataset.notify, enabled=input.checked;
+  const a=actionAccount('antigravity','antigravity');
+  if(!a || a.quota_profile!==profile)return;
+  notifyPending=true;input.disabled=true;input.setAttribute('aria-busy','true');
+  try {
+    await request('/api/gemini/notify',{method:'POST',body:JSON.stringify({profile,enabled,measured:a.usage_checked_at || ''})});
+  } catch (_) {
+    const message='Gemini alert not confirmed. Check the latest reading.';
+    if(window.RouterBoards?.toast && !window.RouterBoards.customizing)window.RouterBoards.toast(message);
+    else $('account-announce').textContent=message;
+  }
+  finally {await load(true,true);notifyPending=false;}
+  render();$(input.id)?.focus({preventScroll:true});
+});
+
 function countdown(epoch) {
   if (!epoch) return 'Not reported';
   const seconds = Math.ceil(epoch - Date.now()/1000);
@@ -583,14 +702,14 @@ function pace(w, remaining) {
     text: n < 5 ? 'On pace' : `${n}% ${over ? 'over' : 'under'} pace`,
     warn: over && n >= 15,
     under: remaining > time,
-    title: `${Math.round(time)}% of ${period} left · ${Math.round(remaining)}% of the allowance left`
+    title: `${Math.round(time)}% of ${period} left · ${quotaNumber(remaining)}% of the allowance left`
   };
 }
 function paceBar(p) { return p ? `<i class="pace-bar${p.under ? '' : ' pace-behind'}" style="width:${p.time.toFixed(2)}%" aria-hidden="true"></i>` : ''; }
 // The bar's spoken value: what is left, the forecast phrase, then pace.
 function paceValueText(p, remaining, f=null) {
   const parts=[f?.long && f.long.charAt(0).toLowerCase()+f.long.slice(1),p && `${Math.round(p.time)}% of ${p.period} left`].filter(Boolean);
-  return parts.length ? ` aria-valuetext="${Math.round(remaining)}% remaining, ${esc(parts.join(', '))}"` : '';
+  return parts.length ? ` aria-valuetext="${esc(quotaNumber(remaining))}% remaining, ${esc(parts.join(', '))}"` : '';
 }
 // Allowance forecast (docs/allowance-forecast.md): one short phrase in the slot pace text used to take, only from a fresh
 // reading (the caller's shown flag; never while the connection is lost). A run-out is amber, red within 30 minutes; one
@@ -653,9 +772,11 @@ function limitRow(label, w, claude=false, paced=false, freshUntil=null, muted=fa
   const measured=w?.measured_at, now=Date.now();
   const lastKnown=w?.kind==='weekly_model' && now-Date.parse(measured)>900000 &&
     !(quotaWindowFresh(w,measured,now) && deferredFresh({fresh_until:freshUntil},Date.parse(measured),now));
-  const p=paced && !lastKnown && !muted && !paused ? windowPace(w,left) : null, f=forecast(w,left,paced && !lastKnown && !muted);
+  const blocked=paced && !failed && isGemini(w) && left===0 && w.resets_at>now/1000;
+  const p=paced && !blocked && !lastKnown && !muted && !paused ? windowPace(w,left) : null;
+  const f=blocked ? {tone:'out',long:resetsIn(w.resets_at),short:'In '+duration(w.resets_at-now/1000)} : forecast(w,left,paced && !lastKnown && !muted);
   const title=[w?.resets_at?'Resets '+dateTime(w.resets_at*1000):'',measured?'As of '+dateTime(measured):'',f?.title,p?.title].filter(Boolean).join(' · ');
-  return `<div class="limit-row${muted ? ' muted' : ''}"${title ? ` title="${esc(title)}"` : ''}><div class="secondary-quota"><span>${esc(label)}${lastKnown?' · last known':''}</span>${forecastHtml(f)}<span${claude && left!=null && left<10 && !muted?' class="low"':''}>${left == null ? '—' : esc(percent(left)) + ' remaining'}</span></div><div class="limit-track${left == null ? ' empty' : ''}${p ? ' has-pace' : ''}" aria-hidden="true"><span style="width:${Math.min(100, left ?? 0)}%"></span>${paceBar(p)}</div></div>`;
+  return `<div class="limit-row${muted ? ' muted' : ''}"${title ? ` title="${esc(title)}"` : ''}><div class="secondary-quota"><span>${esc(label)}${lastKnown?' · last known':''}</span>${forecastHtml(f)}<span${claude && left!=null && left<10 && !muted?' class="low"':''}>${left == null ? '—' : esc(quotaShare(left)) + ' remaining'}</span></div><div class="limit-track${left == null ? ' empty' : ''}${p ? ' has-pace' : ''}" aria-hidden="true"><span style="width:${Math.min(100, left ?? 0)}%"></span>${paceBar(p)}</div></div>`;
 }
 function relative(value) {
   if (!value) return 'Waiting for first refresh';
@@ -1092,9 +1213,9 @@ function renderWatchContent(data) {
     return `<article data-provider="claude" data-account-key="${esc(a.key || a.id)}" class="account-card claude-card${state.out?' is-out':''}${claudeRoutingState(a) === false && !gatewayLoading(data) ? ' is-off' : ''}">
       <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${subscriptionHtml(a)}${cardMenuButton('claude',a,name)}</div>
       <div class="account-body"><div class="account-hero"><div class="quota-label" title="${esc((a.usage_source==='headers'?'Headers · ':'')+'As of '+dateTime(a.usage_checked_at || a.checked_at || a.quota_checked_at))}">${esc(w?.label || 'Subscription allowance')}${stale ? ' · last known' : ''}</div>
-      <div class="quota-value">${remaining == null ? '—' : esc(number(Math.round(remaining)))}${remaining==null?'':'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
-      <div class="quota-track${p ? ' has-pace' : ''}" role="progressbar" aria-label="${esc(label)} · ${esc(name)} ${esc(w?.label || '')} allowance remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null?'':`aria-valuenow="${Math.round(remaining)}"`}${paceValueText(p, remaining, f)}${heroTitle(f,p)}><span style="width:${Math.min(100,remaining ?? 0)}%"></span>${paceBar(p)}</div>
-      <div class="quota-used"${heroTitle(f,p)}>${forecastHtml(f)}<span class="used-figure${remaining!=null && remaining<10?' low':''}">${w?.used == null ? 'Waiting for usage data' : esc(percent(w.used))+' used'}</span>${footReset(w)}</div></div>
+      <div class="quota-value">${remaining == null ? '—' : esc(quotaNumber(remaining))}${remaining==null?'':'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
+      <div class="quota-track${p ? ' has-pace' : ''}" role="progressbar" aria-label="${esc(label)} · ${esc(name)} ${esc(w?.label || '')} allowance remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null?'':`aria-valuenow="${remaining}"`}${paceValueText(p, remaining, f)}${heroTitle(f,p)}><span style="width:${Math.min(100,remaining ?? 0)}%"></span>${paceBar(p)}</div>
+      <div class="quota-used"${heroTitle(f,p)}>${forecastHtml(f)}<span class="used-figure${remaining!=null && remaining<10?' low':''}">${w?.used == null ? 'Waiting for usage data' : esc(usedShare(w.used))+' used'}</span>${footReset(w)}</div></div>
       <div class="account-side"><div class="limit-rows">${limits.join('')}</div>${cooldownRecoveryHtml(a)}${resets}
       <div class="account-bottom"><div class="account-dates"><div class="reset-block allowance-reset"><span>Allowance resets</span><strong class="countdown" data-reset="${w?.resets_at || ''}" title="${w?.resets_at?esc(dateTime(w.resets_at*1000)):''}">${countdown(w?.resets_at)}</strong></div>${renewalHtml(a,true)}${extraUsageHtml(a)}</div>${statePill(shownState,shownState!==state.text && shownState==='Unavailable' ? 'warn' : state.tone,[state.title || state.text,extra.note,note].filter(Boolean).join(' · '),usageRefreshButton('claude',a,name),'claude-'+a.id)}</div>
       ${usageRefreshNote('claude',a)}
@@ -2108,7 +2229,7 @@ accountEvents.addEventListener('click',event=>{
 function codexForecast(a, w) {
   const windows=providerData().find(p=>p.id==='codex')?.accounts.find(x=>x.key===a.key)?.windows;
   const match=Array.isArray(windows) ? windows.find(x=>w.slot ? x.slot===w.slot : x.label===w.label && x.seconds===w.seconds) : null;
-  return match && Object.hasOwn(match,'forecast') ? {...w,forecast:match.forecast} : w;
+  return match ? {...w,forecast:match.forecast ?? w.forecast,history:match.history} : w;
 }
 function renderAccounts(gateway) {
   if(reorderHold() || speedHold())return;
@@ -2146,7 +2267,6 @@ function renderAccountsContent(gateway) {
   $('pool-availability').className = `status-item ${poolState==='available'?'ok':poolState==='unavailable'?'down':'warn'}`;
   $('pool-availability').textContent = note;
   $('pool-availability').title = 'Latest account snapshot. Model-specific cooldowns may affect fewer routes. Brief provider errors can occur between refreshes.';
-  const preference = gateway.preference;
   renderRouting(gateway);
   renderRouting(gateway,'claude');
   $('account-count').textContent = `${accounts.filter(a=>a.active).length+keys.filter(a=>a.active!==false && !a.disabled).length} / ${accounts.length+keys.length}`;
@@ -2172,7 +2292,6 @@ function renderAccountsContent(gateway) {
     const codexOut = !!a.credit_spending?.paused || [w,...other].some(x=>[18000,604800].includes(x?.seconds) && left(x)===0);
     const heroQuiet = off || stale || (codexOut && left(w) !== 0);
     const p = !heroQuiet && !a.credit_spending?.paused && [18000,604800].includes(w?.seconds) ? pace(w, remaining) : null, f = forecast(w, remaining, !heroQuiet);
-    const preferred = preference?.status === 'active' && preference.preferred_email === a.email;
     const billing = BillingDates.describe(a.billing,new Date(),a.plan_type);
     const r = a.resets || {}, credits = r.credits || [];
     const until = a.availability?.retry_at && !failed && gateway.online && ['quota_exhausted','rate_limited','provider_unavailable'].includes(a.availability.state);
@@ -2190,9 +2309,9 @@ function renderAccountsContent(gateway) {
     return `<article data-provider="codex" data-account-key="${esc(a.key || a.id)}" class="account-card codex-card${off?' is-off':''}${codexOut?' is-out':''}" data-cardid="${esc(a.id)}" data-access-focus="${esc(a.id+':card')}" tabindex="-1">
       <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(accountName(a))}">${esc(shortName(accountName(a)))}</span></div></div>${planBadge(a.plan,{href:'https://chatgpt.com/#settings/Billing',label:`${a.plan} · Billing`,title:`Open ChatGPT billing · ${billingCheck}`,attrs:`data-access-focus="${esc(a.id+':plan')}"`,browser:accountBrowserAttrs('codex',a)})}${cardMenuButton('codex',a,accountName(a),`data-access-focus="${esc(a.id+':menu')}"`)}</div>
       <div class="account-body">${session?signinPanel(a,view,gateway):`<div class="account-hero"><div class="quota-label" title="${esc((a.usage_source==='headers'?'Headers · ':'')+'As of '+dateTime(a.usage_checked_at || a.checked_at || a.quota_checked_at))}">${esc(w?.label || 'Subscription')} allowance${stale && remaining!=null ? ' · last known' : ''}</div>
-      <div class="quota-value">${remaining == null ? '—' : esc(number(remaining))}${remaining==null?'':'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
+      <div class="quota-value">${remaining == null ? '—' : esc(remaining>0 && remaining<1 ? '<1' : number(remaining))}${remaining==null?'':'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
       <div class="quota-track${p ? ' has-pace' : ''}" role="progressbar" aria-label="Codex · ${esc(accountName(a))} ${esc(w?.label || '')} allowance remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null?'':`aria-valuenow="${remaining}"`}${paceValueText(p, remaining, f)}${heroTitle(f,p)}><span style="width:${remaining ?? 0}%"></span>${paceBar(p)}</div>
-      <div class="quota-used"${heroTitle(f,p)}>${forecastHtml(f)}<span class="used-figure">${w?.used == null ? a.disabled?'Not available while disabled':'Waiting for quota data' : esc(percent(w.used))+' used'}</span>${footReset(w)}</div></div>`}
+      <div class="quota-used"${heroTitle(f,p)}>${forecastHtml(f)}<span class="used-figure">${w?.used == null ? a.disabled?'Not available while disabled':'Waiting for quota data' : esc(usedShare(w.used))+' used'}</span>${footReset(w)}</div></div>`}
       <div class="account-side">${session?'':`${other.length?`<div class="limit-rows">${other.map(o=>limitRow(o.label==='5-hour'?'5-hour limit':o.label,o,false,!off && !stale,a.fresh_until,codexOut && left(o)!==0,!!a.credit_spending?.paused)).join('')}</div>`:''}
       ${a.quota_error&&!strip?`<div class="quota-warning">${esc(a.quota_error)}</div>`:''}`}
       ${!session&&outcome?.kind==='signed_in'?`<div class="access-result" role="status">${icon('check')}Signed in just now</div>`:''}
@@ -2288,8 +2407,8 @@ function requestTime(value, dated, seconds=false) {
 // Why a request failed (failure.kind, docs/failure-reasons.md): the short name the reason picks and the Result column use,
 // and the hover's longer one. Other and Unknown read "Failed" in a row; a kind this page doesn't know counts as Other. A
 // cancellation is not a fault, so it isn't red.
-const failureKinds = ['rate_limit','capacity','auth','server_error','timeout','cancelled','other','unknown'];
-const failureText = {rate_limit:['Rate limited','Rate limited'],capacity:['At capacity','Model at capacity'],
+const failureKinds = ['rate_limit','capacity','auth','server_error','dns','timeout','cancelled','other','unknown'];
+const failureText = {dns:['DNS error','DNS lookup failed'],rate_limit:['Rate limited','Rate limited'],capacity:['At capacity','Model at capacity'],
   auth:['Sign-in issue','Sign-in or access problem'],server_error:['Server error','Server error'],timeout:['Timed out','Timed out'],
   cancelled:['Cancelled','Client cancelled or disconnected'],other:['Other','Other failure'],unknown:['Unknown','Reason unavailable']};
 const failureKind = f => !f || f.kind==null ? 'unknown' : Object.hasOwn(failureText,f.kind) ? f.kind : 'other';
@@ -2303,7 +2422,7 @@ function outcomeCell(r) {
 }
 // fresh: a row "Show new requests" brought in, highlighted for a moment (style.css).
 function requestRow(r, dated, focusable=false, seconds=false, fresh=false) {
-  const reasoning=reasoningCell(r.reasoning_effort), mode=modeCell(r), unset=html=>html.endsWith('>—</span>');
+  const reasoning=reasoningCell(r.reasoning_effort,r), mode=modeCell(r), unset=html=>html.endsWith('>—</span>');
   const cache=`<span class="mono" title="${esc(`Read ${number(r.cache_read_tokens)} · Write ${number(r.cache_creation_tokens)}`)}">${compact(r.cache_read_tokens)} · ${compact(r.cache_creation_tokens)}</span>`;
   const cells=[
     ['c-account',providerChip(r.provider || 'codex',r.auth_index,r.email,r.key)],
@@ -2370,6 +2489,11 @@ function healthItems(data) {
   // T3 has its own light beside the Codex server, only where a T3 runtime exists.
   if(h.t3 && typeof h.t3==='object')items.push({name:'T3 Code server',status:local(h.t3.status || 'unknown'),
     title:'The local T3 Code server process and listening port. Model requests are checked separately.'});
+  const dns=data.usage?.retry_recovery?.dns_incident;
+  if(dns?.pending?.length)items.push({name:'Network',status:'warning',word:'DNS error',when:healthAgo(dns.last_failure_at),
+    detail:[dnsMessage(dns),'Since '+dateTime(dns.since),...dns.providers.map(p=>
+      providerName(p)+' · '+(dns.last_success_at[p] ? 'last HTTP 200 '+dateTime(dns.last_success_at[p]) : 'no recent HTTP 200'))].join(' · '),
+    title:'Latest DNS failures across providers'});
   const u=h.usage_collection;
   if(u && typeof u==='object')items.push({name:'Usage collection',status:local(u.status || 'unknown'),when:healthAgo(u.last_success_at),
     detail:u.status!=='healthy' && Array.isArray(u.issues) ? u.issues[0] || '' : '',title:`Records requests for the Usage tab. Last successful run: ${dateTime(u.last_success_at)}`});
@@ -2456,8 +2580,11 @@ function genericUsage(a, now=Date.now()) {
   if(!windows.length)return null;
   const [w,...others]=windows, label=/^(daily|weekly|monthly)$/i.test(w.label || '') ? w.label+' credits' : w.label || 'Usage';
   const checked=Date.parse(a.usage_checked_at), updated=Number.isFinite(checked) ? relative(checked) : '';
-  const stale=!Number.isFinite(checked) || now-checked>15*60*1000 && !deferredFresh(a,checked,now) || a.usage_status==='error';
-  return {w,others,label,credits:/credit/i.test(label),stale,
+  const stale=!Number.isFinite(checked) || checked>now || now-checked>15*60*1000 && !deferredFresh(a,checked,now) || a.usage_status==='error';
+  const primary=windows.filter(x=>modelGroup(x)===modelGroup(w));
+  const pending=a.watch_only && (primary.some(x=>x.remaining==null) || isGemini(w) && primary.length!==2);
+  const out=a.watch_only && primary.some(x=>x.remaining===0);
+  return {w,others,label,credits:/credit/i.test(label),stale,primary,pending,out,
     freshness:stale ? 'Stale'+(updated ? ' · '+updated.charAt(0).toLowerCase()+updated.slice(1) : '') : updated};
 }
 function endpointHost(value) {
@@ -2467,18 +2594,18 @@ function endpointHost(value) {
 // Providers without allowance data: today's requests are the headline. With usage windows, "% remaining" leads instead.
 // API-key accounts use the same card; they never sign in, and show their endpoint instead. A provider that reports no
 // renewal date gets a Renews spot the user fills in (success today is in the section header), and no plan a badge they set.
-// Antigravity reads limits per model group: the first group's weekly allowance leads, as on other cards, then its
-// five-hour window. Other groups show when the card's widget turns them on from the card menu (saved board layout).
-const modelGroup = w => String(w?.slot || '').split(':')[0];
+// Antigravity reads limits per model group. Keep Gemini first regardless of CLI order.
+// Other groups show when the card's widget turns them on from the card menu (saved board layout).
 function cardWidget(provider, key) {
   const boards=layoutNow()?.boards, active=typeof window!=='undefined' && window.RouterBoards?.active;
   const ws=(boards?.find(b=>b.id===active) || boards?.[0])?.widgets || [];
   return ws.find(w=>w.type==='account-card' && w.options?.provider===provider && w.options.account===key) || ws.find(w=>w.type==='accounts' && w.options?.provider===provider);
 }
 function watchWindows(provider, a) {
-  const ws=Array.isArray(a.windows) ? a.windows : [], first=modelGroup(ws[0]), all=!!cardWidget(provider,a.key)?.options.allLimits;
+  const ws=Array.isArray(a.windows) ? a.windows : [], all=!!cardWidget(provider,a.key)?.options.allLimits;
+  const groups=[...new Set(ws.map(modelGroup))].sort(), first=groups.find(name=>/^gemini( models)?$/i.test(name)) || groups[0];
   const rank=w=>modelGroup(w)!==first ? 2 : w.kind==='seven_day' ? 0 : 1;
-  return ws.filter(w=>all || modelGroup(w)===first).sort((x,y)=>rank(x)-rank(y));
+  return ws.filter(w=>all || modelGroup(w)===first).sort((x,y)=>rank(x)-rank(y) || String(x.slot).localeCompare(String(y.slot)));
 }
 async function toggleModelLimits(provider, key) {
   const w=cardWidget(provider,key);if(!w)return;
@@ -2498,28 +2625,29 @@ function genericCard(p, a, gateway) {
   const label=watch ? issue : availabilityLabel(a,gateway), state=(key && label==='Sign in required' ? 'Key not accepted' : label)+(until ? ` · until ${dateTime(a.availability.retry_at*1000)}` : '');
   const success=t.success_rate==null ? null : percent(t.success_rate*100), ready=state==='Ready to route';
   // A ready account with usage shows its freshness in the state spot, as Claude cards do; other states keep priority.
-  const shown=watch ? issue || u?.freshness || 'Waiting for usage data' : ready ? u?.stale ? u.freshness : 'Ready' : state;
-  const tone=watch ? !issue && u && !u.stale ? 'ok' : 'warn' : u && ready ? u.stale ? 'warn' : 'ok' : availabilityTone(a,label);
+  const shown=watch ? issue || (u?.stale ? u.freshness : u?.pending ? 'Waiting for usage data' : u?.out ? 'Limit reached' : u?.freshness) || 'Waiting for usage data' : ready ? u?.stale ? u.freshness : 'Ready' : state;
+  const tone=watch ? !issue && u && !u.stale && !u.pending && !u.out ? 'ok' : 'warn' : u && ready ? u.stale ? 'warn' : 'ok' : availabilityTone(a,label);
   const remaining=u?.w.remaining;
   // Pace as on Codex and Claude: five-hour and weekly windows of a fresh reading on an account in use.
-  const paced=!!u && !u.stale && !a.disabled && !rejected && !failed && gateway.online!==false, pacing=paced ? windowPace(u.w,remaining) : null;
-  const f=u ? forecast(u.w,remaining,paced) : null;
+  const paced=!!u && !u.stale && !u.pending && !a.disabled && !rejected && !failed && (watch || gateway.online!==false);
+  const live=paced && !u.out, pacing=live ? windowPace(u.w,remaining) : null;
+  const f=u ? forecast(u.w,remaining,live) : null;
   const hero=u ? `<div class="account-hero"><div class="quota-label">${esc(u.label)}${u.stale ? ' · last known' : ''}</div>
-      <div class="quota-value">${remaining==null ? '—' : esc(number(Math.round(remaining)))+'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
-      <div class="quota-track${pacing ? ' has-pace' : ''}" role="progressbar" aria-label="${esc(name)} ${esc(u.label)} remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null ? '' : `aria-valuenow="${Math.round(remaining)}"`}${paceValueText(pacing,remaining,f)}${heroTitle(f,pacing)}><span style="width:${remaining ?? 0}%"></span>${paceBar(pacing)}</div>
-      <div class="quota-used"${heroTitle(f,pacing)}>${f?.long ? forecastHtml(f) : watch ? '' : `<span class="requests-today">${esc(number(requests))} ${requests===1 ? 'request' : 'requests'} today</span>`}<span class="used-figure">${u.w.used==null ? 'Waiting for usage data' : esc(percent(u.w.used))+' used'}</span>${footReset(u.w)}</div></div>`
+      <div class="quota-value">${remaining==null ? '—' : esc(quotaNumber(remaining))+'<span class="percent">%</span>'}<span class="remaining-word">remaining</span></div>
+      <div class="quota-track${pacing ? ' has-pace' : ''}" role="progressbar" aria-label="${esc(name)} ${esc(u.label)} remaining" aria-valuemin="0" aria-valuemax="100" ${remaining==null ? '' : `aria-valuenow="${remaining}"`}${paceValueText(pacing,remaining,f)}${heroTitle(f,pacing)}><span style="width:${remaining ?? 0}%"></span>${paceBar(pacing)}</div>
+      <div class="quota-used"${heroTitle(f,pacing)}>${f?.long ? forecastHtml(f) : watch ? '' : `<span class="requests-today">${esc(number(requests))} ${requests===1 ? 'request' : 'requests'} today</span>`}<span class="used-figure">${u.w.used==null ? 'Waiting for usage data' : esc(usedShare(u.w.used))+' used'}</span>${footReset(u.w)}</div></div>`
     : watch ? '<div class="account-hero"><div class="quota-label">Usage</div><div class="quota-value">—</div></div>'
     : `<div class="account-hero"><div class="quota-label">Requests today</div>
       <div class="quota-value">${esc(number(requests))}<span class="remaining-word">${success==null ? '' : esc(success)+' success'}</span></div></div>`;
-  const facts=u ? `<div class="reset-block allowance-reset"><span>${u.credits ? 'Credits reset' : 'Resets'}</span><strong class="countdown" data-reset="${u.w.resets_at || ''}" title="${u.w.resets_at ? esc(dateTime(u.w.resets_at*1000)) : ''}">${countdown(u.w.resets_at)}</strong></div>${watch ? '' : renews || `<div class="reset-block"><span>Success today</span><strong>${esc(success ?? '—')}</strong></div>`}`
+  const facts=u ? `<div class="reset-block allowance-reset"><span>${watch && u.w.kind==='seven_day' ? 'Weekly resets' : u.credits ? 'Credits reset' : 'Resets'}</span><strong class="countdown" data-reset="${u.w.resets_at || ''}" title="${u.w.resets_at ? esc(dateTime(u.w.resets_at*1000)) : ''}">${countdown(u.w.resets_at)}</strong></div>${watch ? '' : renews || `<div class="reset-block"><span>Success today</span><strong>${esc(success ?? '—')}</strong></div>`}`
     : watch ? '' : `<div class="reset-block"><span>Last request</span><strong>${esc(lastRequest(t.last_request_at))}</strong></div>${renews}${host ? `<div class="reset-block endpoint"><span>Endpoint</span><strong title="${esc(a.base_url)}">${esc(host)}</strong></div>` : ''}`;
   return `<article class="account-card generic-card ${providerAccent(p)}-card${a.disabled || rejected ? ' is-off' : ''}" data-provider="${esc(p.id)}" data-account-key="${esc(a.key)}"${key && a.auth_index ? ` data-auth-index="${esc(a.auth_index)}"` : ''}>
       <div class="account-top"><div class="account-identity"><div class="account-name"><span title="${esc(name)}">${esc(shortName(name))}</span></div></div>${planBadge(badge,{title:planTitle})}${cardMenuButton(p.id,a,name,focus('menu'))}</div>
       <div class="account-body">${hero}
-      <div class="account-side">${u?.others.length ? `<div class="limit-rows">${u.others.map(w=>limitRow(w.label || 'Usage window',w,false,paced,a.fresh_until)).join('')}</div>` : ''}
+      <div class="account-side">${u?.others.length ? `<div class="limit-rows">${u.others.map(w=>limitRow(watch && isGemini(w) && w.kind==='five_hour' && u.primary.length===u.others.length+1 ? '5-hour limit' : w.label || 'Usage window',w,false,live || paced && isGemini(w) && w.remaining===0,a.fresh_until)).join('')}</div>` : ''}
       ${signin ? `<div class="account-access critical"><div class="account-access-row"><span>${icon('alert')}Sign in required</span>${reauth ? `<button type="button" class="resets-button" id="${esc(`signin-${p.id}-${a.key}`)}" data-add-provider="${esc(p.id)}" data-add-key="${esc(a.key)}" aria-haspopup="dialog">Sign in</button>` : ''}</div></div>` : ''}
       <div class="account-bottom"><div class="account-dates">${facts}</div>${signin ? '' : statePill(shown,tone,u ? [state,u.freshness].filter(Boolean).join(' · ') : state,usageRefreshButton(p.id,a,name),`${p.id}-${a.key}${key && a.auth_index ? '-'+a.auth_index : ''}`,focus('state'))}</div>
-      ${signin ? '' : usageRefreshNote(p.id,a)}${genericRoutingRow(p,a,gateway,key ? focus('route')+' ' : '') || reservedRoute}</div></div>
+      ${signin ? '' : usageRefreshNote(p.id,a)}${(watch ? geminiAlert(a,u) : genericRoutingRow(p,a,gateway,key ? focus('route')+' ' : '')) || reservedRoute}</div></div>
     </article>`;
 }
 function renderProviders(data) {
@@ -2997,6 +3125,11 @@ function billingDialogHtml(f) {
     ${dialogCancel('Cancel',working ? 'disabled' : '')}`;
 }
 function accountDialogHtml(f) {
+  if(f.kind==='quota') {
+    const p=providerData().find(p=>p.id===f.provider), a=actionAccount(f.provider,f.key);
+    return `${dialogHead(p,quotaTitles[f.detail])}<p class="dialog-note">${esc(accountLabel(a))}</p>
+      <div class="quota-details ${providerAccent(p)}-details">${quotaContent(f,a)}</div>${dialogCancel('Close')}`;
+  }
   if(f.kind==='billing')return billingDialogHtml(f);
   if(f.kind==='disconnect') {
     const p=providerData().find(p=>p.id===f.provider) || {id:f.provider,name:providerName(f.provider)}, working=f.view==='working', ready=!current?.read_only && confirmMatches(f);
@@ -3374,24 +3507,29 @@ function closeCardMenu(focus=false) {
 function openCardMenu(button) {
   const {menuProvider:provider,menuKey:key,menuAuthIndex:authIndex}=button.dataset, a=actionAccount(provider,key,authIndex), pop=$('card-menu');
   if(cardMenu?.provider===provider && cardMenu.key===key && cardMenu.authIndex===authIndex){closeCardMenu(true);return;}
-  closeCardMenu();if(!a || !accountActions())return;
+  closeCardMenu();if(!a)return;
+  const details=quotaMenu(provider,a), writable=accountActions();
+  if(!writable && !details)return;
   // An API key has nothing to sign in to again.
   const signin=!!addProvider(provider), disconnect='<button type="button" role="menuitem" class="danger" data-menu-disconnect>Disconnect…</button>';
   // Provider editability offers a manual renewal date when Codex billing has no live date.
   const editable=a.billing_editable;
   const billing=`${editable?.plan===true ? '<button type="button" role="menuitem" data-menu-plan>Set plan…</button>' : ''}${editable?.renewal===true ? '<button type="button" role="menuitem" data-menu-billing>Set renewal date…</button>' : ''}`;
   const moves=cardMoves(button),wid=button.closest('.w-account-card')?.dataset.wid;
-  const groups=a.watch_only ? [...new Set((a.windows || []).map(modelGroup))].slice(1) : [], shown=cardWidget(provider,key)?.options.allLimits;
+  const first=a.watch_only ? modelGroup(watchWindows(provider,a)[0]) : '';
+  const groups=a.watch_only ? [...new Set((a.windows || []).map(modelGroup))].filter(g=>g!==first) : [], shown=cardWidget(provider,key)?.options.allLimits;
   const limits=groups.length && cardWidget(provider,key) ? `<button type="button" role="menuitem" data-menu-limits>${shown ? 'Hide' : 'Show'} ${esc(groups.join(' and '))}</button>` : '';
-  pop.innerHTML=window.RouterBoards?.customizing ? wid?'':moves || '<span class="empty-state">No other cards to move</span>' : a.watch_only ? [limits,moves].filter(Boolean).join('<hr>') || '<span class="empty-state">No other cards to move</span>' : isKeyAccount(a) ? moves+disconnect : `${billing}<button type="button" role="menuitem" data-menu-signin${signin ? '' : ' aria-disabled="true"'}>Sign in again${signin ? '' : '<small>Not available for this provider</small>'}</button><hr>${moves}${disconnect}`;
-  if(wid)pop.innerHTML+=`${window.RouterBoards?.customizing?'':'<hr>'}<button type="button" role="menuitem" data-menu-widget="${esc(wid)}">Customize this widget</button>`;
+  const actions=a.watch_only ? [limits,moves].filter(Boolean).join('<hr>') : isKeyAccount(a) ? moves+disconnect : `${billing}<button type="button" role="menuitem" data-menu-signin${signin ? '' : ' aria-disabled="true"'}>Sign in again${signin ? '' : '<small>Not available for this provider</small>'}</button><hr>${moves}${disconnect}`;
+  const empty='<span class="empty-state">No other cards to move</span>';
+  pop.innerHTML=!writable ? details : window.RouterBoards?.customizing ? wid?'':moves || empty : [details,actions].filter(Boolean).join('<hr>') || empty;
+  if(wid && writable)pop.innerHTML+=`${window.RouterBoards?.customizing?'':'<hr>'}<button type="button" role="menuitem" data-menu-widget="${esc(wid)}">Customize this widget</button>`;
   pop.setAttribute('aria-label',`Account actions · ${accountLabel(a)}`);
-  cardMenu={provider,key,authIndex};button.setAttribute('aria-expanded','true');
+  cardMenu={provider,key,authIndex,writable};button.setAttribute('aria-expanded','true');
   pop.hidden=false;try {pop.showPopover?.();} catch (_) {}
   // The popover sits in the top layer at page coordinates, so it scrolls with the card.
   const r=button.getBoundingClientRect(), w=pop.offsetWidth, h=pop.offsetHeight, below=r.bottom+6+h<=innerHeight-8 || r.top-6-h<8;
   pop.style.left=Math.max(8,Math.min(innerWidth-w-8,r.right-w))+scrollX+'px';
-  pop.style.top=(below ? r.bottom+6 : r.top-6-h)+scrollY+'px';
+  pop.style.top=Math.max(8,Math.min(innerHeight-h-8,below ? r.bottom+6 : r.top-6-h))+scrollY+'px';
   pop.querySelector('[role=menuitem]')?.focus();
   cardMenuWidth=innerWidth;document.addEventListener('pointerdown',cardMenuOutside,true);window.addEventListener('resize',cardMenuResized);
 }
@@ -3439,7 +3577,8 @@ async function refreshUsage(id) {
 function renderAccountEntry(data) {
   $('add-account').hidden=!!data.read_only || !Array.isArray(data.add_providers);
   $('add-account').disabled=!!data.read_only;
-  if(cardMenu && (data.read_only || !actionAccount(cardMenu.provider,cardMenu.key,cardMenu.authIndex)))closeCardMenu();
+  if(cardMenu && (cardMenu.writable!==accountActions() || !actionAccount(cardMenu.provider,cardMenu.key,cardMenu.authIndex)))closeCardMenu();
+  if(accountFlow?.kind==='quota')updateQuotaDialog(accountFlow);
 }
 $('add-account').addEventListener('click',()=>openAdd(null,null,$('add-account')));
 accountEvents.addEventListener('click',event=>{
@@ -3465,6 +3604,12 @@ $('card-menu').addEventListener('click',event=>{
   const item=event.target.closest('[role=menuitem]');if(!item || !cardMenu || item.getAttribute('aria-disabled')==='true')return;
   const {provider,key,authIndex}=cardMenu, opener=$(menuId(provider,key,authIndex));
   closeCardMenu();
+  if(item.dataset.menuQuota){
+    const a=actionAccount(provider,key,authIndex);
+    if(a && openAccountDialog({kind:'quota',detail:item.dataset.menuQuota,provider,key,binding:quotaBinding(a)},opener))renderAccountDialog();
+    return;
+  }
+  if(!accountActions())return;
   if(item.dataset.menuWidget){window.RouterBoards?.settings(item.dataset.menuWidget);return;}
   if(item.matches('[data-menu-billing],[data-menu-plan]')) {
     const a=actionAccount(provider,key,authIndex);
@@ -3570,6 +3715,10 @@ function renderProviderUsage(data) {
   }
 }
 
+function dnsMessage(dns) {
+  if(!dns?.pending?.length)return '';
+  return 'DNS lookup failed across providers. Check your connection. Waiting for a successful request to '+dns.pending.map(providerName).join(', ')+'.';
+}
 function render() {
   const data=current;if(!data)return;
   const g=data.gateway;
@@ -3579,7 +3728,7 @@ function render() {
   // A stale gateway gets the same banner as a lost connection: the cards keep their last values.
   const stale=!failed && g.online===true && data.health?.gateway?.status==='stale';
   const warning = failed ? 'Cannot reach your desktop. Check Tailscale; the dashboard will reconnect automatically. The values below were last saved in this tab.'
-    : g.error || data.usage.error || (stale ? `Your desktop last checked the accounts ${relative(g.checked_at).replace(/^Updated /,'')}. The values below may be out of date.` : '');
+    : g.error || data.usage.error || dnsMessage(data.usage.retry_recovery?.dns_incident) || (stale ? `Your desktop last checked the accounts ${relative(g.checked_at).replace(/^Updated /,'')}. The values below may be out of date.` : '');
   $('notice').hidden=!warning;$('notice').textContent=warning || '';
   renderClaudeWarnings(data);
   renderAccountEntry(data);renderProviders(data);applyProviderOrder();renderOperations(data);renderWatch(data);renderAccounts(g);renderRoutingAll(g);levelHeads();markSortable();renderResetModal();

@@ -26,7 +26,10 @@ class ModelsCache:
             return
         now = self.clock()
         with self.lock:
-            entry = self.entries.setdefault(name, {})
+            identity = (file.get('auth_index'), file.get('email'))
+            entry = self.entries.get(name)
+            if not entry or entry['identity'] != identity:
+                entry = self.entries[name] = {'identity': identity}
             if entry.get('fetching') or now < entry.get('next_attempt', 0) or self.inflight >= 4:
                 return
             entry['next_attempt'] = now + 600
@@ -75,7 +78,8 @@ class ModelsCache:
 
     def view(self, files):
         with self.lock:
-            return {f['name']: copy.deepcopy(self.entries.get(f['name'], {}).get('value'))
+            return {f['name']: copy.deepcopy(entry.get('value')) if
+                    (entry := self.entries.get(f['name'])) and entry['identity'] == (f.get('auth_index'), f.get('email')) else None
                     for f in files if f.get('name')}
 
 # Accents name the dashboard's colour themes (style.css); unknown providers stay neutral.

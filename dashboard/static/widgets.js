@@ -158,6 +158,7 @@ function modelColor(accent, model) {
 }
 const FAIL_COLORS = ['var(--danger)', 'var(--amber)', 'var(--blue-3)', 'var(--muted)'];
 function failColor(kind) {
+  if (kind === 'dns') return 'var(--blue)';
   let i = FAIL_SHADES.indexOf(kind);
   if (i < 0) { FAIL_SHADES.push(kind); i = FAIL_SHADES.length - 1; }
   return FAIL_COLORS[i] || 'var(--faint)';
@@ -529,11 +530,6 @@ async function cacheSplit(ctx, f) {
   }
   return result;
 }
-function retryRecovered(r, ctx) {
-  const since = Date.parse(r?.evidence_since), scanned = Date.parse(r?.last_scanned_at);
-  return r?.available === true && Number.isInteger(r.recovered_requests) && r.recovered_requests > 0 && Number.isFinite(since) &&
-    since <= (ctx.range?.since?.getTime?.() ?? Date.now()) && Number.isFinite(scanned) && Date.now() - scanned < 300000 ? r.recovered_requests : 0;
-}
 async function statData(ctx, o) {
   const f = statFilter(ctx, o);
   if (o.metric === 'retry_recoveries') {
@@ -543,7 +539,9 @@ async function statData(ctx, o) {
       const s = ctx.range.since.getTime(), e = (ctx.range.until || new Date()).getTime();
       prev = await ctx.api('/api/retry', {since: iso(floorMinute(new Date(s - (e - s)))), until: iso(floorMinute(new Date(s)))}).catch(() => null);
     }
-    return {unit: 'count', value: cur?.available ? cur.recovered_requests ?? null : null, prev: prev?.available ? prev.recovered_requests ?? null : null, spark: null, f, unavailable: !cur?.available};
+    return {unit: 'count', value: cur?.available ? cur.recovered_requests ?? null : null,
+      prev: cur?.partial === false && prev?.available && prev.partial === false ? prev.recovered_requests ?? null : null,
+      spark: null, f, unavailable: !cur?.available, partial: cur?.available && cur.partial !== false};
   }
   const resp = await ctx.api('/api/series', rangeParams(ctx, {metric: o.metric, group: 'none', bucket: ctx.range?.bucket || 'hour', compare: o.delta ? 1 : 0, ...f.params}));
   const s = resp.series?.[0], M = METRICS[o.metric];
@@ -553,13 +551,9 @@ async function statData(ctx, o) {
   const prev = ps ? (isNum(ps.total) ? ps.total : M.rate ? null : sum(ps.values)) : null;
   const out = {unit: resp.unit || M.unit, value, prev, spark: s?.values || [], current: resp.current, f};
   if (o.metric === 'success_rate') {
-    const [fails, retry] = await Promise.all([
-      ctx.api('/api/series', rangeParams(ctx, {metric: 'failures', group: 'none', bucket: ctx.range?.bucket || 'hour', compare: 0, ...f.params})),
-      f.provider ? null : ctx.api('/api/retry', rangeParams(ctx, {}, false)).catch(() => null),
-    ]);
+    const fails = await ctx.api('/api/series', rangeParams(ctx, {metric: 'failures', group: 'none', bucket: ctx.range?.bucket || 'hour', compare: 0, ...f.params}));
     const fs = fails.series?.[0];
     out.failed = isNum(fs?.total) ? fs.total : sum(fs?.values);
-    out.recovered = retryRecovered(retry, ctx);
   }
   if (o.metric === 'cache_hit_rate') out.split = await cacheSplit(ctx, f).catch(() => null);
   return out;
@@ -614,7 +608,8 @@ const statDef = {
         const noData = !isNum(d.value) || (d.unavailable);
         let detail = '';
         if (noData) detail = `<small class="metric-detail"><span class="rc-wrap">${esc(d.unavailable ? 'Retry evidence isn’t available yet' : `No requests ${phrase(ctx)}`)}</span></small>`;
-        else if (o.metric === 'success_rate' && d.failed > 0) detail = `<small class="metric-detail"><button type="button" class="fail-link">${esc(nf.format(d.failed))} failed</button>${d.recovered ? `<span title="Requests recovered after rate limits · from the gateway log">${esc(nf.format(d.recovered))} recovered</span>` : ''}</small>`;
+        else if (d.partial) detail = '<small class="metric-detail">Partial journal coverage</small>';
+        else if (o.metric === 'success_rate' && d.failed > 0) detail = `<small class="metric-detail"><button type="button" class="fail-link">${esc(nf.format(d.failed))} failed</button></small>`;
         else if (o.metric === 'cache_hit_rate' && d.split) { const r = cacheAmount(d.split, 'cache_read'), w = cacheAmount(d.split, 'cache_creation'); detail = `<small class="metric-detail"><span title="${esc(r.title)}">Read ${esc(r.text)}</span><span title="${esc(w.title)}">Write ${esc(w.text)}</span></small>`; }
         // Counts in full and tokens compact, as on today's Usage tiles.
         const value = noData ? '—' : d.unit === 'count' ? nf.format(Math.round(d.value)) : d.unit === 'tokens' ? compact.format(d.value) : fmt(d.value, d.unit || M.unit);
@@ -631,6 +626,7 @@ const statDef = {
     const o = ctx.options, d = await statData(ctx, o);
     const value=o.metric==='cache_hit_rate'&&d.split?.shareLabel ? d.split.shareLabel.replace(/<[^>]*>/g,'') : exact(d.value,d.unit);
     const rows = [[titleFor(this, ctx), value, exact(d.prev, d.unit)]];
+    if (d.partial || d.unavailable) rows.push(['Journal coverage', d.partial ? 'Partial' : 'Unavailable', '']);
     if (isNum(d.failed)) rows.push(['Failed requests', nf.format(d.failed), '']);
     if (d.split) rows.push(['Cache read', cacheAmount(d.split, 'cache_read').text, ''], ['Cache write', cacheAmount(d.split, 'cache_creation').text, '']);
     return {columns: ['Metric', ctx.range?.label || 'Value', 'Previous period'], rows};
@@ -671,7 +667,8 @@ function timeLeftShare(w, now = Date.now() / 1000) {
 // The same phrases as the account cards' forecast (app.js forecast): a run-out is amber, red within 30 minutes.
 function forecastOf(w, remaining, now = Date.now() / 1000) {
   const f = w?.forecast;
-  if (!f || typeof f !== 'object' || remaining == null) return null;
+  if (!f || typeof f !== 'object' || remaining == null || (isNum(w.resets_at) && w.resets_at <= now) ||
+      f.state === 'stale' || f.state === 'unavailable') return null;
   const reset = isNum(w.resets_at) && w.resets_at > now ? w.resets_at : null;
   if (f.state === 'runs_out' && isNum(f.runs_out_at)) {
     const left = f.runs_out_at - now, short = reset == null ? null : reset - f.runs_out_at;
@@ -687,13 +684,26 @@ function forecastOf(w, remaining, now = Date.now() / 1000) {
 // Same rule as the account cards (app.js quotaWindowFresh): a reading stays fresh while its reset is still ahead (and within
 // 8 days of the reading); without a reset, for 15 minutes or until the account's fresh_until.
 function allowanceStale(ctx, w, a) {
+  const now = Date.now(), measured = Date.parse(w?.measured_at || a?.usage_checked_at || a?.quota_checked_at || a?.checked_at);
+  const age = Math.max(1, Math.round((now - measured) / 60000)) || 1;
+  const status = a?.usage_status ?? (a?.provider === 'claude' ? a.status : null);
+  if (a?.quota_error || a?.error || w?.invalid_reset || ['error','stale','unavailable','expired_token','missing_token'].includes(status) ||
+      measured > now || isNum(w?.resets_at) && w.resets_at * 1000 <= now) return age;
+  if (a?.watch_only) return now - measured <= 1500000 ? 0 : age;
   if (ctx.overview?.gateway?.online === false) return usageStaleMinutes(ctx) || 1;
-  const now = Date.now(), measured = Date.parse(w?.measured_at);
-  if (!Number.isFinite(measured) || measured > now) return 0;
+  if (!Number.isFinite(measured)) return 0;
   const reset = w.resets_at;
   const fresh = reset != null ? isNum(reset) && reset * 1000 > now && reset * 1000 <= measured + 8 * 86400000
     : now - measured <= 900000 || now <= Date.parse(a?.fresh_until);
-  return fresh ? 0 : Math.max(1, Math.round((now - measured) / 60000));
+  return fresh ? 0 : age;
+}
+const leftText = r => r == null ? '—' : r > 0 && r < 1 ? '<1' : String(Math.round(r));
+const usedText = (w, rem) => rem == null || !isNum(w.used) ? '' : (w.used > 99 && w.used < 100 ? '>99' : Math.round(w.used)) + '%';
+function allowanceReading(ctx, l, now) {
+  const {w, a} = l, stale = allowanceStale(ctx, w, a);
+  const rem = stale ? null : remainingOf(w);
+  const expired = a.watch_only && now - Date.parse(w.measured_at || a.usage_checked_at) / 1000 > 900;
+  return {rem, stale, fc: expired ? null : forecastOf(w, rem, now)};
 }
 const gaugeDef = {
   type: 'gauge', name: 'Allowance gauge', section: 'Limits', span: 3, min: 3, compact: false, minRows: 4, maxRows: 8,
@@ -721,21 +731,20 @@ const gaugeDef = {
       setState(ctx, host, 'ready');
       return Promise.resolve();
     }
-    const {p, a, w, row} = limit, rem = remainingOf(w), accent = familyColor(accentOf(ctx, p.id));
-    const fc = forecastOf(w, rem), share = timeLeftShare(w), now = Date.now() / 1000;
+    const {p, w, row} = limit, now = Date.now() / 1000, accent = familyColor(accentOf(ctx, p.id));
+    const {rem, fc, stale} = allowanceReading(ctx, limit, now), share = stale ? null : timeLeftShare(w);
     const reset = isNum(w.resets_at) ? (w.resets_at > now ? duration(w.resets_at - now) : 'Due · refreshing') : 'Not reported';
     const who = `<div class="rc-who">${providerIcon(ctx, p.id)}<b title="${esc(nameOf(ctx, row))}">${esc(local(nameOf(ctx, row)))}</b></div>`;
     const fcHtml = fc ? `<span class="rc-fc ${fc.tone}">${esc(fc.text)}</span>` : '';
-    const remText = rem == null ? '—' : String(Math.round(rem));
-    const label = `${local(nameOf(ctx, row))}, ${limitLabel(ctx, limit)}: ${rem == null ? 'not reported' : Math.round(rem) + '% left'}${fc ? ', ' + fc.text.toLowerCase() : ''}, resets in ${reset}`;
+    const remText = leftText(rem);
+    const label = `${local(nameOf(ctx, row))}, ${limitLabel(ctx, limit)}: ${rem == null ? 'not reported' : leftText(rem) + '% left'}${fc ? ', ' + fc.text.toLowerCase() : ''}, resets in ${reset}`;
     if (o.style === 'bar') {
-      body.innerHTML = `<div class="rc-gbar" role="img" aria-label="${esc(label)}">${who}<div class="rc-big${rem === 0 ? ' none' : ''}">${esc(remText)}<small>%</small><span>left</span></div><div class="rc-gtrack"><span style="width:${Math.max(0, Math.min(100, rem || 0))}%;background:${accent}"></span>${share != null ? `<i class="rc-pace" style="left:${share.toFixed(1)}%" title="On pace: ${Math.round(share)}% left"></i>` : ''}</div><div class="rc-grow">${fcHtml || '<span></span>'}<span>${isNum(w.used) ? Math.round(w.used) + '% used' : ''}</span></div><div class="rc-grow"><span>Resets in</span><b>${esc(reset)}</b></div></div>`;
+      body.innerHTML = `<div class="rc-gbar" role="img" aria-label="${esc(label)}">${who}<div class="rc-big${rem === 0 ? ' none' : ''}">${esc(remText)}<small>%</small><span>left</span></div><div class="rc-gtrack"><span style="width:${Math.max(0, Math.min(100, rem || 0))}%;background:${accent}"></span>${share != null ? `<i class="rc-pace" style="left:${share.toFixed(1)}%" title="On pace: ${Math.round(share)}% left"></i>` : ''}</div><div class="rc-grow">${fcHtml || '<span></span>'}<span>${usedText(w, rem) ? esc(usedText(w, rem)) + ' used' : ''}</span></div><div class="rc-grow"><span>Resets in</span><b>${esc(reset)}</b></div></div>`;
     } else {
       body.innerHTML = `<div class="rc-gauge" role="img" aria-label="${esc(label)}"><div class="rc-ring">${RC.ringSVG({remaining: rem, pace: null, color: accent})}<div class="val"><b class="${rem === 0 ? 'none' : ''}">${esc(remText)}<small>%</small></b><span>left</span></div></div><div class="rc-ginfo">${who}${fcHtml ? `<div>${fcHtml}</div>` : ''}<div><span class="gi-l">Resets in</span><b>${esc(reset)}</b></div></div></div>`;
     }
     host.__rcw.drawn = true;
     setState(ctx, host, 'ready');
-    const stale = allowanceStale(ctx, w, a);
     if (stale) setState(ctx, host, 'stale', {minutes: stale});
     return Promise.resolve();
   },
@@ -744,7 +753,7 @@ const gaugeDef = {
     const now = Date.now() / 1000;
     const {limit} = findLimit(ctx, ctx.options.limit);
     const list = limit ? [limit] : [];
-    return {columns: ['Account', 'Limit', 'Left', 'Used', 'Resets in', 'Forecast'], rows: list.map(l => { const r = remainingOf(l.w); return [nameOf(ctx, l.row), limitLabel(ctx, l), r == null ? '—' : Math.round(r) + '%', isNum(l.w.used) ? Math.round(l.w.used) + '%' : '—', isNum(l.w.resets_at) && l.w.resets_at > now ? duration(l.w.resets_at - now) : '—', forecastOf(l.w, r)?.text || '—']; })};
+    return {columns: ['Account', 'Limit', 'Left', 'Used', 'Resets in', 'Forecast'], rows: list.map(l => { const {rem: r, fc} = allowanceReading(ctx, l, now); return [nameOf(ctx, l.row), limitLabel(ctx, l), r == null ? '—' : leftText(r) + '%', usedText(l.w, r) || '—', isNum(l.w.resets_at) && l.w.resets_at > now ? duration(l.w.resets_at - now) : '—', fc?.text || '—']; })};
   },
 };
 const TL_HOURS = {'24h': 24, '7d': 168, '30d': 720};
@@ -772,12 +781,12 @@ const timelineDef = {
     if (!list.length) { setState(ctx, body, 'empty', {message: 'No allowances reported yet.'}); root.querySelector('.rc-tl-key').hidden = true; host.__rcw.drawn = false; return Promise.resolve(); }
     root.querySelector('.rc-tl-key').hidden = false;
     const lanes = list.map(l => {
-      const rem = remainingOf(l.w), fc = forecastOf(l.w, rem, now), name = nameOf(ctx, l.row);
-      const state = fc?.state || (rem === 0 ? 'out' : 'lasts');
+      const {rem, fc} = allowanceReading(ctx, l, now), name = nameOf(ctx, l.row);
+      const state = rem == null ? 'unknown' : fc?.state || (rem === 0 ? 'out' : 'lasts');
       const reset = isNum(l.w.resets_at) && l.w.resets_at > now ? l.w.resets_at : null;
       return {name: local(name), sub: `${providerName(ctx, l.p.id)} · ${l.w.label || 'Allowance'}`, color: familyColor(accentOf(ctx, l.p.id)), state, muted: state === 'idle',
         resetAt: reset, runsOutAt: fc?.at, resetText: reset ? (reset - now > hours * 3600 ? 'in ' : '') + duration(reset - now) : '—',
-        title: `${name} · ${l.w.label || 'Allowance'} · ${rem == null ? '' : Math.round(rem) + '% left · '}${reset ? 'resets in ' + duration(reset - now) : 'reset not reported'}${fc ? ' · ' + fc.text : ''}`};
+        title: `${name} · ${l.w.label || 'Allowance'} · ${rem == null ? '' : leftText(rem) + '% left · '}${reset ? 'resets in ' + duration(reset - now) : 'reset not reported'}${fc ? ' · ' + fc.text : ''}`};
     });
     let plot = body.querySelector(':scope > .rc-tl');
     if (!plot) { body.replaceChildren(); plot = document.createElement('div'); body.append(plot); }
@@ -791,7 +800,7 @@ const timelineDef = {
   preview(host) { host.innerHTML = thumb('timeline'); },
   async table(ctx) {
     const now = Date.now() / 1000;
-    return {columns: ['Account', 'Limit', 'Left', 'Resets in', 'Forecast'], rows: limits(ctx).map(l => { const r = remainingOf(l.w); return [nameOf(ctx, l.row), limitLabel(ctx, l), r == null ? '—' : Math.round(r) + '%', isNum(l.w.resets_at) && l.w.resets_at > now ? duration(l.w.resets_at - now) : '—', forecastOf(l.w, r, now)?.text || '—']; })};
+    return {columns: ['Account', 'Limit', 'Left', 'Resets in', 'Forecast'], rows: limits(ctx).map(l => { const {rem: r, fc} = allowanceReading(ctx, l, now); return [nameOf(ctx, l.row), limitLabel(ctx, l), r == null ? '—' : leftText(r) + '%', isNum(l.w.resets_at) && l.w.resets_at > now ? duration(l.w.resets_at - now) : '—', fc?.text || '—']; })};
   },
   destroy(host) { RC.destroy(host); },
 };
@@ -1065,15 +1074,11 @@ const healthDef = {
 
 /* ---------- Retry recovery ---------- */
 async function retryData(ctx) {
-  const [r, b] = await Promise.all([
-    ctx.api('/api/retry', rangeParams(ctx, {}, false)),
-    ctx.api('/api/breakdown', rangeParams(ctx, {metric: 'failures', by: 'failure_reason', top: 20}, false)).catch(() => null),
-  ]);
-  const rate = (b?.rows || []).find(x => kindOf(x.key) === 'rate_limit');
-  const since=Date.parse(r?.evidence_since), through=Date.parse(r?.last_scanned_at);
-  const partial=!b || !Number.isFinite(since) || !Number.isFinite(through)
-    || since > +ctx.range.since || through < +floorMinute(ctx.range.until);
-  return {r, partial, recovered: r?.available ? r.recovered_requests || 0 : null, gaveUp: rate ? rate.value || 0 : 0};
+  const r = await ctx.api('/api/retry', rangeParams(ctx, {}, false));
+  const count = n => r?.available && Number.isInteger(n) ? nf.format(n) : '—';
+  return {available: r?.available, partial: r?.partial !== false, recovered: count(r?.recovered_requests),
+    limited: count(r?.final_429_after_retry), unlinked: count(r?.final_429_without_retry_evidence),
+    attempts: count(r?.upstream_429s)};
 }
 const retryDef = {
   type: 'retry', name: 'Retry recovery', section: 'Numbers', span: 3, min: 3, compact: true, minRows: 3, maxRows: 8,
@@ -1089,17 +1094,22 @@ const retryDef = {
       compact: true, skeleton: true,
       fetch: () => retryData(ctx),
       draw: d => {
-        const none = !d.r?.available ? 'Retry evidence isn’t available yet' : !d.partial && d.recovered + d.gaveUp === 0 ? `No rate limits ${phrase(ctx)}` : '';
-        if (none) { body.innerHTML = `<strong class="rc-none">—</strong><small class="metric-detail"><span class="rc-wrap">${esc(none)}</span></small>`; return; }
-        if(d.partial){body.innerHTML=`<strong class="rc-none">—</strong><small class="metric-detail"><span>Partial journal coverage</span><span>${esc(nf.format(d.recovered))} recovered in journal coverage</span><span>${esc(nf.format(d.gaveUp))} gave up in selected range</span></small>`;return;}
-        const total = d.recovered + d.gaveUp, pct = total ? d.recovered / total * 100 : 0;
-        const since = Date.parse(d.r.evidence_since), cut = Number.isFinite(since) && since > (ctx.range?.since?.getTime?.() || 0) + 60000;
-        body.innerHTML = `<strong>${esc(Math.round(pct) + '%')}</strong><div class="rc-seg" role="img" aria-label="${esc(`${d.recovered} recovered, ${d.gaveUp} gave up`)}"><span style="flex:${d.recovered || 0};background:var(--mint)"></span>${d.gaveUp ? `<span style="flex:${Math.max(d.gaveUp, total * .012)};background:var(--danger)"></span>` : ''}</div><small class="metric-detail"><span>${esc(nf.format(d.recovered))} recovered</span><span>${esc(nf.format(d.gaveUp))} gave up</span>${cut ? `<span>since ${esc(shortDate(new Date(since)))}</span>` : ''}</small>`;
+        if (!d.available) { body.innerHTML = '<strong class="rc-none">—</strong><small class="metric-detail">Retry evidence isn’t available yet</small>'; return; }
+        body.innerHTML = `<strong>${esc(d.recovered)}</strong><small class="metric-detail">
+          <span>HTTP 200 after 429</span><span class="rc-wrap">${esc(d.limited)} final 429 · prior 429 seen</span>
+          <span class="rc-wrap">${esc(d.unlinked)} final 429 · no prior 429 seen</span>
+          ${d.partial ? '<span class="rc-wrap">Partial journal coverage</span>' : ''}</small>`;
       },
     });
   },
   preview(host) { host.innerHTML = thumb('retry'); },
-  async table(ctx) { const d = await retryData(ctx); return {columns: ['Recovered', 'Gave up', 'Recovered share'], rows: [[nf.format(d.recovered || 0), nf.format(d.gaveUp), d.partial ? '— (partial coverage)' : d.r?.available && d.recovered + d.gaveUp ? RC.share(d.recovered, d.recovered + d.gaveUp) : '—']]}; },
+  async table(ctx) {
+    const d = await retryData(ctx);
+    return {columns: ['Gateway journal', 'Value'], rows: [
+      ['HTTP 200 after 429', d.recovered], ['Final 429 after an upstream 429', d.limited],
+      ['Final 429 without an observed upstream 429', d.unlinked], ['Upstream 429 attempts', d.attempts],
+      ['Coverage', !d.available ? 'Unavailable' : d.partial ? 'Partial' : 'Selected range']]};
+  },
 };
 
 /* ---------- Notes ---------- */
@@ -1193,7 +1203,7 @@ function thumb(kind) {
     case 'gauge': return sv(`<circle cx="44" cy="36" r="24" fill="none" stroke="var(--track)" stroke-width="6"/><circle cx="44" cy="36" r="24" fill="none" stroke="${C}" stroke-width="6" stroke-linecap="round" stroke-dasharray="${(2 * Math.PI * 24 * .62).toFixed(1)} 999" transform="rotate(-90 44 36)"/><text x="44" y="40" text-anchor="middle" font-family="var(--mono)" font-size="12" fill="var(--text)">62%</text><rect x="84" y="24" width="56" height="5" rx="2.5" fill="${T}"/><rect x="84" y="36" width="40" height="5" rx="2.5" fill="${T}"/><rect x="84" y="48" width="48" height="5" rx="2.5" fill="${T}"/>`);
     case 'timeline': return sv([[L2, 60, 'dry'], [L, 30, 'out'], [C, 86, ''], ['var(--xai)', 100, '']].map(([c, x, k], i) => `${k === 'out' ? `<rect x="8" y="${12 + i * 14}" width="${x}" height="6" rx="2" fill="var(--danger)" opacity=".45"/>` : `<rect x="8" y="${13 + i * 14}" width="${k === 'dry' ? x - 26 : x}" height="3.5" rx="1.75" fill="${c}"/>${k === 'dry' ? `<rect x="${x - 24}" y="${12 + i * 14}" width="24" height="6" rx="2" fill="var(--amber)" opacity=".5"/>` : ''}`}<circle cx="${8 + x}" cy="${15 + i * 14}" r="3.6" fill="var(--text)" stroke="var(--bg)" stroke-width="1.5"/>`).join('') + `<rect x="8" y="6" width="1.5" height="62" fill="${B}"/>`);
     case 'stat': return sv(`<text x="10" y="36" font-family="var(--mono)" font-size="22" fill="var(--text)">8,956</text><text x="10" y="54" font-family="var(--mono)" font-size="9" fill="var(--faint)">7 failed</text><path d="M92 56 L101 50 L110 52 L119 41 L128 44 L138 31 L148 35" fill="none" stroke="${M}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/><circle cx="148" cy="35" r="3" fill="${B}"/>`);
-    case 'retry': return sv(`<text x="10" y="36" font-family="var(--mono)" font-size="22" fill="var(--text)">98%</text><rect x="10" y="48" width="128" height="6" rx="3" fill="var(--mint)"/><rect x="140" y="48" width="10" height="6" rx="3" fill="var(--danger)"/>`);
+    case 'retry': return sv(`<text x="10" y="36" font-family="var(--mono)" font-size="22" fill="var(--text)">10</text><text x="10" y="54" font-size="11" fill="var(--muted)">HTTP 200 after 429</text>`);
     case 'health': return sv([0, 1, 2, 3].map(i => `<circle cx="12" cy="${14 + i * 14}" r="3" fill="${i === 3 ? 'var(--amber)' : 'var(--mint)'}"/><rect x="22" y="${12 + i * 14}" width="${[60, 48, 70, 54][i]}" height="4" rx="2" fill="${T}"/><rect x="118" y="${12 + i * 14}" width="30" height="4" rx="2" fill="${T}"/>`).join(''));
     case 'notes': return sv(`<text x="12" y="26" font-family="'IBM Plex Serif',Georgia,serif" font-size="11" fill="var(--text)">Fable resets Thursday —</text><text x="12" y="42" font-family="'IBM Plex Serif',Georgia,serif" font-size="11" fill="var(--text)">save long refactors</text><text x="12" y="58" font-family="'IBM Plex Serif',Georgia,serif" font-size="11" fill="var(--muted)">for after.</text>`);
   }

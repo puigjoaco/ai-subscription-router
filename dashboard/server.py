@@ -24,6 +24,7 @@ from reset_credits import ResetManager
 from operations import AllowanceForecastStore, NoticeStore, health
 from availability import classify, pool_status
 import routing_policy
+from routing_policy import claude_routing_records
 import providers
 import provider_status
 import usage_adapters
@@ -319,10 +320,15 @@ def antigravity_group():
     # The collector reads every ten minutes; allow one late run before a reading counts as stale.
     fresh = (dt.datetime.fromisoformat(measured) + dt.timedelta(minutes=25)).isoformat() if measured else None
     wait = ANTIGRAVITY_MANUAL_DUE - time.monotonic()
+    attempted, now = usage_adapters.epoch(raw.get('attempted_at')), time.time()
+    if attempted and attempted <= now:
+        wait = max(wait, attempted + 60 - now)
+    profile = raw.get('profile_id')
     # auth_index matches the request rows collect-usage.py imports from collect-antigravity-usage.py.
     account = {'key': 'antigravity', 'auth_index': 'antigravity', 'provider': 'antigravity', 'label': 'T3 Code', 'watch_only': True,
                'usage_refresh': {'supported': ANTIGRAVITY_SOCKET.is_socket(),
-                                 'available_at': usage_adapters.stamp(time.time() + wait) if wait > 0 else None},
+                                 'available_at': usage_adapters.stamp(now + wait) if wait > 0 else None},
+               'quota_profile': profile if isinstance(profile, str) and re.fullmatch('[0-9a-f]{64}', profile) else None,
                'windows': windows, 'usage_checked_at': measured, 'fresh_until': fresh, 'error': error,
                'usage_status': 'error' if error or raw.get('status') != 'ok' else 'ok', 'disabled': False,
                'active': not error and bool(windows), 'availability': {'state': 'unknown', 'scope': 'account'}}
@@ -365,7 +371,20 @@ def refresh_antigravity_usage(key, deadline):
 
 
 def provider_groups(gateway, watched, *args):
-    return providers.groups(gateway, watched, *args) + [group for group in (antigravity_group(),) if group]
+    groups = providers.groups(gateway, watched, *args)
+    observer = antigravity_group()
+    if observer:
+        # One provider menu. Keep controls for any legacy gateway accounts,
+        # without an extra signed-out placeholder beside them.
+        legacy = next((p for p in groups if p['id'] == observer['id']), None)
+        if legacy:
+            if observer['accounts'][0].get('error') == 'not_signed_in':
+                legacy.update(name=observer['name'], accent=observer['accent'])
+                return groups
+            observer['accounts'].extend(legacy['accounts'])
+            groups.remove(legacy)
+        groups.append(observer)
+    return groups
 
 
 def billing_records():
@@ -788,30 +807,18 @@ def move_conversations(deadline, call=None, request_dir=None, result_path=None,
     return move_payload('uncertain', 'reload_not_observed')
 
 
-def claude_routing_records(call):
-    """Verify the provider pair and unambiguous management mutation targets."""
-    files = call('/auth-files').get('files', [])
-    rows = routing_policy.records(lambda _: {'files': files}, 'claude')
-    for row in rows.values():
-        if (account_access.claude_routing_id(row) is None
-                or sum(f.get('name') == row['name'] for f in files) != 1
-                or sum(f.get('auth_index') == row['auth_index'] for f in files) != 1):
-            raise routing_policy.Hold('Claude account identity is incomplete or ambiguous')
-    return rows
-
-
 def claude_routing_projection(files, checked_at):
     try:
         verified = claude_routing_records(lambda _: {'files': files})
     except routing_policy.Hold:
         verified = {}
-    draining = routing_policy.drains()
+    draining = routing_policy.drains(rows=verified)
     return [dict({k: f.get(k) for k in ('name', 'auth_index', 'email', 'priority', 'disabled', 'status')},
                  key=f.get('name'), provider='claude', priority_checked_at=checked_at,
                  routing_id=account_access.claude_routing_id(f) if f.get('email') in verified else None,
                  routing_enabled=(f.get('disabled') is not True and f.get('status') != 'disabled')
                                  if f.get('email') in verified else None,
-                 routing_draining=f.get('email') in draining and f.get('disabled') is not True,
+                 routing_draining=f.get('email') in draining,
                  runtime_available=routing_policy.claude_runtime_available(f))
             for f in files if f.get('type') == 'claude' and not api_keys.is_api_key_row(f)]
 
@@ -1280,7 +1287,7 @@ class GatewayState:
                 current = rows.get(record['email'])
                 if not current or account_access.claude_routing_id(current) != account_id:
                     raise signin.AccessError('account_changed')
-                draining = routing_policy.drains()
+                draining = routing_policy.drains(rows=rows)
                 drain = drain and not enabled and current.get('disabled') is not True
                 if not enabled and current.get('disabled') is not True and not confirmed:
                     now = time.time()
@@ -1311,19 +1318,23 @@ class GatewayState:
                     # Draining sits below every account; ending a drain returns it to neutral.
                     expected['priority'] = routing_policy.DRAIN if drain else 0
                     call('/auth-files/fields', {'name': current['name'], 'priority': expected['priority']}, method='PATCH')
+                    if not drain:
+                        current = claude_routing_records(call).get(record['email'])
+                        if not current or account_access.claude_routing_id(current) != account_id:
+                            raise signin.AccessError('account_changed')
                 if not drain:
                     call('/auth-files/status', {'name': current['name'], 'auth_index': current['auth_index'],
                                                'disabled': not enabled}, method='PATCH')
-                if drain:
-                    draining[record['email']] = time.time()
-                else:
-                    draining.pop(record['email'], None)
-                routing_policy.write_json(routing_policy.state_path('claude') / 'draining.json', draining)
                 actual_rows = claude_routing_records(call)
                 actual = actual_rows.get(record['email'])
                 if (not actual or account_access.claude_routing_id(actual) != account_id
                         or not account_access.runtime_matches(actual, expected)):
                     raise routing_policy.Hold('Account status readback did not match')
+                if drain:
+                    draining[record['email']] = routing_policy.start_drain(actual, time.time())
+                else:
+                    draining.pop(record['email'], None)
+                routing_policy.write_json(routing_policy.state_path('claude') / 'draining.json', draining)
                 # Publish the confirmed readback without waiting for the quota poll.
                 projected = claude_routing_projection(list(actual_rows.values()), utcnow())
                 with deadline.lock(self.lock):
@@ -1542,6 +1553,7 @@ class GatewayState:
         with self.lock:
             result = {**copy.deepcopy(self.data), 'refreshing': self.running}
         result['account_models'] = self.models_cache.view(result.get('inventory', []))
+        codex_catalog.attach_access(result['accounts'])
         result['pool'] = pool_status(result)
         result['preference'] = preference_status(result['accounts'])
         result['claude_preference'] = preference_status(result.get('claude_accounts', []), provider='claude')
@@ -1598,7 +1610,7 @@ class GatewayState:
 USAGE_FAILURE_LABELS = {
     'rate_limit': 'Rate limited', 'capacity': 'Model at capacity',
     'auth': 'Sign-in or access problem', 'server_error': 'Server error',
-    'timeout': 'Timed out', 'cancelled': 'Client cancelled',
+    'dns': 'DNS lookup failed', 'timeout': 'Timed out', 'cancelled': 'Client cancelled',
     'other': 'Other failure', 'unknown': 'Reason unavailable',
 }
 
@@ -1608,33 +1620,102 @@ def usage_failure_counts():
 
 
 def usage_retry_recovery(con, start, until=None):
-    """Journal evidence is separate from usage records and their failure totals."""
+    """Count unique HTTP outcomes independently of usage attempts."""
     result = dict(source='journal', available=False, evidence_since=None, evidence_through=None, last_scanned_at=None,
-                  recovered_requests=None, recovered_upstream_429s=None)
-    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='usage_journal_state'").fetchone():
+                  recovered_requests=None, recovered_upstream_429s=None, final_429_after_retry=None,
+                  final_429_without_retry_evidence=None, upstream_429s=None, partial=True,
+                  sessions={}, sessions_since=None, dns_incident=None)
+    if not {'id', 'since', 'last_event_at', 'last_scanned_at'} <= {
+            col[1] for col in con.execute('PRAGMA table_info(usage_journal_state)')}:
+        return result
+    if not {'id', 'invocation_id', 'request_id', 'timestamp', 'event_kind', 'status_code'} <= {
+            col[1] for col in con.execute('PRAGMA table_info(usage_retry_events)')}:
         return result
     state = con.execute('SELECT since,last_event_at,last_scanned_at FROM usage_journal_state WHERE id=1').fetchone()
-    if state is None:
+    if state is None or not all(isinstance(value, str) for value in state):
         return result
-    result.update(available=True, evidence_since=state[0], evidence_through=state[1], last_scanned_at=state[2])
-    # Restrict grouping to IDs with 429 evidence. A reused short ID with more
-    # than one completion is ambiguous and cannot establish a recovery.
-    row = con.execute('''WITH candidates AS (
-        SELECT invocation_id,request_id FROM usage_retry_events
-        WHERE event_kind='upstream_429' GROUP BY invocation_id,request_id
-    ), completions AS (
-        SELECT e.invocation_id,e.request_id,min(e.id) AS response_id,count(*) AS responses
-        FROM candidates c JOIN usage_retry_events e
-          ON e.invocation_id=c.invocation_id AND e.request_id=c.request_id
-        WHERE e.event_kind='response' GROUP BY e.invocation_id,e.request_id
-    ) SELECT count(DISTINCT r.id),count(f.id)
-      FROM completions c JOIN usage_retry_events r ON r.id=c.response_id
-      JOIN usage_retry_events f ON f.invocation_id=c.invocation_id AND f.request_id=c.request_id
-      WHERE c.responses=1 AND r.status_code=200 AND f.event_kind='upstream_429'
-        AND f.id<r.id AND julianday(f.timestamp)<=julianday(r.timestamp)
-        AND julianday(r.timestamp)>=julianday(?)
-        AND (? IS NULL OR julianday(r.timestamp)<julianday(?))''', (start, until, until)).fetchone()
-    result.update(recovered_requests=row[0], recovered_upstream_429s=row[1])
+    since, through, scanned = (timestamp(value + 'T00:00:00Z' if len(value) == 10 else value) for value in state)
+    if not all((since, through, scanned)):
+        return result
+    now = utcnow()
+    lo, hi = timestamp(start) or start, timestamp(until) or now
+    # Live scans run once per minute. A historical end needs actual coverage.
+    current = dt.datetime.fromisoformat(now)
+    fresh = (current - dt.timedelta(minutes=3)).isoformat() <= scanned <= now and through <= scanned
+    live = (current - dt.timedelta(seconds=1)).isoformat() <= hi <= now
+    partial = since > lo or through > scanned or (not fresh if live else scanned < hi)
+    # Start with the sparse 429 index, including terminal 429s without a
+    # warning. A second closure anywhere in the invocation invalidates a join.
+    counts = con.execute('''WITH candidates AS (
+        SELECT DISTINCT invocation_id, request_id FROM usage_retry_events WHERE status_code=429
+    ), linked AS (
+        SELECT r.status_code AS code, sum(e.event_kind='upstream_429' AND e.id<r.id
+            AND replace(e.timestamp,'Z','+00:00')<=replace(r.timestamp,'Z','+00:00')
+            AND replace(e.timestamp,'Z','+00:00')>=?1) AS attempts
+        FROM candidates JOIN usage_retry_events r USING(invocation_id,request_id)
+        JOIN usage_retry_events e USING(invocation_id,request_id)
+        WHERE r.event_kind='response' AND r.status_code>=200
+          AND replace(r.timestamp,'Z','+00:00')>=max(?1,?2) AND replace(r.timestamp,'Z','+00:00')<?3
+        GROUP BY r.id HAVING sum(e.event_kind='response')=1
+    ) SELECT count(*) FILTER (WHERE code=200 AND attempts>0),
+             coalesce(sum(attempts) FILTER (WHERE code=200),0),
+             count(*) FILTER (WHERE code=429 AND attempts>0),
+             count(*) FILTER (WHERE code=429 AND attempts=0), coalesce(sum(attempts),0)
+      FROM linked''', (since, lo, hi)).fetchone()
+    result.update(available=True, evidence_since=state[0], evidence_through=state[1], last_scanned_at=state[2],
+                  partial=partial, recovered_requests=counts[0], recovered_upstream_429s=counts[1],
+                  final_429_after_retry=counts[2], final_429_without_retry_evidence=counts[3], upstream_429s=counts[4])
+    if until is not None or not fresh:
+        return result
+
+    # Live overview only. Limit the work even on an all-time board. DNS
+    # observations span midnight independently of the selected usage range.
+    recent = max(since, (current - dt.timedelta(minutes=15)).isoformat())
+    session_start = max(since, lo, (current - dt.timedelta(days=1)).isoformat())
+    events = '''SELECT replace(r.timestamp,'Z','+00:00') AS stamp, r.status_code, group_concat(e.event_kind)
+        FROM usage_retry_events r JOIN usage_retry_events e USING(invocation_id,request_id)
+        WHERE r.event_kind='response' AND r.status_code>=200
+          AND replace(r.timestamp,'Z','+00:00')>=? AND replace(r.timestamp,'Z','+00:00')<?
+          AND e.id<r.id AND e.event_kind GLOB '*:*'
+          AND replace(e.timestamp,'Z','+00:00') BETWEEN ? AND replace(r.timestamp,'Z','+00:00')
+          AND NOT EXISTS (SELECT 1 FROM usage_retry_events other
+              WHERE other.invocation_id=r.invocation_id AND other.request_id=r.request_id
+                AND other.event_kind='response' AND other.id!=r.id)
+        GROUP BY r.id ORDER BY stamp,r.id'''
+    success = dict(claude=None, codex=None)
+    failed, window, opened = {}, [], None
+    for stamp, code, evidence in con.execute(events, (min(session_start, recent), now, since)):
+        tags = evidence.split(',')
+        choices = [tag for tag in tags if not tag.startswith('dns:')]
+        if stamp >= session_start and len(choices) == 1:
+            action, _, provider = choices[0].partition(':')
+            if action in ('reused', 'new_binding') and provider in success:
+                result['sessions_since'] = result['sessions_since'] or stamp
+                result['sessions'].setdefault(provider, dict(reused=0, new_binding=0))[action] += 1
+        if stamp < recent or (code != 200 and code < 500):
+            continue
+        # A 5xx needs explicit DNS evidence. An HTTP 200, even after a DNS
+        # error, can clear only the service it is unambiguously linked to.
+        services = {tag.partition(':')[2] for tag in tags if code == 200 or tag.startswith('dns:')}
+        if len(services) != 1 or (provider := services.pop()) not in success:
+            continue
+        if code == 200:
+            success[provider] = stamp
+            failed.pop(provider, None)
+            if not failed:
+                window, opened = [], None
+            continue
+        failed[provider] = stamp
+        last_failure = stamp
+        if not opened:
+            cutoff = (dt.datetime.fromisoformat(stamp) - dt.timedelta(minutes=1)).isoformat()
+            window = [(t, p) for t, p in window if t >= cutoff]
+            window.append((stamp, provider))
+            if len(window) >= 3 and len({p for _, p in window}) == 2:
+                opened = window[0][0]
+    if opened:
+        result['dns_incident'] = dict(since=opened, last_failure_at=last_failure,
+            providers=list(success), pending=sorted(failed), last_success_at=success)
     return result
 
 
@@ -2336,6 +2417,22 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith('/api/accounts/add/') or self.path in ('/api/accounts/disconnect', '/api/accounts/api-keys/add'):
                 return self.account_error(account_add.AccountError('read_only', 'Management is available on your computer.', 403))
             return self.send(403, b'{"error":"Management is available on your computer"}')
+        if self.path == '/api/gemini/notify':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 512 or self.headers.get('Content-Type') != 'application/json':
+                    raise ValueError()
+                data = json.loads(self.read_body(size, RequestDeadline()))
+                if (not isinstance(data, dict) or set(data) != {'profile', 'measured', 'enabled'}
+                        or type(data['enabled']) is not bool or not isinstance(data['measured'], str)
+                        or not isinstance(data['profile'], str) or not re.fullmatch('[a-f0-9]{64}', data['profile'])):
+                    raise ValueError()
+                self.server.state.notices.gemini(antigravity_group, change=data)
+                return self.send(200, b'{"ok":true}')
+            except (ValueError, TypeError, UnicodeError):
+                return self.send(400, b'{"error":"refresh_required"}')
+            except OSError:
+                return self.send(503, b'{"error":"unavailable"}')
         if self.path == '/api/claude-warnings/dismiss':
             try:
                 deadline = RequestDeadline()
@@ -2686,6 +2783,10 @@ def main():
     threading.Thread(target=poll, daemon=True).start()
     def reset_poll():
         while True:
+            try:
+                state.notices.gemini(antigravity_group)
+            except Exception:
+                logging.warning('Could not update Gemini notices')
             try:
                 state.resets.tick()
             except Exception:

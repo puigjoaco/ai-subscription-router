@@ -1061,10 +1061,26 @@ class ClaudeRoutingTests(unittest.TestCase):
 
     def drain(self, *emails, since=NOW):
         (self.root/'claude').mkdir(exist_ok=True)
-        p.write_json(self.root/'claude/draining.json', {e: since for e in emails})
+        rows = {r['email']: r for r in self.rows if r['type'] == 'claude'}
+        for e in emails:
+            rows[e]['priority'] = p.DRAIN
+            rows[e].setdefault('success', 0)
+            rows[e].setdefault('failed', 0)
+        p.write_json(self.root/'claude/draining.json', {e: p.start_drain(rows[e], since) for e in emails})
+
+    def collect(self, now, **changes):
+        status = dict(queue_checked_at=now, queue_complete_since=now-7200, last_success_at=p.stamp(now),
+                      last_run_at=p.stamp(now), failed_spools=0, quarantined_total=0)
+        p.write_json(self.root/'collector-status.json', {**status, **changes})
+
+    def finish(self, now, **page):
+        payload = {'rows': [], 'next': None, 'archived_before': None, **page}
+        with patch.object(p, 'COLLECTOR_STATUS', self.root/'collector-status.json'), \
+                patch.object(p, 'urlopen', return_value=io.BytesIO(json.dumps(payload).encode())) as fetch:
+            p.finish_drains(self.call, self.root/'claude', now)
+            return fetch
 
     def test_draining_account_is_planned_lowest_and_never_preferred(self):
-        self.rows[2]['priority'] = p.DRAIN
         self.drain(A)
         for choice, expected in (({'mode': 'round-robin'}, [p.DRAIN, 0]),
                                  ({'mode': 'earliest-weekly-reset'}, [p.DRAIN, 100]),
@@ -1076,9 +1092,11 @@ class ClaudeRoutingTests(unittest.TestCase):
         self.drain()  # A finished or was turned back on: it returns to the normal plan.
         self.reconcile({'mode': 'round-robin'})
         self.assertEqual([r['priority'] for r in self.rows[2:]], [0, 0])
+        self.drain(A)
+        self.rows[2]['auth_index'] = 'replacement'
+        self.assertEqual(self.reconcile({'mode': 'preferred-account', 'preferred_email': A})['preferred_email'], A)
 
     def test_drain_disables_the_account_once_idle_for_the_binding_ttl(self):
-        used = {'claude0': p.dt.datetime.fromisoformat('2023-11-14T19:13:20-03:00')}  # NOW
         original = copy.deepcopy(self.rows)
         for since, now, row, disabled, kept in (
                 (NOW - 7200, NOW + 1800, {}, False, True),  # used 30 minutes ago
@@ -1088,11 +1106,87 @@ class ClaudeRoutingTests(unittest.TestCase):
             self.rows, self.writes = copy.deepcopy(original), []
             self.rows[2].update(row)
             self.drain(A, since=since)
-            with self.subTest(since=since, now=now, row=row), patch.object(p, 'last_request', used.get):
-                p.finish_drains(self.call, p.inventory_snapshot(self.call), self.root/'claude', now)
+            self.collect(now)
+            with self.subTest(since=since, now=now, row=row):
+                fetch = self.finish(now, rows=[dict(timestamp=p.stamp(NOW), auth_index='claude0', provider='claude')])
+                if fetch.called:
+                    query = app.parse_qs(app.urlsplit(fetch.call_args.args[0].full_url).query)
+                    self.assertEqual(query, dict(since=[p.stamp(now-3600)], account=['claude0'],
+                                                 provider=['claude'], limit=['1']))
                 self.assertEqual(self.rows[2]['disabled'], disabled)
                 self.assertEqual(bool(self.writes), disabled and not row)
                 self.assertEqual(A in p.drains(self.root/'claude'), kept)
+
+    def test_legacy_replaced_and_cancelled_drains_have_no_authority(self):
+        with patch.object(p, 'STATE', self.root):
+            for change in ({'auth_index': 'new'}, {'name': 'new'}, {'created_at': p.stamp(NOW)}, {'priority': 0}, {}):
+                with self.subTest(change=change):
+                    original = self.rows[2].copy()
+                    self.drain(A, since=NOW-7200)
+                    self.rows[2].update(change)
+                    if not change:
+                        p.write_json(self.root/'claude/draining.json', {A: NOW-7200})
+                    self.assertFalse(app.claude_routing_projection(self.rows, 'now')[0]['routing_draining'])
+                    self.assertFalse(self.finish(NOW).called)
+                    self.assertEqual(p.drains(), {})
+                    self.assertFalse(self.writes)
+                    self.rows[2] = original
+
+    def test_drain_rechecks_credential_intent_and_activity_after_usage(self):
+        self.collect(NOW)
+        for change in ({'auth_index': 'new'}, {'priority': 0}, {'success': 1}):
+            self.drain(A, since=NOW-7200)
+            def changed(*_):
+                self.rows[2].update(change)
+                return True
+            with self.subTest(change=change), patch.object(p, 'idle_since', side_effect=changed):
+                self.finish(NOW)
+                self.assertFalse(self.writes)
+        self.finish(NOW)
+        self.assertEqual(p.drains(self.root/'claude')[A]['since'], NOW)
+
+    def test_drain_requires_healthy_complete_evidence_through_the_idle_hour(self):
+        self.rows[2]['failed'] = None
+        self.drain(A, since=NOW-7200)
+        self.collect(NOW-40)
+        self.assertFalse(self.finish(NOW).called)
+        self.assertFalse(self.writes)
+        self.rows[2]['failed'] = 0
+        self.drain(A, since=NOW-3600)
+        for change in ({'queue_checked_at': None}, {'queue_checked_at': NOW-1}, {'queue_complete_since': NOW-3599},
+                       {'failed_spools': 1}, {'last_success_at': p.stamp(NOW-1)}, {'quarantined_total': None}):
+            with self.subTest(change=change):
+                self.collect(NOW, **change)
+                self.assertFalse(self.finish(NOW).called)
+        self.drain(A, since=NOW-7200)
+        self.collect(NOW-60)
+        self.assertFalse(self.finish(NOW).called)
+        self.collect(NOW)
+        for page in ({'archived_before': p.stamp(NOW-100)}, {'rows': None}, {'next': 'more'}):
+            self.assertTrue(self.finish(NOW, **page).called)
+        with patch.object(p, 'idle_since', side_effect=OSError), self.assertRaises(OSError):
+            self.finish(NOW)
+        self.assertFalse(self.writes)
+        self.assertIn(A, p.drains(self.root/'claude'))
+
+    def test_drain_defers_on_late_collection_failure_or_cancellation_and_checks_readback(self):
+        self.drain(A, since=NOW-7200)
+        for change in (lambda: self.collect(NOW, queue_checked_at=None), lambda: self.drain()):
+            self.collect(NOW)
+            with patch.object(p, 'idle_since', side_effect=lambda *_: change() or True):
+                self.finish(NOW)
+            self.assertFalse(self.writes)
+        self.assertFalse(p.drains(self.root/'claude'))
+        self.drain(A, since=NOW-7200)
+        call = self.call
+        def replace_after_patch(path, body=None, method=None):
+            result = call(path, body, method)
+            if method == 'PATCH':
+                self.rows[2]['auth_index'] = 'replacement'
+            return result
+        with patch.object(self, 'call', replace_after_patch), self.assertRaises(p.Hold):
+            self.finish(NOW)
+        self.assertEqual(self.writes, [dict(name='claude0', auth_index='claude0', disabled=True)])
 
     def test_claude_toggle_drains_then_turns_back_on(self):
         state = self.state()

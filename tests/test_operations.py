@@ -46,6 +46,87 @@ class OperationsTests(unittest.TestCase):
                       'last_success_at': self.stamp, 'failed_spools': 0,
                       'quarantined_records': 0, 'quarantine_increased': False}
 
+    def test_gemini_episodes_require_later_confirmed_reading_and_same_profile(self):
+        path = self.path / 'notices.json'
+        store = ops.NoticeStore(path, self.path)
+        limits = [dict(slot='Gemini Models:5h', kind='five_hour', remaining=0, resets_at=self.now + 30),
+                  dict(slot='Gemini Models:weekly', kind='seven_day', remaining=80)]
+        a = dict(usage_status='ok', usage_checked_at=self.stamp, quota_profile='a' * 64, windows=limits)
+        group = lambda: dict(accounts=[a])
+        arm = dict(profile=a['quota_profile'], enabled=True, measured=self.stamp)
+        store.gemini(group, change=arm, now=self.now)
+        low, = store.view()['items']
+        self.assertEqual(low['kind'], 'gemini_low')
+        store = ops.NoticeStore(path, self.path)
+        store.gemini(group, now=self.now+30)
+        self.assertEqual(store.view()['items'], [])
+        self.assertEqual(store.view()['gemini_waiting'], arm['profile'])
+        limits[0].update(remaining=50, resets_at=self.now+1000)
+        limits[1]['remaining'] = 0
+        a['usage_checked_at'] = ops.usage_adapters.stamp(self.now+31)
+        store.gemini(group, now=self.now+32)
+        self.assertEqual(store.view()['items'], [low])
+        limits[1]['remaining'] = 50
+        a['usage_status'] = 'error'
+        store.gemini(group, now=self.now+35)
+        self.assertEqual(store.view()['items'], [])
+        a['usage_status'] = 'ok'
+        a['usage_checked_at'] = self.stamp
+        store.gemini(group, now=self.now+35)
+        self.assertEqual(store.view()['gemini_waiting'], arm['profile'])
+        a['usage_checked_at'] = ops.usage_adapters.stamp(self.now+36)
+        limits[0]['slot'] = 'Gemini:5h'
+        store.gemini(group, now=self.now+36)
+        self.assertEqual(store.view()['gemini_waiting'], arm['profile'])
+        self.assertEqual(store.view()['items'], [])
+        limits[0]['slot'] = 'Gemini Models:5h'
+        store.gemini(group, now=self.now+36)
+        restored, = store.view()['items']
+        self.assertEqual(restored['kind'], 'gemini_available')
+        self.assertIsNone(store.view()['gemini_waiting'])
+        store.update(dict(online=True, accounts=[]), now=self.now+40)
+        store.gemini(group, now=self.now+41)
+        self.assertEqual(store.view()['items'], [restored])
+        a['quota_profile'] = 'b' * 64
+        store.gemini(group, now=self.now+46)
+        self.assertEqual(store.view()['items'], [])
+
+    def test_gemini_mutation_visibility_guards_and_disk_failure(self):
+        store = ops.NoticeStore(self.path / 'notices.json', self.path)
+        payload = dict(profile='a' * 64, enabled=True, measured=self.stamp)
+        a = dict(usage_status='ok', usage_checked_at=self.stamp, quota_profile=payload['profile'],
+                 windows=[dict(slot='Gemini:5h', kind='five_hour', remaining=0),
+                          dict(slot='Gemini:weekly', kind='seven_day', remaining=10)])
+
+        def post(data=payload, **headers):
+            raw = json.dumps(data).encode()
+            handler = object.__new__(app.Handler)
+            handler.path = '/api/gemini/notify'
+            handler.headers = {'Host': 'router.localhost', 'X-Router-Request': '1', 'Content-Type': 'application/json',
+                               'Content-Length': str(len(raw))} | headers
+            handler.server = Mock()
+            handler.server.state.notices = store
+            handler.rfile, handler.connection, handler.send = io.BytesIO(raw), Mock(), Mock()
+            with patch.object(app, 'antigravity_group', return_value=dict(accounts=[a])), \
+                    patch.object(ops.time, 'time', return_value=self.now):
+                handler.do_POST()
+            return handler.send.call_args.args[0]
+
+        for header, code in (({'Origin': 'https://evil.test'}, 403), ({'Host': 'evil.test'}, 421),
+                             ({'X-Router-Read-Only': '1'}, 403), ({'X-Router-Request': '0'}, 403),
+                             ({'Content-Type': 'text/plain'}, 400), ({'Content-Length': '513'}, 400)):
+            self.assertEqual(post(**header), code)
+        for value in (None, {}, dict(payload, enabled=1), dict(payload, measured='old'), dict(payload, extra=1),
+                      dict(payload, profile='b' * 64)):
+            self.assertEqual(post(value), 400)
+        self.assertEqual(store.rows, {})
+        with patch.object(store, 'save', side_effect=OSError()):
+            self.assertEqual(post(), 503)
+            self.assertEqual(store.rows, {})
+        self.assertEqual(post(), 200)
+        self.assertEqual(post(dict(payload, enabled=False)), 200)
+        self.assertIsNone(store.view()['gemini_waiting'])
+
     def test_deliberately_deferred_exhaustion_keeps_health_and_notices_current(self):
         old = ops.dt.datetime.fromtimestamp(self.now - 1800, ops.dt.timezone.utc).isoformat()
         future = ops.dt.datetime.fromtimestamp(self.now + 60, ops.dt.timezone.utc).isoformat()

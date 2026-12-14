@@ -39,6 +39,18 @@ def response(request_id='1234abcd', status=200, *, path='/v1/messages'):
             f'{status} | 500ms | 127.0.0.1 | POST "{path}"')
 
 
+def dns(request_id, provider):
+    return (f'[2026-10-03 00:00:01] [{request_id}] [warn ] [conductor_execution.go:99] '
+            f'upstream execution failed: provider={provider} model=test auth=PRIVATE '
+            'err=dial tcp: lookup PRIVATE on PRIVATE: server misbehaving')
+
+
+def selector(request_id, provider='claude', decision='cache hit', pool='mixed', model=None):
+    model = model or ('claude-test' if provider == 'claude' else 'gpt-test')
+    return (f'[2026-10-03 00:00:01] [{request_id}] [info ] [selector.go:1200] '
+            f'session-affinity: {decision} | session=PRIVATE auth={provider}-PRIVATE provider={pool} model={model}')
+
+
 class UsageFixture(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -64,6 +76,10 @@ class FailureTests(UsageFixture):
             ({'status_code': 500}, 'server_error'), ({'status_code': 503}, 'server_error'),
             ({'status_code': 408}, 'timeout'), ({'status_code': 504}, 'timeout'),
             ({'status_code': 500, 'body': 'context deadline exceeded'}, 'timeout'),
+            ({'status_code': 500, 'body': 'dial tcp: lookup PRIVATE on PRIVATE: server misbehaving'}, 'dns'),
+            ({'body': '{"error":{"message":"lookup PRIVATE on PRIVATE: read udp PRIVATE: i/o timeout"}}'}, 'dns'),
+            ({'body': 'lookup PRIVATE: no such host'}, 'dns'),
+            ({'body': 'lookup took too long: i/o timeout'}, 'timeout'),
             ({'body': 'read tcp PRIVATE: i/o timeout'}, 'timeout'),
             ({'body': 'upstream timed out'}, 'timeout'),
             ({'status_code': 499}, 'cancelled'),
@@ -168,7 +184,7 @@ class FailureTests(UsageFixture):
                    dict(timestamp='2026-10-03T02:59:59Z', failed=True, fail={'status_code':503})]
         with contextlib.closing(collector.connect(self.db)) as con:
             self.replay(con, records)
-        expected = dict(rate_limit=1, capacity=1, auth=1, server_error=0, timeout=0, cancelled=0, other=0, unknown=1)
+        expected = dict(rate_limit=1, capacity=1, auth=1, server_error=0, dns=0, timeout=0, cancelled=0, other=0, unknown=1)
         report = app.usage_summary(START, self.db)
         self.assertEqual(report['failure_counts'], expected)
         self.assertEqual(report['providers']['claude']['failure_counts']['auth'], 1)
@@ -271,10 +287,14 @@ class JournalTests(UsageFixture):
             self.assertTrue(outcomes.collect(self.db)['coverage_gap'])
         self.assertEqual(state(), (later['__CURSOR'], outcomes.journal_position(later)[1]))
         self.assertNotEqual(state()[1], first_since)
+        report = app.usage_summary(START, self.db)['retry_recovery']
+        self.assertTrue(report['partial'])
+        self.assertEqual(report['recovered_requests'], 0)  # Never join across the gap.
         with patch.object(outcomes, 'cursor_reachable', return_value=False), \
                 patch.object(outcomes.subprocess, 'Popen', return_value=Process([])):
             self.assertTrue(outcomes.collect(self.db)['coverage_gap'])
         self.assertGreater(state()[1], outcomes.journal_position(later)[1])
+        self.assertEqual(app.usage_summary(START, self.db)['retry_recovery']['recovered_requests'], 0)
 
     def test_parser_reduces_only_allowlisted_request_evidence(self):
         event = outcomes.reduce_entry(entry(1, upstream()))
@@ -306,6 +326,8 @@ class JournalTests(UsageFixture):
             view = app.usage_retry_recovery(con, START)
             self.assertTrue(view['available'])
             self.assertEqual((view['recovered_requests'], view['recovered_upstream_429s']), (1, 2))
+            self.assertEqual((view['final_429_after_retry'], view['final_429_without_retry_evidence']), (1, 0))
+            self.assertEqual(view['upstream_429s'], 4)  # Includes the final 500, excludes incomplete/ambiguous/101.
             later = app.usage_retry_recovery(con, '2026-10-03T03:00:04Z')
             self.assertEqual((later['recovered_requests'], later['recovered_upstream_429s']), (0, 0))
             # Recovery becomes visible once a later batch supplies the completion.
@@ -313,6 +335,96 @@ class JournalTests(UsageFixture):
             self.assertEqual(app.usage_retry_recovery(con, START)['recovered_requests'], 2)
             self.assertNotIn('PRIVATE', '\n'.join(con.iterdump()))
         self.assertEqual(app.usage_summary(START, self.db)['retry_recovery']['recovered_requests'], 2)
+
+    def test_journal_counts_final_429s_once_without_using_usage_as_a_denominator(self):
+        events = []
+        for n in range(92):
+            rid = f'{n:08x}'
+            for _ in range(4 if n == 13 else int(n < 14)):
+                events.append(entry(len(events), upstream(rid)))
+            events.append(entry(len(events), response(rid, 200 if n < 10 else 429)))
+        with contextlib.closing(collector.connect(self.db)) as con:
+            self.replay(con, [dict(timestamp=START, failed=True, fail={'status_code':429})] * 5)
+            outcomes.ingest_entries(con, events)
+            report = app.usage_summary(START, self.db)
+            self.assertEqual(report['failure_counts']['rate_limit'], 5)
+            view = report['retry_recovery']
+            self.assertEqual((view['recovered_requests'], view['final_429_after_retry'],
+                              view['final_429_without_retry_evidence'], view['upstream_429s']), (10, 4, 78, 17))
+            self.assertFalse(view['partial'])
+            self.assertTrue(app.usage_retry_recovery(con, '2026-10-01T00:00:00Z')['partial'])
+            outcomes.ingest_entries(con, [entry(200, response('0000005b', 429))])
+            self.assertEqual(app.usage_retry_recovery(con, START)['final_429_without_retry_evidence'], 77)
+
+    def test_incomplete_journal_data_does_not_take_down_usage(self):
+        with contextlib.closing(collector.connect(self.db)) as con:
+            self.replay(con, [dict(timestamp=START, failed=True, fail={'body': 'lookup PRIVATE: no such host'})])
+            outcomes.ingest_entries(con, [entry(1, response())])
+            for sql in ("UPDATE usage_journal_state SET last_scanned_at='bad'", 'DROP TABLE usage_retry_events'):
+                with con:
+                    con.execute(sql)
+                report = app.usage_summary(START, self.db)
+                self.assertEqual(report['failure_counts']['dns'], 1)
+                self.assertFalse(report['retry_recovery']['available'])
+                self.assertIsNone(report['retry_recovery']['dns_incident'])
+
+    def live_view(self, con, seconds=90, start=START):
+        now = dt.datetime.fromisoformat(START) + dt.timedelta(seconds=seconds)
+        con.execute('UPDATE usage_journal_state SET last_scanned_at=?', (now.isoformat(),))
+        with patch.object(app, 'utcnow', return_value=now.isoformat()):
+            return app.usage_retry_recovery(con, start)
+
+    def test_dns_clusters_distinct_failed_requests_recover_per_service_and_expire(self):
+        events = [entry(n, dns('11111111', 'codex')) for n in range(12)]
+        events += [entry(12, response('11111111', 500)), entry(13, dns('22222222', 'claude')),
+                   entry(14, response('22222222', 500)), entry(15, dns('33333333', 'claude')),
+                   entry(16, response('33333333', 200)), entry(17, dns('44444444', 'codex')),
+                   entry(18, response('44444444', 101))]
+        with contextlib.closing(collector.connect(self.db)) as con:
+            outcomes.ingest_entries(con, events)
+            self.assertIsNone(self.live_view(con)['dns_incident'])
+            outcomes.ingest_entries(con, [entry(19, dns('55555555', 'claude')), entry(20, response('55555555', 500))])
+            signal = self.live_view(con, start='2026-10-03T03:01:00Z')['dns_incident']
+            self.assertEqual(signal['pending'], ['claude','codex'])
+            self.assertEqual(signal['since'], outcomes.journal_position(events[12])[1])
+            self.assertIsNotNone(signal['last_success_at']['claude'])
+            with patch.object(app, 'utcnow', return_value='2026-10-03T03:06:00+00:00'):
+                self.assertIsNone(app.usage_retry_recovery(con, START)['dns_incident'])
+            self.assertIsNone(self.live_view(con, 1200)['dns_incident'])
+            outcomes.ingest_entries(con, [entry(21, selector('66666666')), entry(22, response('66666666')),
+                entry(23, selector('77777777', 'codex')), entry(24, response('77777777'), invocation='b'*32)])
+            self.assertEqual(self.live_view(con)['dns_incident']['pending'], ['codex'])
+            outcomes.ingest_entries(con, [entry(25, response('77777777'))])
+            self.assertIsNone(self.live_view(con)['dns_incident'])
+            self.assertNotIn('PRIVATE', '\n'.join(con.iterdump()))
+
+    def test_session_counts_require_one_verified_selector_and_one_later_http_completion(self):
+        events = []
+        for n, args in enumerate([{}, dict(provider='codex', decision='cache miss, new binding'),
+                                  dict(pool='claude'), dict(model='gpt-test'), dict(pool='other'),
+                                  dict(decision='cache hit but auth unavailable, reselected')]):
+            rid = f'{n:08x}'
+            events.extend([entry(2*n, selector(rid, **args)), entry(2*n+1, response(rid))])
+        events += [entry(12, selector('66666666')), entry(13, selector('66666666', 'codex')),
+                   entry(14, response('66666666')), entry(15, selector('77777777')), entry(16, response('77777777', 101)),
+                   entry(17, selector('88888888')), entry(18, response('88888888')), entry(19, response('88888888')),
+                   entry(20, response('99999999')), entry(21, selector('99999999'))]
+        with contextlib.closing(collector.connect(self.db)) as con:
+            outcomes.ingest_entries(con, events)
+            view = self.live_view(con)
+            self.assertEqual(view['sessions'], dict(claude=dict(reused=2, new_binding=0),
+                                                    codex=dict(reused=0, new_binding=1)))
+            self.assertEqual(view['sessions_since'], outcomes.journal_position(events[1])[1])
+            self.assertEqual(self.live_view(con, 24*3600+60)['sessions'], {})
+            self.assertNotIn('PRIVATE', '\n'.join(con.iterdump()) + json.dumps(view))
+
+    def test_dns_requires_two_services_within_one_minute(self):
+        with contextlib.closing(collector.connect(self.db)) as con:
+            for second in (0, 3, 6, 70):
+                rid = f'{second:08x}'
+                outcomes.ingest_entries(con, [entry(second, dns(rid, 'claude' if second == 70 else 'codex')),
+                                             entry(second+1, response(rid, 500))])
+            self.assertIsNone(self.live_view(con)['dns_incident'])
 
     def test_cursor_and_events_commit_together_and_stream_failure_keeps_previous_checkpoint(self):
         with contextlib.closing(collector.connect(self.db)) as con:
@@ -334,6 +446,7 @@ class JournalTests(UsageFixture):
 
             with self.assertRaises(RuntimeError):
                 outcomes.ingest_entries(con, interrupted(), batch_size=2)
+            self.assertTrue(app.usage_retry_recovery(con, START)['partial'])
             self.assertEqual(con.execute('SELECT cursor FROM usage_journal_state').fetchone()[0], 's=fixture;i=2')
             self.assertEqual(con.execute('SELECT count(*) FROM usage_retry_events').fetchone()[0], 2)
             outcomes.ingest_entries(con, [entry(3, upstream('11111111')), entry(4, response('11111111'))])

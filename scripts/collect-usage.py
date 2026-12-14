@@ -22,6 +22,7 @@ from usage_time import timestamp_key
 
 DB = Path('/var/lib/personal-codex-router/usage.sqlite3')
 KEY = Path('/etc/cliproxyapi/dashboard-management-key')
+QUEUE_LIMIT = 1000
 # T3's Antigravity calls bypass the gateway; collect-antigravity-usage.py hands them over here.
 ANTIGRAVITY = Path('/var/lib/personal-codex-router-watch/antigravity-requests.json')
 ANTIGRAVITY_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-\d{1,9}'
@@ -29,8 +30,11 @@ CACHE_TOKEN_FIELDS = ('cache_read_tokens', 'cache_creation_tokens')
 TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_tokens', *CACHE_TOKEN_FIELDS, 'total_tokens')
 TEXT_FIELDS = ('timestamp', 'provider', 'model', 'auth_index')
 TIER_FIELDS = ('service_tier', 'response_service_tier')
-FAILURE_KINDS = ('rate_limit', 'capacity', 'auth', 'server_error', 'timeout',
+FAILURE_KINDS = ('rate_limit', 'capacity', 'auth', 'server_error', 'dns', 'timeout',
                  'cancelled', 'other', 'unknown')
+DNS_ERROR = re.compile(r'\blookup \S+(?: on \S+)?: (?:no such host|server misbehaving|'
+                       r'i/o timeout|read udp|dial udp|temporary failure in name resolution|'
+                       r'connection refused|network is unreachable|context deadline exceeded)\b', re.I)
 FAILURE_CODES = {
     'rate_limit_exceeded': 'rate_limit', 'rate_limit_error': 'rate_limit',
     'usage_limit_reached': 'rate_limit', 'server_is_overloaded': 'capacity',
@@ -85,6 +89,8 @@ def failure_metadata(record):
         kind = 'capacity'
     elif re.search(r'\b(context cancel(?:ed|led)|client cancel(?:ed|led)|request cancel(?:ed|led))\b', text):
         kind = 'cancelled'
+    elif DNS_ERROR.search(text):
+        kind = 'dns'
     elif re.search(r'\b(context deadline exceeded|i/o timeout|timed out|request timeout)\b', text):
         kind = 'timeout'
     elif re.search(r'\b(rate limit exceeded|rate_limit_exceeded|rate_limit_error)\b', text):
@@ -293,6 +299,10 @@ def connect(db):
             ON usage_retry_events(invocation_id, request_id, id)''')
         con.execute('''CREATE INDEX IF NOT EXISTS usage_retry_events_429
             ON usage_retry_events(invocation_id, request_id) WHERE event_kind='upstream_429' ''')
+        con.execute('''CREATE INDEX IF NOT EXISTS usage_http_429
+            ON usage_retry_events(invocation_id, request_id) WHERE status_code=429''')
+        con.execute('''CREATE INDEX IF NOT EXISTS usage_http_time
+            ON usage_retry_events(replace(timestamp,'Z','+00:00')) WHERE event_kind='response' ''')
         con.execute('''CREATE TABLE IF NOT EXISTS usage_journal_state (
             id INTEGER PRIMARY KEY CHECK (id = 1), cursor TEXT NOT NULL,
             since TEXT NOT NULL, last_event_at TEXT NOT NULL, last_scanned_at TEXT NOT NULL)''')
@@ -438,19 +448,39 @@ def replay_spool(con, path):
     return saved, quarantined, 0
 
 
-def write_status(db, con, directory, successful):
-    path = db.with_name('collector-status.json')
+def read_status(path):
     try:
         previous = json.loads(path.read_text())
-        last_success = previous.get('last_success_at') if isinstance(previous, dict) else None
+        return previous if isinstance(previous, dict) else {}
     except (OSError, ValueError):
-        last_success = None
+        return {}
+
+
+def write_status(db, con, directory, successful, queue_checked_at=None, previous=None):
+    path = db.with_name('collector-status.json')
+    if previous is None:
+        previous = read_status(path)
+    last_success = previous.get('last_success_at')
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     failed = directory / 'failed'
     data = {'quarantined_total': (con.execute('SELECT count(*) FROM usage_quarantine').fetchone()[0]
                                   if con is not None else None),
             'failed_spools': sum(p.is_file() for p in failed.iterdir()) if failed.exists() else 0,
-            'last_success_at': stamp if successful else last_success, 'last_run_at': stamp}
+            'last_success_at': stamp if successful else last_success, 'last_run_at': stamp,
+            'queue_checked_at': None, 'queue_complete_since': None}
+    # A failed or truncated run breaks the interval in which absence of usage
+    # can establish idle time. Allow two missed ticks of the 15-second timer.
+    if successful and queue_checked_at is not None and not data['failed_spools']:
+        data['queue_checked_at'] = data['queue_complete_since'] = queue_checked_at
+        since, last = previous.get('queue_complete_since'), previous.get('queue_checked_at')
+        if (type(since) in (float, int) and type(last) in (float, int)
+                and 0 < since <= last <= queue_checked_at <= last + 45
+                and previous.get('quarantined_total') == data['quarantined_total']):
+            data['queue_complete_since'] = since
+    publish_status(path, data)
+
+
+def publish_status(path, data):
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
@@ -485,8 +515,11 @@ def collect(db=DB, key_path=KEY, lock_timeout=15, antigravity=None):
                 time.sleep(0.1)
         con = None
         successful = False
+        queue_checked_at = None
+        previous = None
         try:
             con = connect(db)
+            previous_id, = con.execute('SELECT coalesce(max(id), 0) FROM usage').fetchone()
             if antigravity:
                 stage_antigravity(con, directory, antigravity)
             for path in sorted(directory.iterdir()):
@@ -498,20 +531,35 @@ def collect(db=DB, key_path=KEY, lock_timeout=15, antigravity=None):
             key = key_path.read_text().strip()
             # Reserve a writable transaction before the destructive queue read.
             con.execute('BEGIN IMMEDIATE')
-            req = urllib.request.Request('http://127.0.0.1:8317/v0/management/usage-queue?count=1000',
+            req = urllib.request.Request(f'http://127.0.0.1:8317/v0/management/usage-queue?count={QUEUE_LIMIT}',
                                          headers={'Authorization': 'Bearer ' + key})
+            # A crash after the destructive read but before the durable spool
+            # must break the idle interval, even if the timer retries promptly.
+            status = db.with_name('collector-status.json')
+            previous = read_status(status)
+            if previous.get('queue_checked_at') is not None:
+                publish_status(status, dict(previous, queue_checked_at=None, queue_complete_since=None))
+            started = time.time()
             path = spool_response(directory, req)
             count, rejected, broken = replay_spool(con, path)
             saved += count
             quarantined += rejected
             failed += broken
+            # Missing timestamps and account identifiers disappear from filtered history.
+            if (count < QUEUE_LIMIT and not quarantined and not failed
+                    and not con.execute("""SELECT 1 FROM usage WHERE id > ? AND
+                        (trim(coalesce(provider,'')) IN ('','None') OR
+                        (provider='claude' AND (request_time IS NULL OR coalesce(auth_index, '') IN ('', 'None')
+                             OR auth_index GLOB '*[^A-Za-z0-9_-]*'))) LIMIT 1""",
+                                        (previous_id,)).fetchone()):
+                queue_checked_at = started
             successful = True
         finally:
             try:
                 if con is not None:
                     con.rollback()
                 # Publish committed aggregates while still holding the collector lock.
-                write_status(db, con, directory, successful)
+                write_status(db, con, directory, successful, queue_checked_at, previous)
             finally:
                 if con is not None:
                     con.close()
