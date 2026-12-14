@@ -67,6 +67,14 @@ reading with a later reset needs none, and this read does not force a profile re
 Failed reads back off exponentially up to one day.
 Provider Retry-After and the scheduled-429 minimum remain minimum delays.
 
+For Codex, the 60-second dashboard poll can also bring the next usage GET
+forward before the announced reset. Exhausted or automatically paused
+accounts are eligible 60 seconds after the last endpoint attempt when the
+pool has no usable included allowance, or 15 minutes later when it does.
+New traffic headers do not restart this timer. Manual routing exclusions
+skip this extra check. A failed check follows the retry budget even if
+the retained reading shows a reset days away.
+
 For Claude, a due event reads OAuth profile before usage. Profile and usage have
 separate endpoint budgets; a blocked or failed profile does not prevent an
 otherwise permitted usage read. A successful profile event marks usage due once,

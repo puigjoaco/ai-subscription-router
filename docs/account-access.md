@@ -96,12 +96,17 @@ Codex requests fail while it is paused, until allowance returns or spending is
 turned on. The off setting always keeps the Credits fact visible, showing `0`
 when no balance is reported. Read-only viewers see the fact without its control.
 
-Response headers update allowance on the 60-second dashboard poll. The pause
-normally follows the next observation while requests flow. In-flight requests
-and requests before detection can still spend credits. After upgrading a plan,
-**Refresh usage** on that account applies the new reading to the whole pool.
-Full usage reads otherwise run about a day apart, with an exhausted window rechecked just after its latest reset
-(about one to two minutes including the poll). Provider retry limits still apply.
+The dashboard service checks for returning allowance even when the browser is
+closed. Once OpenAI reports an upgrade or refill, the router normally detects
+it within one to two minutes if no participating account has usable allowance.
+It restores that account before putting credit-backed routes on standby.
+Requests already in flight or sent before detection can still spend credits.
+
+While another plan has allowance, exhausted accounts are rechecked about
+every 15 minutes. These checks include automatic pauses and skip accounts
+you turned off. Traffic headers and scheduled reset checks can update usage
+sooner. Failed reads and provider retry limits can delay detection.
+**Refresh usage** is optional and applies the new reading to the whole pool.
 
 The private `/var/lib/personal-codex-router/credit-spending-controls.json` file
 (mode `0600`, atomic writes) stores each email's `spend_credits` choice and any

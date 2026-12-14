@@ -376,6 +376,50 @@ class APIAndLifecycleTests(unittest.TestCase):
         return [(body['auth_index'], body['disabled']) for path, body, _ in self.calls
                 if path == '/auth-files/status']
 
+    def test_poll_detects_early_refill_and_moves_off_credits_without_manual_refresh(self):
+        b = record('b')
+        self.rows.extend([b, record('c', disabled=True)])
+        self.guard.update(b['email'], spend_credits=False)
+        self.state.codex_billing = Mock()
+        self.state.resets.fetch = Mock()
+        elapsed = 0
+        self.state.usage_cache = usage.UsageCache(clock=lambda: elapsed, wall_clock=lambda: NOW + elapsed)
+        reads = []
+        def gateway(path, body=None, **kw):
+            if path == '/config':
+                return {}
+            if path != '/api-call':
+                return self.call(path, body, **kw)
+            key = body['auth_index']
+            reads.append((elapsed, key))
+            used = 0 if key == 'b' and elapsed >= 59 else 100
+            window = dict(used_percent=used, limit_window_seconds=604800, reset_at=NOW+500000)
+            return dict(status_code=200, body=dict(plan_type='pro', credits=dict(has_credits=True, balance=10),
+                        rate_limit=dict(allowed=used < 100, primary_window=window)))
+        def poll(at, expected):
+            nonlocal elapsed
+            elapsed = at
+            reads.clear()
+            self.state._fetch()
+            self.assertTrue(self.state.data['online'])
+            self.assertCountEqual(reads, [(at, key) for key in expected])
+            return [a['availability']['state'] for a in self.state.data['accounts']]
+        with patch.object(server, 'api', side_effect=gateway), patch.object(policy, 'reconcile'), \
+                patch.object(server, 'utcnow', side_effect=lambda: usage.stamp(NOW + elapsed)), \
+                patch.object(server.time, 'time', side_effect=lambda: NOW + elapsed), \
+                patch.object(self.state, 'refresh_catalogs'), patch.object(self.state.models_cache, 'refresh'):
+            self.assertEqual(poll(0, 'abc'), ['on_credits', 'paused', 'disabled'])
+            poll(59, '')
+            self.assertEqual(self.patches(), [('b', True)])
+            self.assertEqual(poll(60, 'ab'), ['paused', 'ready', 'disabled'])
+            self.assertEqual(self.patches(), [('b', True), ('b', False), ('a', True)])
+            self.assertTrue(self.guard.view(self.row)['enabled'])
+            self.assertFalse(self.guard.view(b)['enabled'])
+            poll(120, '')
+            poll(959, '')
+            self.assertEqual(poll(960, 'a'), ['paused', 'ready', 'disabled'])
+            self.assertEqual(len(self.patches()), 3)
+
     def test_new_subscription_retires_credit_route_and_restores_fallback(self):
         b = record('b')
         self.rows.append(b)

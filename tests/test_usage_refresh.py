@@ -151,6 +151,57 @@ class GatewayBudgetTests(unittest.TestCase):
         server.fetch_account(account('codex'), call=self.call, cache=self.cache)
         self.assertEqual(self.call.call_count, 2)
 
+    def test_codex_refill_failures_retry_before_old_reset_but_obey_backoff(self):
+        row = account('codex')
+        for failure, delay in ((dict(status_code=503), 300), (dict(status_code=200, body={}), 300),
+                               (dict(status_code=429), 3600),
+                               (dict(status_code=429, header={'Retry-After': '7200'}), 7200)):
+            with self.subTest(failure=failure):
+                self.elapsed = 0
+                cache = usage.UsageCache(clock=lambda: self.elapsed, wall_clock=lambda: NOW + self.elapsed,
+                                         jitter=lambda: 0)
+                call = Mock(side_effect=[dict(status_code=200, body=codex_body(reset=NOW+15000)),
+                                         failure, dict(status_code=200, body=codex_body(used=10, reset=NOW+15000))])
+                def poll(at):
+                    self.elapsed = at
+                    cache.check_codex_refill(row, paused=False, has_allowance=False)
+                    return server.fetch_account(row, call=call, cache=cache)
+                self.assertEqual(poll(0)['windows'][0]['remaining'], 0)
+                self.assertTrue(poll(60)['quota_error'])
+                self.assertTrue(poll(60 + delay - 1)['quota_error'])
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual(poll(60 + delay)['windows'][0]['remaining'], 90)
+                self.assertEqual(call.call_count, 3)
+
+    def test_codex_refill_tracks_the_endpoint_and_matching_workspace(self):
+        row = dict(account('codex'), chatgpt_account_id='first')
+        body = codex_body(used=95)
+        body['rate_limit']['allowed'] = False
+        self.call.return_value['body'] = body
+        server.fetch_account(row, call=self.call, cache=self.cache, manual=True)
+        self.elapsed = 59
+        self.cache.check_codex_refill(row, paused=False, has_allowance=False)
+        with self.assertRaises(usage.RefreshError):
+            server.fetch_account(row, call=self.call, cache=self.cache, manual=True)
+        self.elapsed = 60
+        self.cache.check_codex_refill(dict(row, chatgpt_account_id='second'), paused=True, has_allowance=False)
+        server.fetch_account(row, call=self.call, cache=self.cache)
+        self.call.assert_called_once()
+        self.cache.check_codex_refill(row, paused=False, has_allowance=False)
+        server.fetch_account(row, call=self.call, cache=self.cache)
+        self.assertEqual(self.call.call_count, 2)
+        self.elapsed = 119
+        row['quota'] = dict(observed_at=usage.stamp(NOW + self.elapsed), signals={
+            'X-Codex-Primary-Used-Percent': '100', 'X-Codex-Primary-Window-Minutes': '300',
+            'X-Codex-Primary-Reset-At': str(NOW + 600)})
+        view = server.fetch_account(row, call=self.call, cache=self.cache)
+        self.assertEqual(view['usage_source'], 'headers')
+        self.elapsed = 120
+        self.cache.check_codex_refill(row, paused=False, has_allowance=False)
+        self.call.return_value['body'] = codex_body(used=0)
+        self.assertEqual(server.fetch_account(row, call=self.call, cache=self.cache)['windows'][0]['remaining'], 100)
+        self.assertEqual(self.call.call_count, 3)
+
     def test_exhausted_last_success_failure_keeps_reset_deadline(self):
         self.cache.jitter = lambda: 30
         self.call.return_value['body'] = claude_body(100, reset=NOW + 90000)

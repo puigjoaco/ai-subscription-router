@@ -515,6 +515,27 @@ class UsageCache:
                 entry['due'] = entry.get('provider_due', 0)
                 entry['invalidated'] = entry['inflight']
 
+    @staticmethod
+    def _codex_spent(view):
+        return any(w.get('remaining') == 0 or w.get('status') == 'rejected'
+                   for w in view.get('windows', []))
+
+    def check_codex_refill(self, file, *, paused, has_allowance):
+        """Bring forward the next usage GET for an exhausted participating account."""
+        if file.get('type') != 'codex' or (file.get('disabled') and not paused):
+            return
+        with self.lock:
+            entry = self.entries.get(('codex', file.get('auth_index')))
+            if (not entry or entry['binding'] != observation_binding(file)
+                    or entry['inflight'] or entry['failures'] or 'started' not in entry):
+                return
+            # Only an endpoint attempt counts here. Traffic on credits can keep
+            # updating the header timestamp even while another plan is restored.
+            interval = 900 if has_allowance else 60
+            now = self.clock()
+            if now >= entry['started'] + interval and (paused or self._codex_spent(entry['view'])):
+                entry['due'] = min(entry['due'], now)
+
     def signed_in(self, file):
         # A confirmed sign-in replaced the credential an earlier 401 was read with.
         with self.lock:
@@ -759,7 +780,8 @@ class UsageCache:
                 return copy.deepcopy(entry['view']) if entry['binding'] == binding else empty
             view = copy.deepcopy(entry['view']) if entry['binding'] == binding else empty
             self.pending.discard(key)
-            entry.update(inflight=True, binding=binding, view=copy.deepcopy(view), read_at=self.wall_clock())
+            entry.update(inflight=True, binding=binding, view=copy.deepcopy(view),
+                         read_at=self.wall_clock(), started=self.clock())
         view['attempted_at'] = stamp(self.wall_clock())
         wait = 0
         provider_wait = 0
@@ -780,6 +802,11 @@ class UsageCache:
                 raise ValueError('http')
             normalizer = normalize or (normalize_claude if file['type'] == 'claude' else normalize_xai)
             normalized = normalizer(response.get('body'))
+            # An empty response must not turn an exhausted account into a
+            # successful idle read and postpone the next check for a day.
+            if (file['type'] == 'codex' and self._codex_spent(view)
+                    and not any(number(w.get('remaining')) for w in normalized['windows'])):
+                raise ValueError('no_usage_data')
             if not normalized['windows'] and file['type'] != 'codex' and not self.allow_empty:
                 raise ValueError('no_usage_data')
             if file['type'] == 'claude' and normalize is None and 'extra_usage' not in record(response.get('body')):
@@ -816,6 +843,10 @@ class UsageCache:
                 normal = self.interval or (86400 + self.daily_jitter() if success and file['type'] in ('codex', 'claude') else INTERVAL)
                 jitter = self.jitter()
                 delay = exhausted_delay(view['windows'], self.wall_clock())
+                # A failed recheck retains the old windows. Retry on the error
+                # budget instead of waiting days for their original reset.
+                if not success and file['type'] == 'codex':
+                    delay = None
                 scheduled = normal + (0 if file['type'] == 'codex' or normal >= 86400 else jitter) if delay is None else delay
                 local_backoff = backoff + jitter if backoff else 0
                 retry_wait = wait + jitter if wait and (rate_limited or delay is None) else wait
