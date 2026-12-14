@@ -273,6 +273,18 @@ class HeaderTests(unittest.TestCase):
                 import t3_usage
                 self.assertIsNone(t3_usage.claude_body(view, NOW))
 
+    def test_codex_workspace_replacement_keeps_budget_but_not_the_old_balance(self):
+        row = dict(file('codex'), id_token={'chatgpt_account_id': 'workspace-a'})
+        body = {'rate_limit': {'primary_window': dict(used_percent=25, limit_window_seconds=18000, reset_at=NOW+3000)}}
+        call = Mock(return_value=dict(status_code=200, body=body))
+        first = server.fetch_account(row, call=call, cache=self.cache)
+        self.assertEqual(first['windows'][0]['remaining'], 75)
+        row['id_token'] = {'chatgpt_account_id': 'workspace-b'}
+        self.assertIsNone(self.cache.cached(row))
+        second = server.fetch_account(row, call=call, cache=self.cache)
+        self.assertEqual(second['windows'], [])
+        call.assert_called_once()
+
     def test_codex_header_slots_and_relative_reset_bind_t3_and_keep_access(self):
         row = file('codex')
         row['quota'] = dict(observed_at=usage.stamp(NOW), signals={

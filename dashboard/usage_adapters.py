@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import api_keys
+import account_access
 
 INTERVAL = 300
 MAX_AGE = 900
@@ -334,6 +335,14 @@ def active_primary_watch(watch, now):
             and watch.get('independent_windows') is False and (recent or cooling))
 
 
+def observation_binding(file, access_identity=None):
+    pair = (file.get('name'), file.get('email'))
+    if file.get('type') == 'codex':
+        # The same login can switch workspaces without changing its auth index.
+        return pair + (access_identity or account_access.identity(file),)
+    return pair
+
+
 class UsageCache:
     """One in-flight request, scheduled budget and manual budget per credential.
 
@@ -510,7 +519,7 @@ class UsageCache:
         # A confirmed sign-in replaced the credential an earlier 401 was read with.
         with self.lock:
             entry = self.entries.get((file.get('type'), file.get('auth_index')))
-            if entry is not None and entry['binding'] == (file.get('name'), file.get('email')):
+            if entry is not None and entry['binding'] == observation_binding(file):
                 entry['view'].pop('auth_state', None)
         self.due_now(file)
 
@@ -519,16 +528,16 @@ class UsageCache:
         key = (file.get('type'), file.get('auth_index'))
         with self.lock:
             entry = self.entries.get(key)
-            if not entry or entry['binding'] != (file.get('name'), file.get('email')):
+            if not entry or entry['binding'] != observation_binding(file):
                 return False
             self._events(key, entry, file, entry['view'].get('windows', []))
             return not entry['inflight'] and self.clock() >= max(
                 entry['due'], entry.get('provider_due', 0), entry.get('scheduled_retry_due', 0))
 
-    def recovery_view(self, file):
+    def recovery_view(self, file, access_identity=None):
         with self.lock:
             entry = self.entries.get((file.get('type'), file.get('auth_index')), {})
-            if entry.get('binding') != (file.get('name'), file.get('email')):
+            if entry.get('binding') != observation_binding(file, access_identity):
                 return None
             return copy.deepcopy(entry.get('last_recovery'))
 
@@ -546,14 +555,14 @@ class UsageCache:
             retried = self.model_retries.get(key)
             if retried and not 0 <= now - retried[1] <= MODEL_BLOCK_QUIET:
                 del self.model_retries[key]
-                if not cooled_down(file, now) and entry.get('binding') == (file.get('name'), file.get('email')):
+                if not cooled_down(file, now) and entry.get('binding') == observation_binding(file):
                     # The released block stayed away: read the allowance it now has, once.
                     self.pending.add(key)
                     entry['due'] = entry.get('provider_due', 0)
                     entry['invalidated'] = entry['inflight']
             episode, view = entry.get('episode'), entry.get('view', {})
             if (not episode or not cooled_down(file, now)
-                    or entry.get('binding') != (file.get('name'), file.get('email'))):
+                    or entry.get('binding') != observation_binding(file)):
                 return
             previous = episode.get('recovery')
             proven = previous is None and self._allowance_proven(
@@ -660,16 +669,16 @@ class UsageCache:
     def cached(self, file):
         with self.lock:
             entry = self.entries.get((file.get('type'), file.get('auth_index')))
-            if entry and entry['binding'] == (file.get('name'), file.get('email')):
+            if entry and entry['binding'] == observation_binding(file):
                 return copy.deepcopy(entry['view'])
         return None
 
     def fetch(self, file, call, *, runtime_rows=(), watched=(), manual=False, force=False,
               request_body=None, normalize=None, provider_retry_at=None, event_windows=()):
         # Aliases for one auth_index share the budget but never inherit another
-        # filename/email binding's observation.
+        # account or workspace's observation.
         key = (file.get('type'), file.get('auth_index'))
-        binding = (file.get('name'), file.get('email'))
+        binding = observation_binding(file)
         empty = dict(key=file.get('name'), auth_index=file.get('auth_index'),
                      provider=file.get('type'), email=file.get('email'), id=file.get('name'),
                      windows=[], status='unavailable', error=None, checked_at=None,

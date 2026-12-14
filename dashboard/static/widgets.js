@@ -697,8 +697,9 @@ function allowanceStale(ctx, w, a) {
     : now - measured <= 900000 || now <= Date.parse(a?.fresh_until);
   return fresh ? 0 : age;
 }
-const leftText = r => r == null ? '—' : r > 0 && r < 1 ? '<1' : String(Math.round(r));
-const usedText = (w, rem) => rem == null || !isNum(w.used) ? '' : (w.used > 99 && w.used < 100 ? '>99' : Math.round(w.used)) + '%';
+const leftText = r => r == null ? '—' : r > 0 && r < 1 ? '<1' : r > 99.9 && r < 100 ? '>99' : nf.format(Math.round(r * 10) / 10);
+const usedText = (w, rem) => rem == null || !isNum(w.used) ? '' :
+  (w.used > 99 && w.used < 100 ? '>99' : w.used > 0 && w.used < .1 ? '<0.1' : nf.format(Math.round(w.used * 10) / 10)) + '%';
 function allowanceReading(ctx, l, now) {
   const {w, a} = l, stale = allowanceStale(ctx, w, a);
   const rem = stale ? null : remainingOf(w);

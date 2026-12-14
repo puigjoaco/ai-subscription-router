@@ -182,6 +182,9 @@ def reduce_record(record):
     for field in TEXT_FIELDS:
         if field in record:
             value = record[field]
+            # A coerced identifier such as "False" would escape the idle coverage check.
+            if field in ('provider', 'auth_index') and not isinstance(value, str):
+                value = ''
             result[field] = (invalid_type(value) if isinstance(value, (dict, list))
                              else str(value)[:256])
     for field in TIER_FIELDS:

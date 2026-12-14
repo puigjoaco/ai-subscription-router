@@ -629,7 +629,7 @@ function accountReason(provider,a,g) {
   if(!unconfirmed && r?.['session-affinity']===true)
     lines.push('Existing chats can stay on their original account'+(r['session-affinity-ttl'] ? ' · idle timeout '+String(r['session-affinity-ttl']).replace(/h0m0s$/,'h') : '')+'.');
   const rr=current?.usage?.retry_recovery, s=rr?.sessions?.[provider];
-  if(s && (s.reused || s.new_binding))lines.push(`${providerName(provider)} across all accounts · ${number(s.reused)} reused, ${number(s.new_binding)} new sessions${rr.sessions_since ? ' since '+dateTime(rr.sessions_since) : ''}${rr.partial?' · partial':''}`);
+  if(s && (s.reused || s.new_binding))lines.push(`${providerName(provider)} requests across all accounts · ${number(s.reused)} reused a binding, ${number(s.new_binding)} created one${rr.sessions_since ? ' since '+dateTime(rr.sessions_since) : ''}${rr.partial?' · partial':''}`);
   return lines.filter(Boolean).map(text=>`<p>${esc(text)}</p>`).join('');
 }
 

@@ -180,9 +180,12 @@ class AllowanceForecastStore:
             key = account.get('id')
         if not isinstance(key, str) or not key:
             return None
+        seconds = window.get('seconds')
+        if isinstance(seconds, float) and seconds.is_integer():
+            seconds = int(seconds)  # Header durations and endpoint durations share one series.
         identity = [account.get('provider'), key, account.get('auth_index') or account.get('id'),
                     window.get('kind'), window.get('slot'), str(window.get('model') or '').casefold(),
-                    window.get('seconds'), window.get('label')
+                    seconds, window.get('label')
                     if not window.get('kind') and not window.get('slot') else None]
         binding = (account.get('quota_profile') or account.get('access_identity')
                    or account.get('routing_id') or account.get('email'))

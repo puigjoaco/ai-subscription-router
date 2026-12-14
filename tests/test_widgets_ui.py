@@ -307,6 +307,10 @@ Object.assign(w,{used:99.7,remaining:.3,measured_at:new Date(Date.now()-1200e3).
 for(const t of ['gauge','timeline']){
   const table=async()=>plain((await defs.get(t).table(ctxFor(t))).rows[0]);
   let r=await table();assert.equal(r[2],'<1%');assert.equal(r.at(-1),'—');
+  Object.assign(w,{used:.4,remaining:99.6});
+  r=await table();assert.equal(r[2],new Intl.NumberFormat().format(99.6)+'%');
+  if(t==='gauge')assert.equal(r[3],new Intl.NumberFormat().format(.4)+'%');
+  Object.assign(w,{used:99.7,remaining:.3});
   a.usage_status='error';r=await table();assert.equal(r[2],'—');delete a.usage_status;
   w.resets_at=Date.now()/1000-1;r=await table();assert.equal(r[2],'—');assert.equal(r.at(-1),'—');
   w.resets_at=Date.now()/1000+12000;

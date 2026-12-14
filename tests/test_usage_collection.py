@@ -207,6 +207,7 @@ class UsageCollectionTests(unittest.TestCase):
                     (195, [request] * collector.QUEUE_LIMIT, None), (210, [], 210),
                     (225, [dict(request, timestamp='invalid')], None),
                     (235, [dict(request, auth_index=None)], None),
+                    (236, [dict(request, auth_index=False)], None), (237, [dict(request, provider=1)], None),
                     (240, ['invalid'], None), (255, [], 255), (270, [], 255),
                     (285, [dict(request, provider=None)], None), (300, [{'auth_index': 'a'}], None)):
                 with self.subTest(now=now), patch.object(collector.time, 'time', return_value=now), \

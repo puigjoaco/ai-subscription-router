@@ -176,7 +176,7 @@ assert.doesNotMatch(c.reasoningCell('disabled',row),/Persistent/);
 const route={...gateway,routing:{'session-affinity':true,'session-affinity-ttl':'1h'},
   claude_preference:{status:'active',drift:false,policy:'earliest-weekly-reset',preferred_email:base.email}};
 c.fixture.usage={retry_recovery:{sessions:{claude:{reused:41,new_binding:9}}}};
-assert.match(c.accountReason('claude',base,route),/Preferred for new chats[\s\S]*Earliest reset[\s\S]*original account[\s\S]*41 reused/);
+assert.match(c.accountReason('claude',base,route),/Preferred for new chats[\s\S]*Earliest reset[\s\S]*original account[\s\S]*41 reused a binding, 9 created one/);
 route.claude_preference.drift=true;
 assert.doesNotMatch(c.accountReason('claude',base,route),/Preferred for new/);
 vm.runInContext('delete current.add_providers;',c);

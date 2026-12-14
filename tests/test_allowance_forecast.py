@@ -288,6 +288,8 @@ class ForecastStoreTests(unittest.TestCase):
         combined = account([item['windows'][0] for item in rows[:5]])
         self.store.decorate({}, [], [dict(id='claude', accounts=[combined] + rows[6:])], NOW)
         self.assertEqual(len(self.store.series), 7)
+        self.assertEqual(self.store.identity(rows[4], window(seconds=604800.0)),
+                         self.store.identity(rows[4], window(seconds=604800)))
 
     def test_same_file_replacement_does_not_inherit_chart(self):
         for field in ('access_identity', 'routing_id', 'email'):

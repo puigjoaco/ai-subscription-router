@@ -944,6 +944,18 @@ class ClaudeRoutingTests(unittest.TestCase):
         self.assertEqual(thread.call_count, 2)
         self.assertEqual(self.rows[:2], original)
 
+    def test_replacement_with_reused_identifiers_cannot_inherit_a_new_drain(self):
+        account_id = app.account_access.claude_routing_id(self.rows[2])
+        def replace(path, body=None, method=None, **kwargs):
+            result = self.call(path, body, method)
+            if method == 'PATCH':
+                self.rows[2]['created_at'] = p.stamp(NOW)
+            return result
+        with patch.object(p, 'STATE', self.root), patch.object(app, 'api', side_effect=replace):
+            with self.assertRaises(p.Hold):
+                self.state().set_claude_routing_enabled(account_id, False, True, drain=True)
+            self.assertEqual(p.drains(), {})
+
     def test_claude_toggle_readback_identity_change_and_deadline(self):
         state = self.state()
         account_id = app.account_access.claude_routing_id(self.rows[2])
@@ -1187,14 +1199,17 @@ class ClaudeRoutingTests(unittest.TestCase):
         self.assertFalse(p.drains(self.root/'claude'))
         self.drain(A, since=NOW-7200)
         call = self.call
-        def replace_after_patch(path, body=None, method=None):
-            result = call(path, body, method)
-            if method == 'PATCH':
-                self.rows[2]['auth_index'] = 'replacement'
-            return result
-        with patch.object(self, 'call', replace_after_patch), self.assertRaises(p.Hold):
-            self.finish(NOW)
-        self.assertEqual(self.writes, [dict(name='claude0', auth_index='claude0', disabled=True)])
+        original = self.rows[2].copy()
+        for change in ({'auth_index': 'replacement'}, {'created_at': p.stamp(NOW)}):
+            self.rows[2], self.writes = original.copy(), []
+            def replace_after_patch(path, body=None, method=None):
+                result = call(path, body, method)
+                if method == 'PATCH':
+                    self.rows[2].update(change)
+                return result
+            with self.subTest(change=change), patch.object(self, 'call', replace_after_patch), self.assertRaises(p.Hold):
+                self.finish(NOW)
+            self.assertEqual(self.writes, [dict(name='claude0', auth_index='claude0', disabled=True)])
 
     def test_claude_toggle_drains_then_turns_back_on(self):
         state = self.state()

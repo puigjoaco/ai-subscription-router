@@ -565,6 +565,7 @@ def finish_drains(call, state_dir=None, now=None):
                                             'disabled': True}, 'PATCH')
                 actual = claude_routing_records(call).get(email, {})
                 if (claude_routing_id(actual) != entry['routing_id']
+                        or actual.get('created_at') != entry['created']
                         or not runtime_matches(actual, {'disabled': True})):
                     raise Hold('Gateway has not confirmed the finished drain')
                 del draining[email]

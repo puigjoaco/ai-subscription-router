@@ -1080,8 +1080,7 @@ class GatewayState:
             now = time.time()
             matches = [r for r in rows if r.get('type') == file.get('type')
                        and r.get('auth_index') == file.get('auth_index')]
-            if (len(matches) != 1 or matches[0].get('name') != file.get('name')
-                    or matches[0].get('email') != file.get('email')
+            if (len(matches) != 1 or usage_adapters.observation_binding(matches[0]) != usage_adapters.observation_binding(file)
                     or not usage_adapters.cooled_down(matches[0], now)
                     or usage_adapters.model_cooldowns(matches[0], now) != usage_adapters.model_cooldowns(file, now)
                     or usage_adapters.model_cooldowns(file, now) and any(
@@ -1091,7 +1090,7 @@ class GatewayState:
                 entry = self.usage_cache.entries.get((file.get('type'), auth_index), {})
                 if (auth_index != file.get('auth_index') or entry.get('episode') is not episode
                         or episode.get('started_at') != episode_started_at
-                        or entry.get('binding') != (file.get('name'), file.get('email'))):
+                        or entry.get('binding') != usage_adapters.observation_binding(file)):
                     return {'status': 'superseded'}
                 return call('/reset-quota', {'auth_index': auth_index})
 
@@ -1280,13 +1279,18 @@ class GatewayState:
                                if account_access.claude_routing_id(r) == account_id), None)
                 if record is None:
                     raise signin.AccessError('account_changed')
+
+                def same_credential(row):
+                    return (row is not None and account_access.claude_routing_id(row) == account_id
+                            and row.get('created_at') == record.get('created_at'))
+
                 watched = None
                 if not enabled and record.get('disabled') is not True and not confirmed:
                     watched = watch_accounts()
                 # Revalidate after reading usage; never PATCH a replacement identity.
                 rows = claude_routing_records(call)
                 current = rows.get(record['email'])
-                if not current or account_access.claude_routing_id(current) != account_id:
+                if not same_credential(current):
                     raise signin.AccessError('account_changed')
                 draining = routing_policy.drains(rows=rows)
                 drain = drain and not enabled and current.get('disabled') is not True
@@ -1310,9 +1314,7 @@ class GatewayState:
                         raise signin.AccessError('last_ready')
                 # Quota evaluation can take time; bind the GET immediately before PATCH.
                 current = claude_routing_records(call).get(record['email'])
-                if (not current or current.get('type') != record.get('type')
-                        or current.get('email') != record.get('email')
-                        or account_access.claude_routing_id(current) != account_id):
+                if not same_credential(current):
                     raise signin.AccessError('account_changed')
                 expected = {'disabled': not enabled and not drain}
                 if drain or current.get('priority') == routing_policy.DRAIN:
@@ -1321,15 +1323,14 @@ class GatewayState:
                     call('/auth-files/fields', {'name': current['name'], 'priority': expected['priority']}, method='PATCH')
                     if not drain:
                         current = claude_routing_records(call).get(record['email'])
-                        if not current or account_access.claude_routing_id(current) != account_id:
+                        if not same_credential(current):
                             raise signin.AccessError('account_changed')
                 if not drain:
                     call('/auth-files/status', {'name': current['name'], 'auth_index': current['auth_index'],
                                                'disabled': not enabled}, method='PATCH')
                 actual_rows = claude_routing_records(call)
                 actual = actual_rows.get(record['email'])
-                if (not actual or account_access.claude_routing_id(actual) != account_id
-                        or not account_access.runtime_matches(actual, expected)):
+                if not same_credential(actual) or not account_access.runtime_matches(actual, expected):
                     raise routing_policy.Hold('Account status readback did not match')
                 if drain:
                     draining[record['email']] = routing_policy.start_drain(actual, time.time())
@@ -1574,10 +1575,9 @@ class GatewayState:
         result['claude_warnings'] = self.notices.claude_view(result, watched)
         result['usage_refresh'] = {}
         for file in result.get('inventory', []):
-            recovery = self.usage_cache.recovery_view(file)
             for account in result.get('accounts', []) + result.get('claude_accounts', []):
                 if account.get('key') == file.get('name') and (account.get('auth_index') or account.get('id')) == file.get('auth_index'):
-                    account['cooldown_recovery'] = recovery
+                    account['cooldown_recovery'] = self.usage_cache.recovery_view(file, account.get('access_identity'))
             watch = (usage_adapters.matched_claude_watch(file, result.get('claude_accounts', []), watched)
                      if file.get('type') == 'claude' else None)
             result['usage_refresh'].setdefault(file.get('type'), {})[file.get('auth_index')] = self.usage_cache.available(
