@@ -6,6 +6,30 @@ def forbidden_transport(*args, **kwargs):
     raise AssertionError('Production transport forbidden in synthetic fixture')
 
 
+def wait_for_preview(process, cert, *ports):
+    """Wait for the test proxy's own TLS listeners before sending any requests."""
+    import ssl
+    import time
+
+    expected = cert.read_text().strip()
+    deadline = time.monotonic() + 5
+    for port in ports:
+        while True:
+            if process.poll() is not None:
+                detail = process.stderr.read(2048).decode(errors='replace').strip()
+                raise AssertionError(f'Preview proxy exited with {process.returncode} before port {port} was ready: {detail}')
+            try:
+                actual = ssl.get_server_certificate(('127.0.0.1', port), timeout=.5)
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f'Preview proxy did not start on port {port} within 5s') from error
+                time.sleep(.05)
+                continue
+            if actual.strip() != expected:
+                raise AssertionError(f'Unexpected certificate on preview port {port}')
+            break
+
+
 def isolate(app, directory):
     # These previews exercise the two-account regression scenarios explicitly.
     # Their roster must not depend on the production Codex configuration.

@@ -6,7 +6,6 @@ import socket
 import ssl
 import subprocess
 import threading
-import time
 import json
 from pathlib import Path
 import sys
@@ -15,7 +14,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dashboard'))
+from fixture_safety import wait_for_preview
 import claude_warnings as warnings
 import operations
 import server
@@ -200,12 +201,8 @@ class ClaudeWarningsTests(unittest.TestCase):
                  'ROUTER_PREVIEW_DASHBOARD_PORT': str(upstream.server_port)},
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            for _ in range(50):
-                try:
-                    with socket.create_connection(('127.0.0.1', base), timeout=.1):
-                        break
-                except OSError:
-                    time.sleep(.05)
+            wait_for_preview(proxy, cert, base+9)
+
             def request(path='/api/claude-warnings/dismiss', method='POST', payload=None, headers=None):
                 con = http.client.HTTPSConnection('127.0.0.1', base+9, timeout=3, context=ssl._create_unverified_context())
                 try:

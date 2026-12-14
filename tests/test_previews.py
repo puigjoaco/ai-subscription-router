@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import ssl
 import signal
+import sys
 from urllib.parse import parse_qs, urlsplit
 import subprocess
 import tempfile
@@ -16,6 +17,9 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+from fixture_safety import wait_for_preview
+
 spec = importlib.util.spec_from_file_location('preview', ROOT / 'scripts/router-preview.py')
 preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
@@ -233,10 +237,8 @@ class PreviewTests(unittest.TestCase):
                                             'ROUTER_PREVIEW_DASHBOARD_PORT': str(upstream.server_port)},
                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
-                for _ in range(50):
-                    try:
-                        with socket.create_connection(('127.0.0.1',base),timeout=.1):break
-                    except OSError:time.sleep(.05)
+                wait_for_preview(process, cert, *range(base, base+10))
+
                 def request(port, method='GET', headers=None, path='/nested?query=one', secure=True, source=None, full=False):
                     con = (http.client.HTTPSConnection('127.0.0.1',port,timeout=2,context=context,source_address=source)
                            if secure else http.client.HTTPConnection('127.0.0.1',port,timeout=2,source_address=source))
