@@ -178,14 +178,23 @@ class AccountAccess:
 CREDIT_SPENDING_STATE = Path('/var/lib/personal-codex-router/credit-spending-controls.json')
 
 
-def credit_spending_decision(spend, marker, record, account, now):
-    """Pure guard decision. A passed reset never proves renewed allowance."""
+def exhausted_windows(account, now):
+    """None means unknown. An empty list means no current limit was hit."""
     import usage_adapters
-    if marker and spend:
+    if (account.get('quota_error') or account.get('auth_state') != 'authenticated'
+            or not usage_adapters.observation_fresh(account, now, 'quota_checked_at')):
+        return None
+    return [w for w in account['windows'] if (w.get('status') == 'rejected' or
+            usage_adapters.number(w.get('remaining')) and w['remaining'] <= 0)
+            and usage_adapters.number(w.get('resets_at')) and w['resets_at'] > now]
+
+
+def credit_spending_decision(spend, marker, record, account, now, alternatives='exhausted'):
+    """A passed reset or an uncertain alternative never releases a reserve."""
+    if marker and spend and alternatives == 'exhausted':
         return 'resume', None
-    fresh = (not account.get('quota_error') and account.get('auth_state') == 'authenticated'
-             and usage_adapters.observation_fresh(account, now, 'quota_checked_at'))
-    if not fresh:
+    spent = exhausted_windows(account, now)
+    if spent is None:
         return 'keep', None
     windows = account.get('windows') or []
     def window_name(window):
@@ -194,14 +203,10 @@ def credit_spending_decision(spend, marker, record, account, now):
 
     if marker and set(marker['windows']) <= {window_name(w) for w in windows} and all(
             type(w.get('remaining')) in (int, float) and math.isfinite(w['remaining'])
-            and w['remaining'] > 0 and w.get('status') != 'rejected' for w in windows):
+            and 0 < w['remaining'] <= 100 and w.get('status') != 'rejected' for w in windows):
         return 'resume', None
-    if spend or record.get('disabled') is not False:
+    if (spend and alternatives != 'ready') or record.get('disabled') is not False:
         return 'keep', None
-    spent = [w for w in windows if (w.get('status') == 'rejected' or
-             type(w.get('remaining')) in (int, float) and math.isfinite(w['remaining']) and w['remaining'] <= 0)
-             and type(w.get('resets_at')) in (int, float) and math.isfinite(w['resets_at'])
-             and w['resets_at'] > now]
     if spent:
         names = list(dict.fromkeys(window_name(w) for w in spent))
         return 'pause', dict(since=(marker or {}).get('since', now), windows=names,
@@ -303,7 +308,32 @@ class CreditSpending:
             if state != self.state:
                 self.save(state)
 
-    def reconcile(self, record, account, call, deadline):
+    def alternatives(self, current, rows, observations, now):
+        """Use only readings bound to the live credential and workspace."""
+        from availability import classify
+        result = 'exhausted'
+        for row in rows:
+            if row.get('type') != 'codex' or row is current or (row.get('disabled') is True and not self.marked(row)):
+                continue
+            key = identity(row)
+            other = observations.get(key) if key else None
+            spent = exhausted_windows(other or {}, now)
+            if spent:
+                continue
+            # A confirmed account-wide outage cannot serve as the alternative.
+            # Missing readings and a cooldown on one model are not such proof.
+            availability = classify(row, other, now) if other else {}
+            if availability.get('scope') == 'account' and availability['state'] in (
+                    'auth_required', 'provider_unavailable', 'rate_limited', 'quota_exhausted'):
+                continue
+            if (spent == [] and row.get('disabled') is False and not row.get('unavailable')
+                    and availability['state'] == 'ready'
+                    and all(w.get('status') != 'rejected' for w in other['windows'])):
+                return 'ready'
+            result = 'unknown'
+        return result
+
+    def reconcile(self, record, account, call, deadline, *, observations=None, inventory=None, enable=False):
         import routing_policy
         import signin
         with self.lock:
@@ -311,28 +341,40 @@ class CreditSpending:
             if marker and marker.get('access_identity') != identity(record):
                 # Preferences survive replacement; automatic pause ownership does not.
                 self.update(record['email'], paused=None)
-                self.project(record, account)
-                return record
-            # No work and no extra management read for the default setting.
+                marker = None
+                if not enable and record.get('disabled') is True:
+                    self.project(record, account)
+                    return record
             view = self.view(record)
-            if view['enabled'] and not view['paused']:
-                self.project(record, account)
-                return record
+            # Skip the controller lock for steady polls. Never authorize a write
+            # from the poll alone: rebind the entire pool below before each PATCH.
+            if not enable and inventory is not None:
+                now = time.time()
+                peers = self.alternatives(record, inventory, observations, now)
+                action, _ = credit_spending_decision(view['enabled'], marker, record, account, now, peers)
+                if action == 'keep':
+                    self.project(record, account)
+                    return record
             with routing_policy.controller_flock(timeout=deadline.timeout(10)):
                 key = identity(record)
-                rows = [r for r in call('/auth-files').get('files', [])
-                        if r.get('type') == 'codex' and key is not None and identity(r) == key]
-                if len(rows) != 1:
+                rows = routing_policy.records(call)
+                current = rows.get(record.get('email'))
+                if (not key or not current or identity(current) != key
+                        or account.get('access_identity', key) != key):
                     raise signin.AccessError('account_changed')
-                current = rows[0]
-                marker = self.state['accounts'].get(current.get('email'), {}).get('paused')
-                action, paused = credit_spending_decision(view['enabled'], marker, current, account, time.time())
+                now = time.time()
+                alternatives = self.alternatives(current, rows.values(), observations or {}, now)
+                # Explicit routing ON must not transiently expose a spent credential.
+                target = dict(current, disabled=False) if enable else current
+                action, paused = credit_spending_decision(view['enabled'], marker, target, account, now, alternatives)
                 if action == 'pause':
                     self.update(current['email'], paused=paused)
-                    current = set_disabled_verified(current, True, call)
-                elif action == 'resume':
+                    if current.get('disabled') is not True:
+                        current = set_disabled_verified(current, True, call)
+                elif action == 'resume' or (enable and not marker):
                     current = set_disabled_verified(current, False, call)
-                    self.update(current['email'], paused=None)
+                    if marker:
+                        self.update(current['email'], paused=None)
                 account['access_state'] = 'disabled' if current.get('disabled') is True else 'enabled'
                 account.update(disabled=current.get('disabled') is True,
                                active=not current.get('disabled') and not current.get('unavailable'))

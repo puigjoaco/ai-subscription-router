@@ -1015,6 +1015,13 @@ class GatewayState:
         deadline = deadline or RequestDeadline()
         if provider == 'antigravity':
             return refresh_antigravity_usage(key, deadline)
+        if provider == 'codex':
+            # Bind the reading, pool decision and publication to one lifecycle.
+            with deadline.lock(self.lifecycle_lock):
+                return self._refresh_usage(provider, key, deadline, after_reset)
+        return self._refresh_usage(provider, key, deadline, after_reset)
+
+    def _refresh_usage(self, provider, key, deadline, after_reset):
         call = deadline.wrap(api)
         files = routing_policy.inventory_snapshot(call)
         matches = [f for f in files if f.get('type') == provider and f.get('name') == key]
@@ -1036,7 +1043,6 @@ class GatewayState:
             account = fetch_account(file, call=call, cache=self.usage_cache,
                                     manual=not after_reset, force=after_reset, credit_spending=self.credit_spending)
             self.access.project(file, account)
-            self.apply_credit_spending(file, account, deadline)
             billing_plan = account.pop('_usage_plan', None) or account.get('plan_type')
             account['priority_checked_at'] = utcnow()
         else:
@@ -1051,26 +1057,41 @@ class GatewayState:
                 if profile_updated:
                     return dict(ok=True, usage_refreshed=False, profile_refreshed=True, **error.payload())
                 raise
-        self.usage_cache.recover(file, self.profiles.view(file) if provider == 'claude' else {},
-                                 lambda _, body, **reserved: self.reset_cooldown(file, call, body['auth_index'], **reserved),
-                                 extra_windows=[dict(w, measured_at=w.get('measured_at', watch.get('checked_at')))
-                                                for w in (watch or {}).get('windows', []) if w.get('kind') == 'weekly_model'])
-        with self.lock:
-            self.data['inventory'] = providers.inventory_view(files)
-            if provider == 'codex':
-                account_id = file['auth_index']
-                self.account_updates[account_id] = self.account_updates.get(account_id, 0) + 1
-                self.data['accounts'] = sorted([a for a in self.data['accounts'] if a['id'] != account_id]
-                                               + [account], key=codex_account_order)
-            else:
+        if provider == 'codex':
+            self.recover_codex(file, account, call)
+            self.publish_codex_usage(files, account, deadline)
+            self.codex_billing.refresh(file, codex_account_id(file), billing_plan, api)
+        else:
+            self.usage_cache.recover(file, self.profiles.view(file) if provider == 'claude' else {},
+                                     lambda _, body, **reserved: self.reset_cooldown(file, call, body['auth_index'], **reserved),
+                                     extra_windows=[dict(w, measured_at=w.get('measured_at', watch.get('checked_at')))
+                                                    for w in (watch or {}).get('windows', []) if w.get('kind') == 'weekly_model'])
+            with self.lock:
+                self.data['inventory'] = providers.inventory_view(files)
                 self.data['usage_accounts'] = [a for a in self.data.get('usage_accounts', [])
                     if (a.get('provider'), a.get('auth_index')) != (provider, file['auth_index'])] + [account]
                 if provider == 'claude':
                     self.data['claude_accounts'] = usage_adapters.bind_claude_usage(
                         claude_routing_projection(files, utcnow()), self.data['usage_accounts'])
-        if provider == 'codex':
-            self.codex_billing.refresh(file, codex_account_id(file), billing_plan, api)
         return {'ok': True}
+
+    def recover_codex(self, file, account, call):
+        recovery = self.usage_cache.recover(file, {},
+            lambda _, body, **kw: self.reset_cooldown(file, call, body['auth_index'], **kw))
+        if not recovery or recovery.get('outcome') != 'cleared':
+            return
+        # A plan renewal can clear a cooldown during this very poll. Rebind
+        # before deciding whether older conversations still need credits.
+        current = routing_policy.records(call).get(file.get('email'))
+        key = account_access.identity(file)
+        if not key or not current or account_access.identity(current) != key:
+            raise signin.AccessError('account_changed')
+        file.clear()
+        file.update(current)
+        account.update(status=file.get('status'), disabled=bool(file.get('disabled')),
+                       active=not file.get('disabled') and not file.get('unavailable'))
+        self.access.project(file, account)
+        account['availability'] = classify(file, account)
 
     def reset_cooldown(self, file, call, auth_index, *, episode, episode_started_at):
         # Rebind immediately before the all-model mutation. A dashboard account
@@ -1131,29 +1152,23 @@ class GatewayState:
         with self.lifecycle_lock:
             return self._after_reset(account_id)
 
-    def fetch_access_account(self, file):
-        account = fetch_account(file, self.resets, cache=self.usage_cache, credit_spending=self.credit_spending)
-        self.access.project(file, account)
-        self.apply_credit_spending(file, account)
-        self.access.maybe_refresh(file, account.pop('_usage_plan', None), api)
-        return account
-
     def _after_reset(self, account_id):
         steps = {'quota_refresh': 'failed', 'routing_reconcile': 'failed'}
         try:
             priority_checked_at = utcnow()
-            files = [f for f in api('/auth-files').get('files', []) if f.get('type') == 'codex'
+            inventory = routing_policy.inventory_snapshot(api)
+            files = [f for f in inventory if f.get('type') == 'codex'
                      and f.get('auth_index') == account_id]
             if len(files) != 1:
                 raise ValueError('Account identity unavailable')
             files = self.access.reconcile(files, api, prune=False)
             self.usage_cache.due_now(files[0])
-            account = self.fetch_access_account(files[0])
+            account = fetch_account(files[0], self.resets, cache=self.usage_cache, credit_spending=self.credit_spending)
+            self.access.project(files[0], account)
             account['priority_checked_at'] = priority_checked_at
-            with self.lock:
-                self.account_updates[account_id] = self.account_updates.get(account_id, 0) + 1
-                self.data['accounts'] = [a for a in self.data['accounts'] if a['id'] != account_id] + [account]
-                self.data['accounts'].sort(key=codex_account_order)
+            usage_plan = account.pop('_usage_plan', None)
+            self.publish_codex_usage(inventory, account)
+            self.access.maybe_refresh(files[0], usage_plan, api)
             steps['quota_refresh'] = 'failed' if account['quota_error'] else 'ok'
         except Exception:
             pass
@@ -1180,11 +1195,37 @@ class GatewayState:
                            and a.get('auth_state') == 'sign_in_required' for a in self.data['accounts'])
         return self.signins.start(account_id, identity, observed_required=required, deadline=deadline)
 
-    def apply_credit_spending(self, record, account, deadline=None):
+    def publish_codex_usage(self, inventory, account, deadline=None):
+        """A single refresh can change the routing status of other accounts."""
+        with self.lock:
+            accounts = [dict(a) for a in self.data['accounts'] if a['id'] != account['id']] + [account]
+        self.apply_credit_pool(inventory, accounts, deadline)
+        with self.lock:
+            self.data['inventory'] = providers.inventory_view(inventory)
+            self.data['accounts'] = sorted(accounts, key=codex_account_order)
+            self.account_updates[account['id']] = self.account_updates.get(account['id'], 0) + 1
+
+    def apply_credit_pool(self, files, accounts, deadline=None):
+        observations = {a['access_identity']: a for a in accounts if a.get('access_identity')}
+        pairs = [(f, observations[key]) for f in files if f.get('type') == 'codex'
+                 and (key := account_access.identity(f)) in observations]
+        # Restore replenished subscriptions before retiring a credit-backed route.
+        now = time.time()
+        def order(pair):
+            record, account = pair
+            return bool(account_access.exhausted_windows(account, now)), not self.credit_spending.marked(record)
+        for record, account in sorted(pairs, key=order):
+            self.apply_credit_spending(record, account, deadline, observations=observations, inventory=files)
+
+    def apply_credit_spending(self, record, account, deadline=None, *, observations=None, inventory=None):
         deadline = deadline or RequestDeadline(18)
         try:
             with deadline.lock(self.lifecycle_lock):
-                current = self.credit_spending.reconcile(record, account, deadline.wrap(api), deadline)
+                if observations is None:
+                    with self.lock:
+                        observations = {a.get('access_identity'): a for a in self.data['accounts']}
+                current = self.credit_spending.reconcile(record, account, deadline.wrap(api), deadline,
+                                                         observations=observations, inventory=inventory)
                 record.update(current)
                 return current
         except Exception:
@@ -1201,13 +1242,14 @@ class GatewayState:
             record = self.signins.resolve(account_id, identity, call)
             # A settings change uses cached/header observations, never an extra usage request.
             with deadline.lock(self.lock):
+                observations = {a.get('access_identity'): a for a in self.data['accounts']}
                 matches = [copy.deepcopy(a) for a in self.data['accounts']
                            if a['id'] == account_id and a.get('access_identity') == identity]
             account = matches[0] if len(matches) == 1 else {}
             previous = self.credit_spending.view(record)['enabled']
             self.credit_spending.update(record['email'], spend_credits=spend)
             try:
-                record = self.credit_spending.reconcile(record, account, call, deadline)
+                record = self.credit_spending.reconcile(record, account, call, deadline, observations=observations)
             except Exception:
                 # An unconfirmed effect fails the save too. Keep any crash marker,
                 # and retry its recovery under the previous setting next cycle.
@@ -1240,30 +1282,29 @@ class GatewayState:
                               or a.get('active') and a.get('availability', {}).get('state') == 'ready')}
                 if not ready - {account_id}:
                     raise signin.AccessError('last_ready')
-            # Re-read after usage checks; a replacement must never receive this PATCH.
-            with routing_policy.controller_flock(timeout=deadline.timeout(LOCK_WAIT_SECONDS)):
-                record = self.signins.resolve(account_id, identity, call)
-                if not enabled:
-                    self.signins.suppress_enable(account_id)
-                was_paused = self.credit_spending.marked(record)
-                if not enabled and was_paused:
-                    # Persist manual OFF before PATCH so crash recovery cannot resume it.
-                    self.credit_spending.update(record['email'], paused=None)
-                if enabled or record.get('disabled') is not True or not was_paused:
-                    record = account_access.set_disabled_verified(record, not enabled, call)
-                self.signins.routing_set(account_id)
-            if enabled and (not self.credit_spending.view(record)['enabled'] or self.credit_spending.marked(record)):
-                # Reconcile after releasing controller_flock; it acquires that lock
-                # itself, under this same lifecycle lock and request deadline.
+            if enabled:
                 with deadline.lock(self.lock):
-                    matches = [copy.deepcopy(a) for a in self.data['accounts']
-                               if a['id'] == account_id and a.get('access_identity') == identity]
-                account = matches[0] if len(matches) == 1 else {}
-                self.apply_credit_spending(record, account, deadline)
+                    observations = {a.get('access_identity'): a for a in self.data['accounts']}
+                account = dict(observations.get(identity, {}))
+                record = self.credit_spending.reconcile(record, account, call, deadline,
+                                                         observations=observations, enable=True)
+                self.signins.routing_set(account_id)
                 if account.get('id'):
                     with deadline.lock(self.lock):
                         self.account_updates[account_id] = self.account_updates.get(account_id, 0) + 1
                         self.data['accounts'] = [account if a['id'] == account_id else a for a in self.data['accounts']]
+            else:
+                # Re-read after usage checks; a replacement must never receive this PATCH.
+                with routing_policy.controller_flock(timeout=deadline.timeout(LOCK_WAIT_SECONDS)):
+                    record = self.signins.resolve(account_id, identity, call)
+                    self.signins.suppress_enable(account_id)
+                    was_paused = self.credit_spending.marked(record)
+                    if was_paused:
+                        # Persist manual OFF before PATCH so crash recovery cannot resume it.
+                        self.credit_spending.update(record['email'], paused=None)
+                    if record.get('disabled') is not True or not was_paused:
+                        account_access.set_disabled_verified(record, True, call)
+                    self.signins.routing_set(account_id)
         threading.Thread(target=self.signin_changed, args=(account_id,), daemon=True).start()
         return {'enabled': enabled}
 
@@ -1441,18 +1482,20 @@ class GatewayState:
                                                    f, api, runtime_rows=claude_accounts, watched=watched),
                                                [f for f in all_files if f.get('type') in ('claude', 'xai')]))
             for file in all_files:
-                if file.get('type') in ('claude', 'codex'):
-                    watch = usage_adapters.matched_claude_watch(file, claude_accounts, watched) if file['type'] == 'claude' else None
+                if file.get('type') == 'claude':
+                    watch = usage_adapters.matched_claude_watch(file, claude_accounts, watched)
                     extra_windows = [dict(w, measured_at=w.get('measured_at', watch.get('checked_at')))
                                      for w in (watch or {}).get('windows', []) if w.get('kind') == 'weekly_model']
-                    self.usage_cache.recover(file, self.profiles.view(file) if file['type'] == 'claude' else {},
+                    self.usage_cache.recover(file, self.profiles.view(file),
                                              lambda _, body, f=file, **reserved: self.reset_cooldown(f, api, body['auth_index'], **reserved),
                                              extra_windows=extra_windows)
             usage_adapters.bind_claude_usage(claude_accounts, usage_accounts)
             plans = {}
             for file, account in zip(files, accounts):
+                self.recover_codex(file, account, api)
                 self.access.project(file, account)
-                self.apply_credit_spending(file, account)
+            self.apply_credit_pool(files, accounts)
+            for file, account in zip(files, accounts):
                 usage_plan = account.pop('_usage_plan', None)
                 plans[file.get('auth_index')] = account_access.plan_value(usage_plan) or account.get('plan_type')
                 self.access.maybe_refresh(file, usage_plan, api)

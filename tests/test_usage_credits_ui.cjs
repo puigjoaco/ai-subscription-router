@@ -32,12 +32,12 @@ assert.match(c.providerStatus({accounts:[onCredits]},gateway),/status-item ok[^]
 gateway.accounts=[base,onCredits];
 assert.equal(c.creditsOtherReady(base.id),true);
 const html=card({usage_credits:credits});
-assert.match(html,/<button type="button" class="reset-block usage-credits credits-button"[^]*?title="60,247\.83\. Used after the allowance runs out"><span>Credits<\/span><strong>60,248<\/strong>/);
+assert.match(html,/<button type="button" class="reset-block usage-credits credits-button"[^]*?title="60,247\.83\. Used only after all available Codex plans run out"><span>Credits<\/span><strong>60,248<\/strong>/);
 assert.match(html,/billing-renewal[^]*?<\/strong><\/div><button type="button" class="reset-block usage-credits/);
 assert.equal(html.replace(/<button type="button" class="reset-block usage-credits[^]*?<\/button>/,''),baseline);
-assert.match(card({usage_credits:{...credits,unlimited:true,balance:null}}),/title="Unlimited\. Used after the allowance runs out"><span>Credits<\/span><strong>Unlimited<\/strong>/);
+assert.match(card({usage_credits:{...credits,unlimited:true,balance:null}}),/title="Unlimited\. Used only after all available Codex plans run out"><span>Credits<\/span><strong>Unlimited<\/strong>/);
 assert.match(card({usage_credits:{...credits,limit_reached:true}}),/class="reset-block usage-credits credits-button renewal-soon"[^]*?title="Spending limit reached"/);
-assert.match(card({usage_credits:{balance:42}}),/title="42\. Used after the allowance runs out"[^]*?<strong>42<\/strong>/);
+assert.match(card({usage_credits:{balance:42}}),/title="42\. Used only after all available Codex plans run out"[^]*?<strong>42<\/strong>/);
 const stale=card({usage_credits:credits,quota_error:'Quota refresh unavailable'});
 assert.equal((stale.match(/last known/g)||[]).length,1);
 assert.match(stale,/<span>Credits<\/span><strong>60,248<\/strong>/);
@@ -51,6 +51,10 @@ assert.doesNotMatch(card(off),/credits-button|data-credits-open/);
 vm.runInContext('current.read_only=false',c);
 const paused={...off,disabled:true,active:false,routing_enabled:true,availability:{state:'paused'},
   credit_spending:{enabled:false,paused:{windows:['weekly'],resets_at:now/1000+4000}}};
+const standby=card({...paused,usage_credits:credits,credit_spending:{...paused.credit_spending,enabled:true}});
+assert.match(standby,/Credits on standby/);
+assert.match(standby,/Weekly allowance used up · Codex uses included allowance first/);
+assert.doesNotMatch(standby,/Credit spending is off|Paused · back in/);
 const pausedHtml=card(paused);
 assert.match(pausedHtml,/Paused · back in/);
 assert.match(pausedHtml,/Credit spending is off · Weekly allowance used up · No other Codex account is ready/);

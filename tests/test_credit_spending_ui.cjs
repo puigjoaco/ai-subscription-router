@@ -30,6 +30,7 @@ const run=code=>vm.runInContext(code,c);
 (async()=>{
   c.creditsShow('a');assert.equal(pop.hidden,false);assert.equal(document.activeElement,input);
   assert.equal(fact.attrs['aria-expanded'],'true');assert.equal(pop.attrs['aria-label'],'Credits · fixture@example.test');
+  assert.match(note.textContent,/included allowance across accounts first/);
   assert.match(note.textContent,/No other Codex account is ready/);
   const focused=document.activeElement;c.syncCredits();assert.equal(document.activeElement,focused);
   let prevented=0;const event=(key,shiftKey=false)=>({key,shiftKey,preventDefault(){prevented++;},stopPropagation(){}});

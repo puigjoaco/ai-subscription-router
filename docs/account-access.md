@@ -9,7 +9,7 @@ validity: any non-empty string is accepted for sign-in, enable and refresh.
 Usage responses supply quota bars and plan-disagreement refresh observations;
 they never replace the displayed claim or its renewal estimate. Free and paid
 accounts use the same routing eligibility, quota exhaustion and failover rules. The plan claim never changes the saved
-**Use for routing** preference. Polling can automatically pause and resume accounts when **Spend credits** is off. Accounts manually turned off stay off until the user enables routing or completes sign-in.
+**Use for routing** preference. Polling can pause and resume accounts to protect [usage credits](#usage-credits). Accounts manually turned off stay off until the user enables routing or completes sign-in.
 
 A fresh Free claim produces the Linux desktop notification **ChatGPT reports
 a Free plan**, regardless of the disabled flag. Legacy dismissal flags
@@ -66,40 +66,48 @@ cannot eliminate a replacement between the final GET and PATCH.
 allowance. These are OpenAI credits, not money. OpenAI draws on them automatically
 once the account's included allowance runs out.
 
-Open **Credits** to change **Spend credits** (on by default). When off, a fresh
-reading showing any allowance window used up, with a future reset, pauses an
-account whose **Use for routing** choice is on. Weekly and 5-hour limits both
-count, even with a zero credit balance. The routing switch stays on; the account
-is excluded from routing until a fresh reading includes every window recorded in
-the pause marker with remaining allowance above zero, and no present window is
-used up. A missing window is no evidence of renewed allowance.
-A passed reset alone does not resume it: **Paused · reset due · checking** waits
-for that reading. Stale or missing readings change neither pause nor routing.
+Codex uses included allowance across accounts first. When a fresh reading
+shows an exhausted weekly or 5-hour window with a future reset, the dashboard
+pauses that credential at the gateway if another enabled account has usable
+allowance. This also stops existing chats from staying pinned to the exhausted
+account. The **Use for routing** switch stays on during an automatic pause.
 
-Turning spending on ends a pause immediately. An exhausted allowance still
-reports **Out · back in …**, as before; credits do not change availability or
-allowance-based selection. Redeeming a **Reset** can end a pause after the
+Open **Credits** to change **Spend credits** (on by default). With spending
+on, **Credits on standby** means the account is in reserve. It can serve
+again when its own allowance returns or every other participating account
+is exhausted or confirmed unavailable, for example when sign-in is required.
+An unknown reading or a limit on just one model cannot release the reserve.
+Manually disabled accounts do not participate.
+
+With spending off, the account pauses on exhaustion even if it is the only
+account. A fresh reading must show remaining allowance in every paused window
+and no other exhausted window. A passed reset alone leaves the account at
+**Paused · reset due · checking**. Turning spending on permits fallback but
+keeps credits on standby while another plan has allowance.
+
+Redeeming a **Reset** can end a pause after the
 existing full allowance refresh confirms all paused windows have allowance; manual resets and **Auto-use before expiry**
 remain available while paused. Turning **Use for routing** off while paused drops
 the automatic pause and leaves the account disabled until you turn routing on.
 Turning routing on re-evaluates the cached reading before returning, so a fresh
-spent allowance pauses it again immediately when spending is off.
+spent allowance can keep it paused without briefly enabling it.
 External re-enables are re-evaluated on the next cycle. With only one account,
 Codex requests fail while it is paused, until allowance returns or spending is
 turned on. The off setting always keeps the Credits fact visible, showing `0`
 when no balance is reported. Read-only viewers see the fact without its control.
 
 Response headers update allowance on the 60-second dashboard poll. The pause
-normally follows exhaustion within about a minute while requests flow; a few
-requests can still spend credits first. Full usage reads otherwise run about a
-day apart, with an exhausted window rechecked just after its latest reset
+normally follows the next observation while requests flow. In-flight requests
+and requests before detection can still spend credits. After upgrading a plan,
+**Refresh usage** on that account applies the new reading to the whole pool.
+Full usage reads otherwise run about a day apart, with an exhausted window rechecked just after its latest reset
 (about one to two minutes including the poll). Provider retry limits still apply.
 
 The private `/var/lib/personal-codex-router/credit-spending-controls.json` file
 (mode `0600`, atomic writes) stores each email's `spend_credits` choice and any
 `paused: {since, windows, resets_at, access_identity}` recovery marker. A marker
-belongs to that credential identity; replacement discards the marker without
-changing gateway status, while keeping the email-keyed spending choice. Refreshing tokens or signing
+belongs to that credential identity; replacement discards the old marker and keeps the email-keyed spending choice.
+The new credential is evaluated on its own readings. Refreshing tokens or signing
 in again keeps the choice. Missing or unreadable controls default to spending on.
 `POST /api/accounts/credit-spending` accepts exactly `{account_id, identity,
 spend}` with a boolean `spend`, and returns `{enabled, paused}`. It uses the same

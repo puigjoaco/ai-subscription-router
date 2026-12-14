@@ -275,7 +275,7 @@ function usageCreditsBlock(a) {
   const balance=Number.isFinite(c.balance) && c.balance>0 ? c.balance : 0;
   const value=c.unlimited ? 'Unlimited' : balance.toLocaleString('en-US',{maximumFractionDigits:0});
   const exact=c.unlimited ? 'Unlimited' : balance.toLocaleString('en-US',{maximumFractionDigits:2});
-  const title=c.limit_reached ? 'Spending limit reached' : `${exact}. ${off ? 'Not spent: this account pauses when its allowance runs out' : 'Used after the allowance runs out'}`;
+  const title=c.limit_reached ? 'Spending limit reached' : `${exact}. ${off ? 'Not spent: this account pauses when its allowance runs out' : 'Used only after all available Codex plans run out'}`;
   const body=`<span>${off?'Credits · spending off':'Credits'}</span><strong>${esc(value)}</strong>`;
   const tone=c.limit_reached ? ' renewal-soon' : '';
   if(current?.read_only)return `<div class="reset-block usage-credits${tone}" title="${esc(title)}">${body}</div>`;
@@ -317,7 +317,7 @@ function syncCredits() {
   input.checked=creditsEnabled(a);input.disabled=failed || current.gateway.online!==true;
   input.title=input.disabled?'Gateway unreachable':'';
   if(creditsPending.get(a.id)?.saving)input.setAttribute('aria-busy','true');else input.removeAttribute('aria-busy');
-  note.textContent='When off, this account pauses once its allowance runs out, until it resets.'+(only?' No other Codex account is ready, so Codex requests fail until then.':'');
+  note.textContent='Codex uses included allowance across accounts first. Turn off to keep this account paused when its plan runs out.'+(only?' No other Codex account is ready.':'');
   note.classList.toggle('warn',only);
   const error=pop.querySelector('.credits-pop-error'),html=creditsError(a.id);
   if(error.innerHTML!==html)error.innerHTML=html;
@@ -373,6 +373,8 @@ function creditsPausedState(a,gateway) {
   if(failed || gateway.online!==true || !Number.isFinite(checked) || Date.now()-checked>180000)return {text:'Status stale',tone:'warn',detail:relative(a.quota_checked_at)};
   const due=now>=p.resets_at,only=!creditsOtherReady(a.id);
   const spent=creditsSpentText(p.windows);
+  if(a.credit_spending.enabled)return {text:'Credits on standby',tone:only?'warn':'',
+    detail:[spent,'Codex uses included allowance first',relative(a.quota_checked_at)].join(' · ')};
   return {text:due ? 'Paused · reset due · checking' : `Paused · back in ${allowanceCountdown(p.resets_at)} · ${allowanceClock(p.resets_at)}`,
     tone:due ? only || now-p.resets_at>300?'warn':'' : only?'warn':'',
     detail:['Credit spending is off',due?'Stays paused until a fresh reading shows allowance':spent,!due&&only?'No other Codex account is ready':'',relative(a.quota_checked_at)].filter(Boolean).join(' · ')};

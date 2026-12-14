@@ -177,7 +177,7 @@ Advanced management is the separate pinned Management Center at `http://127.0.0.
 
 The provider reports each account’s current allowance and reset window independently. These are not added into a single interchangeable quota. Window lengths can differ by plan; the dashboard shows the windows reported for each account.
 
-Codex **Credits** (`usage_credits`) displays a positive or unlimited OpenAI usage balance from the same allowance reading, retained when refresh fails. It adds no provider request or routing change. It is separate from **Resets**, the reset credits managed by `dashboard/reset_credits.py`; see [usage credits](docs/account-access.md#usage-credits).
+Codex **Credits** (`usage_credits`) displays a positive or unlimited OpenAI usage balance from the same allowance reading, retained when refresh fails. The router puts exhausted accounts on standby while another Codex account has included allowance. **Spend credits** permits fallback after included allowance runs out. It is separate from **Resets**, the reset credits managed by `dashboard/reset_credits.py`; see [usage credits](docs/account-access.md#usage-credits).
 
 Token history begins when your collector starts recording. Cached input can form much of a request's token total. These are operational records, not a dollar bill or a calculation of subscription allowance.
 
