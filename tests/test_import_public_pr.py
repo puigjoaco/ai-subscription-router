@@ -16,11 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('import_public_pr', ROOT / 'scripts/import-public-pr.py')
 importer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(importer)
-# A public copy ships the exporter already scrubbed: every replacement maps a value to itself,
-# so checks that need a private value to scrub or warn about cannot run there.
-needs_private_values = unittest.skipIf(
-    all(source == target for source, target in importer.exporter_module().REPLACEMENTS),
-    'public copy: exporter replacements are already scrubbed')
 
 
 def git(repo, *args, env=None):
@@ -42,9 +37,13 @@ class ImportPublicPRTests(unittest.TestCase):
             git(repo, 'config', 'user.email', '123+Owner@users.noreply.github.com')
             git(repo, 'config', 'commit.gpgsign', 'false')
         (self.private / 'scripts').mkdir()
-        shutil.copyfile(ROOT / 'scripts/export-public.py', self.private / 'scripts/export-public.py')
-        self.exporter = importer.exporter_module()
-        self.identifier, self.placeholder = self.exporter.REPLACEMENTS[0]
+        # Public exports already map each identifier to itself. Give the temporary
+        # exporter a real substitution shared by the initial export and the importer.
+        pair = ('fixture-source@example.test', 'fixture-public@example.test')
+        self.identifier, self.placeholder = pair
+        script = (ROOT / 'scripts/export-public.py').read_text()
+        (self.private / 'scripts/export-public.py').write_text(
+            script.replace('REPLACEMENTS = (', f'REPLACEMENTS = (\n    {pair!r},', 1))
         (self.private / 'settings.txt').write_text('account=' + self.identifier + '\nunchanged\n')
         (self.private / 'clean.txt').write_text('before\n')
         git(self.private, 'add', '.')
@@ -52,9 +51,11 @@ class ImportPublicPRTests(unittest.TestCase):
         self.base = git(self.private, 'rev-parse', 'HEAD')
         git(self.private, 'update-ref', 'refs/remotes/origin/main', self.base)
         # A real export provides scrubbed content, including a scrubbed exporter.
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(self.exporter.export(self.private, 'HEAD', self.root / 'export'))
+        with patch.object(importer, 'ROOT', self.private), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(importer.exporter_module().export(self.private, 'HEAD', self.root / 'export'))
         shutil.copytree(self.root / 'export', self.public, dirs_exist_ok=True)
+        self.assertEqual((self.public / 'settings.txt').read_text(), 'account=' + self.placeholder + '\nunchanged\n')
         git(self.public, 'add', '.')
         git(self.public, 'commit', '-m', 'Public sync', '-m', 'Source commit: ' + self.base[:7])
         git(self.public, 'checkout', '-b', 'contribution')
@@ -109,7 +110,6 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assert_no_refs()
         self.assertEqual(git(self.private, 'rev-parse', 'HEAD'), self.base)
 
-    @needs_private_values
     def test_scrubbed_context_conflict_reports_file_and_retains_worktree(self):
         self.contribute('settings.txt', 'account=changed@example.org\nunchanged\n')
         code, output = self.invoke()
@@ -120,7 +120,6 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assertTrue(self.worktree.exists())
         self.assert_no_refs()
 
-    @needs_private_values
     def test_added_placeholder_is_warned_with_line_number(self):
         self.contribute('new.txt', 'first\n' + self.placeholder + '\n')
         code, output = self.invoke()
@@ -171,7 +170,6 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('image.bin (binary)', output)
 
-    @needs_private_values
     def test_added_line_beginning_with_plus_signs_is_still_scanned(self):
         self.contribute('new.txt', '++' + self.placeholder + '\n')
         code, output = self.invoke()
@@ -209,7 +207,6 @@ class ImportPublicPRTests(unittest.TestCase):
         self.assertFalse(self.worktree.exists())
         self.assert_no_refs()
 
-    @needs_private_values
     def test_dry_run_conflict_also_cleans(self):
         self.contribute('settings.txt', 'account=conflict\n')
         before = git(self.private, 'worktree', 'list', '--porcelain')
