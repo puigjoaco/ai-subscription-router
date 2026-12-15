@@ -40,7 +40,7 @@ class OverlayTests(unittest.TestCase):
             import account_access
             import codex_catalog
         row = dict(type='codex', name='a.json', email='a@example.test', auth_index='idx',
-                   id_token={'chatgpt_account_id': 'a'})
+                   id_token={'chatgpt_account_id': 'a', 'plan_type': 'pro'})
         visible = dict(account_entry('model-A'), supported_reasoning_levels=[dict(effort='persistent')])
         models = [visible, dict(account_entry('model-B'), visibility='hidden')]
         response = dict(status_code=200, header={'ETag': 'tag'}, body={'models': models})
@@ -52,7 +52,7 @@ class OverlayTests(unittest.TestCase):
             self.assertEqual(codex_catalog.ACCESS.stat().st_mode & 0o777, 0o640)
             projection = json.loads(codex_catalog.ACCESS.read_text())
             key = account_access.identity(row)
-            self.assertEqual(projection, {key: dict(checked_at=account['checked_at'], current=True,
+            self.assertEqual(projection, {key: dict(checked_at=account['checked_at'], current=True, plan_type='pro',
                                                     items=[dict(id='model-A', persistent=True)])})
             target = dict(access_identity=key)
             codex_catalog.attach_access([target], account['checked_at'] + 900)
@@ -68,6 +68,34 @@ class OverlayTests(unittest.TestCase):
             self.assertNotIn('If-None-Match', call.call_args.args[1]['header'])
             self.assertEqual((stale['models'], stale['checked_at']), ([], None))
             self.assertFalse(watch.dashboard_access([stale])[other['access_identity']]['current'])
+            downgraded = dict(row, id_token={'chatgpt_account_id': 'a', 'plan_type': 'free'})
+            call.side_effect = [{'files': [downgraded]}, {'status_code': 304}]
+            stale, = watch.fetch_accounts({account['key']: account}, '1')
+            self.assertNotIn('If-None-Match', call.call_args.args[1]['header'])
+            self.assertFalse(watch.dashboard_access([stale])[key]['current'])
+            partial = dict(account, models=[visible, account_entry('invalid slug')])
+            self.assertFalse(watch.dashboard_access([partial])[key]['current'])
+
+    def test_disabled_lookup_only_for_unresolved_identity_bound_credit_reserve(self):
+        row = dict(type='codex', name='a.json', email='a@example.test', auth_index='a',
+                   id_token=dict(plan_type='pro', chatgpt_account_id='workspace'))
+        peer = dict(row, name='b.json', email='b@example.test', auth_index='b')
+        response = dict(status_code=200, body={'models': [account_entry('astra')]})
+        with tempfile.TemporaryDirectory() as directory, patch.object(watch, 'AUTH_DIR', Path(directory)), \
+                patch.object(watch, 'CREDIT_CONTROLS', Path(directory)/'controls.json'), \
+                patch.object(watch, 'management', side_effect=[{'files': [row]}, response]) as call:
+            account, = watch.fetch_accounts({}, '1')
+            marker = dict(access_identity=account['identity'])
+            row['disabled'] = True
+            for spend, pause, expected in (
+                    (True, None, False), (False, marker, False), (True, dict(access_identity='old'), False),
+                    (True, dict(marker, plan_type='pro', models=['astra']), False), (True, marker, True)):
+                choice = dict(spend_credits=spend, paused=pause)
+                watch.CREDIT_CONTROLS.write_text(json.dumps({'accounts': {row['email']: choice}}))
+                call.side_effect = [{'files': [row, peer]}, response, response]
+                accounts = watch.fetch_accounts({}, '1')
+                self.assertEqual([a['pause_only'] for a in accounts], [True, False] if expected else [False])
+                self.assertEqual(account['identity'] in watch.dashboard_access(accounts), expected)
 
     def test_merge_cases(self):
         cases = [
@@ -192,7 +220,9 @@ class PortableUpdateTests(unittest.TestCase):
                 daemon = Mock(side_effect=snapshot)
                 with patch.object(watch, 'STATE', state), patch.object(watch, 'CATALOG', state), \
                         patch.object(watch, 'request_json', return_value={'version': '0.178.0'}), \
-                        patch.object(watch, 'fetch_accounts', return_value=[account]) as fetch, \
+                        patch.object(watch, 'fetch_accounts', return_value=[
+                            account, dict(account, pause_only=True, key='b', models=[account_entry('paused-only')])
+                        ]) as fetch, \
                         patch.object(watch, 'refresh_overlay', return_value=(
                             {'catalog_overlay': ['gpt-6.3-astra']}, True)), \
                         patch.object(watch, 'router_models', router), \
@@ -202,6 +232,7 @@ class PortableUpdateTests(unittest.TestCase):
                     watch.update()
                 client = provider == 'personal_codex_gateway'
                 self.assertEqual(fetch.call_args.args[1], '0.178.0')
+                self.assertEqual(json.loads((state/'state.json').read_text())['known_models'], ['gpt-6.3-astra'])
                 self.assertEqual(router.called, client)
                 started = [call for call in as_user.call_args_list if 'start' in call.args[0]]
                 self.assertEqual(bool(started), client and unit)

@@ -68,14 +68,22 @@ once the account's included allowance runs out.
 
 Codex uses included allowance across accounts first. When a fresh reading
 shows an exhausted weekly or 5-hour window with a future reset, the dashboard
-pauses that credential at the gateway if another enabled account has usable
-allowance. This also stops existing chats from staying pinned to the exhausted
-account. The **Use for routing** switch stays on during an automatic pause.
+pauses that credential at the gateway if one other enabled account has usable
+allowance and offers every model listed for the exhausted account. A Free
+account missing Sol or Astra cannot replace a Pro account that offers them.
+This also stops existing chats from staying pinned to the exhausted account.
+The **Use for routing** switch stays on during an automatic pause.
+
+The dashboard compares model IDs from the model watcher's current account
+catalogs, bound to the workspace and plan. Install the watcher and dashboard
+together. Missing, stale or incomplete catalogs cannot trigger a new standby
+or release an existing reserve on model evidence alone. While waiting for
+confirmation, an enabled route can still use authorized credits.
 
 Open **Credits** to change **Spend credits** (on by default). With spending
 on, **Credits on standby** means the account is in reserve. It can serve
 again when its own allowance returns or every other participating account
-is exhausted or confirmed unavailable, for example when sign-in is required.
+is exhausted, confirmed unavailable or confirmed to lack a required model.
 An unknown reading or a limit on just one model cannot release the reserve.
 Manually disabled accounts do not participate.
 
@@ -83,7 +91,7 @@ With spending off, the account pauses on exhaustion even if it is the only
 account. A fresh reading must show remaining allowance in every paused window
 and no other exhausted window. A passed reset alone leaves the account at
 **Paused · reset due · checking**. Turning spending on permits fallback but
-keeps credits on standby while another plan has allowance.
+keeps credits on standby while another compatible plan has allowance.
 
 Redeeming a **Reset** can end a pause after the
 existing full allowance refresh confirms all paused windows have allowance; manual resets and **Auto-use before expiry**
@@ -97,21 +105,25 @@ turned on. The off setting always keeps the Credits fact visible, showing `0`
 when no balance is reported. Read-only viewers see the fact without its control.
 
 The dashboard service checks for returning allowance even when the browser is
-closed. Once OpenAI reports an upgrade or refill, the router normally detects
-it within one to two minutes if no participating account has usable allowance.
-It restores that account before putting credit-backed routes on standby.
-Requests already in flight or sent before detection can still spend credits.
-
-While another plan has allowance, exhausted accounts are rechecked about
-every 15 minutes. These checks include automatic pauses and skip accounts
-you turned off. Traffic headers and scheduled reset checks can update usage
-sooner. Failed reads and provider retry limits can delay detection.
+closed. Exhausted and automatically paused accounts are rechecked every
+15 minutes on the next dashboard poll, even with a single account. Accounts
+you turned off skip these checks. Traffic headers and scheduled reset checks
+can update usage sooner. Failed reads and provider retry limits can delay
+detection. The dashboard restores a replenished account before putting
+compatible credit-backed routes on standby. The watcher checks enabled
+accounts every five minutes, so a reactivated account may need another
+catalog check first. Requests already in flight or sent before the switch
+can still spend credits.
 **Refresh usage** is optional and applies the new reading to the whole pool.
 
 The private `/var/lib/personal-codex-router/credit-spending-controls.json` file
 (mode `0600`, atomic writes) stores each email's `spend_credits` choice and any
-`paused: {since, windows, resets_at, access_identity}` recovery marker. A marker
-belongs to that credential identity; replacement discards the old marker and keeps the email-keyed spending choice.
+`paused: {since, windows, resets_at, access_identity}` recovery marker. When
+known, the marker also stores the required model IDs and plan. For older
+reserves missing these details, the watcher can confirm the requirements
+without enabling the account. This requires a matching automatic pause and
+permission to spend credits. The lookup never adds those models to the
+active catalog. Replacement discards the marker and keeps the spending choice.
 The new credential is evaluated on its own readings. Refreshing tokens or signing
 in again keeps the choice. Missing or unreadable controls default to spending on.
 `POST /api/accounts/credit-spending` accepts exactly `{account_id, identity,

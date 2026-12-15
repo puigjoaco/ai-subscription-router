@@ -308,9 +308,25 @@ class CreditSpending:
             if state != self.state:
                 self.save(state)
 
-    def alternatives(self, current, rows, observations, now):
-        """Use only readings bound to the live credential and workspace."""
+    def alternatives(self, current, rows, observations, now, marker):
+        """One ready account must cover the entire route we would put on standby."""
+        import codex_catalog
         from availability import classify
+        catalogs = codex_catalog.access_snapshot()
+
+        def models(row):
+            key, plan = identity(row), claim(row)
+            observed = observations.get(key) or {}
+            if any(observed.get(k) and observed[k] != plan for k in ('plan_type', '_usage_plan')):
+                return None
+            # The watcher stops checking a reserve once its requirements are saved.
+            if row is current and row.get('disabled') and marker and marker.get('plan_type') == plan:
+                saved = codex_catalog.model_ids(marker.get('models'))
+                if saved:
+                    return saved
+            return codex_catalog.current_models(catalogs, key, plan, now)
+
+        required = models(current)
         result = 'exhausted'
         for row in rows:
             if row.get('type') != 'codex' or row is current or (row.get('disabled') is True and not self.marked(row)):
@@ -329,9 +345,13 @@ class CreditSpending:
             if (spent == [] and row.get('disabled') is False and not row.get('unavailable')
                     and availability['state'] == 'ready'
                     and all(w.get('status') != 'rejected' for w in other['windows'])):
-                return 'ready'
+                offered = models(row)
+                if required and offered:
+                    if required <= offered:
+                        return 'ready', required
+                    continue  # Confirmed incompatible. Keep the credit route available.
             result = 'unknown'
-        return result
+        return result, required
 
     def reconcile(self, record, account, call, deadline, *, observations=None, inventory=None, enable=False):
         import routing_policy
@@ -346,13 +366,18 @@ class CreditSpending:
                     self.project(record, account)
                     return record
             view = self.view(record)
+
+            def needs_backfill(row, required):
+                return (required and marker and row.get('disabled') and
+                        (marker.get('plan_type') != claim(row) or not marker.get('models')))
+
             # Skip the controller lock for steady polls. Never authorize a write
             # from the poll alone: rebind the entire pool below before each PATCH.
             if not enable and inventory is not None:
                 now = time.time()
-                peers = self.alternatives(record, inventory, observations, now)
+                peers, required = self.alternatives(record, inventory, observations, now, marker)
                 action, _ = credit_spending_decision(view['enabled'], marker, record, account, now, peers)
-                if action == 'keep':
+                if action == 'keep' and not needs_backfill(record, required):
                     self.project(record, account)
                     return record
             with routing_policy.controller_flock(timeout=deadline.timeout(10)):
@@ -363,11 +388,13 @@ class CreditSpending:
                         or account.get('access_identity', key) != key):
                     raise signin.AccessError('account_changed')
                 now = time.time()
-                alternatives = self.alternatives(current, rows.values(), observations or {}, now)
-                # Explicit routing ON must not transiently expose a spent credential.
+                alternatives, required = self.alternatives(current, rows.values(), observations or {}, now, marker)
+                # Evaluate routing ON before enabling, using confirmed coverage when available.
                 target = dict(current, disabled=False) if enable else current
                 action, paused = credit_spending_decision(view['enabled'], marker, target, account, now, alternatives)
                 if action == 'pause':
+                    if required:
+                        paused.update(models=sorted(required), plan_type=claim(current))
                     self.update(current['email'], paused=paused)
                     if current.get('disabled') is not True:
                         current = set_disabled_verified(current, True, call)
@@ -375,6 +402,8 @@ class CreditSpending:
                     current = set_disabled_verified(current, False, call)
                     if marker:
                         self.update(current['email'], paused=None)
+                elif needs_backfill(current, required):
+                    self.update(current['email'], paused=dict(marker, models=sorted(required), plan_type=claim(current)))
                 account['access_state'] = 'disabled' if current.get('disabled') is True else 'enabled'
                 account.update(disabled=current.get('disabled') is True,
                                active=not current.get('disabled') and not current.get('unavailable'))

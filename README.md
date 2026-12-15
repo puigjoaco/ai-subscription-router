@@ -177,7 +177,7 @@ Advanced management is the separate pinned Management Center at `http://127.0.0.
 
 The provider reports each account’s current allowance and reset window independently. These are not added into a single interchangeable quota. Window lengths can differ by plan; the dashboard shows the windows reported for each account.
 
-Codex **Credits** (`usage_credits`) displays a positive or unlimited OpenAI usage balance from the same allowance reading, retained when refresh fails. The router puts exhausted accounts on standby while another Codex account has included allowance. **Spend credits** permits fallback after included allowance runs out. It is separate from **Resets**, the reset credits managed by `dashboard/reset_credits.py`; see [usage credits](docs/account-access.md#usage-credits).
+Codex **Credits** (`usage_credits`) displays a positive or unlimited OpenAI usage balance from the same allowance reading, retained when refresh fails. The router puts exhausted accounts on standby when another Codex account has included allowance and covers all their models. **Spend credits** allows fallback when no compatible plan is available. It is separate from **Resets**, the reset credits managed by `dashboard/reset_credits.py`; see [usage credits](docs/account-access.md#usage-credits).
 
 Token history begins when your collector starts recording. Cached input can form much of a request's token total. These are operational records, not a dollar bill or a calculation of subscription allowance.
 
@@ -289,7 +289,7 @@ Fallback addresses:
 - **System:** Codex gateway status, routing and affinity settings, recording status, and a link to advanced management.
 - The theme button switches between dark and light and remembers the preference in this browser.
 
-Codex quotas refresh every minute, with a manual refresh button. Recorded usage refreshes every 15 seconds. Unknown or unavailable data is shown as unavailable, rather than as a zero allowance. Provider refresh failures preserve and label the last known quota.
+The dashboard checks Codex status every minute. It checks exhausted accounts for early refills every 15 minutes. You can also refresh usage manually. Recorded usage refreshes every 15 seconds. Unknown or unavailable data is shown as unavailable, rather than as a zero allowance. Provider refresh failures preserve and label the last known quota.
 
 Usage history starts with the collector’s first recorded request on September 22, 2026. A request can contain many cached input tokens. Token totals are operational records, not a dollar bill or a calculation of subscription allowance.
 

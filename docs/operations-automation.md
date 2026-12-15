@@ -206,9 +206,11 @@ Upstream entries always win. `status.json`'s `catalog_overlay` lists the slugs
 added.
 
 The **Models** panel reads the watcher's `dashboard-access.json` in the
-catalog directory. It contains per-account model IDs and Persistent support,
-keyed by an opaque account identity. A failed check or a reading older than
-15 minutes leaves access unconfirmed. A **Persistent?** hint in Usage means
+catalog directory. It contains per-account model IDs, plan type and Persistent
+support, keyed by an opaque account identity. The dashboard checks the plan
+and model IDs before putting [credits on standby](account-access.md#usage-credits).
+A failed check, an incomplete model list or a reading older than 15 minutes
+leaves access unconfirmed. A **Persistent?** hint in Usage means
 the recorded effort was `disabled` and the current account advertises
 Persistent for that model. The log alone cannot confirm the original choice.
 This display never sets an effort or changes routing.

@@ -9,6 +9,7 @@ import copy
 import datetime as dt
 import json
 from pathlib import Path
+import re
 import threading
 import time
 
@@ -27,16 +28,44 @@ SLUG_LIMIT = 120
 MODEL_LIMIT = 200
 
 
-def attach_access(accounts, now=None):
-    """The five-minute watcher sees newer model releases than the speed-policy client."""
-    now = time.time() if now is None else now
+def access_snapshot():
+    """One atomic snapshot from the five-minute watcher, keyed by workspace identity."""
     try:
         indexes = json.loads(ACCESS.read_text())
     except (OSError, ValueError):
-        return
+        return {}
+    return indexes if isinstance(indexes, dict) else {}
+
+
+def model_ids(ids):
+    if (isinstance(ids, list) and 0 < len(ids) <= MODEL_LIMIT
+            and all(isinstance(i, str) and len(i) <= SLUG_LIMIT and re.fullmatch(r'[a-zA-Z0-9._/-]+', i)
+                    for i in ids)
+            and len(set(ids)) == len(ids)):
+        return set(ids)
+
+
+def current_models(indexes, identity, plan, now):
+    """Only a complete, current account list can justify a routing change."""
+    entry = indexes.get(identity)
+    if (not isinstance(entry, dict) or entry.get('current') is not True
+            or not plan or entry.get('plan_type') != plan):
+        return None
+    checked = entry.get('checked_at')
+    items = entry.get('items')
+    if (type(checked) not in (float, int) or not now - 900 <= checked <= now
+            or not isinstance(items, list) or not all(isinstance(m, dict) for m in items)):
+        return None
+    return model_ids([m.get('id') for m in items])
+
+
+def attach_access(accounts, now=None):
+    """The five-minute watcher sees newer model releases than the speed-policy client."""
+    now = time.time() if now is None else now
+    indexes = access_snapshot()
     for account in accounts:
         auth = account.get('access_identity')
-        if not isinstance(indexes, dict) or not auth or account.get('disabled'):
+        if not auth or account.get('disabled'):
             continue
         entry = indexes.get(auth)
         if not isinstance(entry, dict):

@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import site_config
 
 STATE = Path('/var/lib/codex-router-model-access')
+CREDIT_CONTROLS = Path('/var/lib/personal-codex-router/credit-spending-controls.json')
 # Desktop user paths; configure() derives them from site.json. Steps whose
 # files or units are absent (shared client, daemon, user catalog) are skipped.
 USER = USER_UID = USER_GID = USER_BASE = USER_CATALOG = USER_CATALOG_UNIT = None
@@ -204,18 +205,33 @@ def account_metadata(file):
     return meta if isinstance(meta, dict) else {}
 
 
+def needs_pause_catalog(email, identity, plan):
+    """Backfill a verified credit reserve without enabling it to inspect its models."""
+    import stat
+    if not email or not plan:
+        return False
+    try:
+        fd = os.open(CREDIT_CONTROLS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            choice = json.loads(stream.read(1024 * 1024))['accounts'][email]
+        pause = choice['paused']
+        return (choice['spend_credits'] is True and pause['access_identity'] == identity
+                and (pause.get('plan_type') != plan or not pause.get('models')))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
 def fetch_accounts(cache, version):
     files = [file for file in management('/auth-files').get('files', [])
-             if file.get('type') == 'codex' and not file.get('disabled')]
-    if not files:
+             if file.get('type') == 'codex']
+    if not any(not f.get('disabled') for f in files):
         raise ValueError('No enabled Codex accounts')
     accounts = []
     for file in files:
         key = hashlib.sha256(str(file['auth_index']).encode()).hexdigest()[:16]
         previous = cache.get(key, {})
-        name = Path(str(file.get('name', ''))).name
-        local = read_json(AUTH_DIR / name, {}) if name else {}
-        prefix = str(local.get('prefix', '')).strip()
         # Match account_access.identity without importing dashboard code into
         # the root watcher. Reused auth indexes must not inherit a 304 result.
         token = file.get('id_token')
@@ -223,9 +239,18 @@ def fetch_accounts(cache, version):
         fields = [file.get(k) for k in ('name', 'auth_index', 'email')]
         fields.append(subject if isinstance(subject, str) else None)
         identity = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-        entry = {'key': key, 'prefix': prefix, 'identity': identity,
+        plan = token.get('plan_type') if isinstance(token, dict) else None
+        if not isinstance(plan, str):
+            plan = None
+        paused = bool(file.get('disabled'))
+        if paused and not needs_pause_catalog(file.get('email'), identity, plan):
+            continue
+        name = Path(str(file.get('name', ''))).name
+        local = read_json(AUTH_DIR / name, {}) if name and not paused else {}
+        prefix = str(local.get('prefix', '')).strip()
+        entry = {'key': key, 'prefix': prefix, 'identity': identity, 'plan_type': plan, 'pause_only': paused,
                  'label': str(file.get('email') or '').strip() or 'Connected account'}
-        if previous.get('identity') != identity:
+        if previous.get('identity') != identity or previous.get('plan_type') != plan:
             previous = {}
         try:
             meta = account_metadata(file)
@@ -269,7 +294,7 @@ def fetch_accounts(cache, version):
             entry.update(models=previous.get('models', []),
                          checked_at=previous.get('checked_at'), etag=previous.get('etag'),
                          failures=failures, status='stale')
-            if failures >= 3 and not previous.get('failure_notified'):
+            if not paused and failures >= 3 and not previous.get('failure_notified'):
                 entry['failure_notified'] = notify(
                     'Codex model access check failed',
                     f"Could not check {entry['label']} after repeated attempts. "
@@ -290,7 +315,8 @@ def dashboard_access(accounts):
     result = {}
     for account in accounts:
         items = []
-        for slug, model in sorted(visible_models([account]).items()):
+        visible = visible_models([account])
+        for slug, model in sorted(visible.items()):
             if not re.fullmatch(r'[a-zA-Z0-9._/-]{1,120}', slug):
                 continue
             levels = model.get('supported_reasoning_levels')
@@ -299,8 +325,9 @@ def dashboard_access(accounts):
             items.append(dict(id=slug, persistent=persistent))
         if not account.get('identity'):
             continue
-        result[account['identity']] = dict(checked_at=account.get('checked_at'), items=items[:200],
-                                      current=account.get('status') == 'current' and len(items) <= 200)
+        result[account['identity']] = dict(
+            checked_at=account.get('checked_at'), items=items[:200], plan_type=account.get('plan_type'),
+            current=account.get('status') == 'current' and len(visible) == len(items) <= 200)
     return result
 
 
@@ -557,6 +584,8 @@ def update():
         atomic_json(CATALOG / 'dashboard-access.json', dashboard_access(accounts))
     except OSError:
         print('Dashboard model list could not be updated')
+    # Pause-only lookups must never register models, notify or reload clients.
+    accounts = [a for a in accounts if not a.get('pause_only')]
     available = visible_models(accounts)
     if not available:
         raise ValueError('No confirmed account models; preserving the catalog')

@@ -1462,7 +1462,6 @@ class GatewayState:
         try:
             with self.lock:
                 updates = dict(self.account_updates)
-                previous = {a['access_identity']: a for a in self.data['accounts'] if a.get('access_identity')}
             # Date the priority read before quota polling can delay publication.
             priority_checked_at = utcnow()
             all_files = routing_policy.inventory_snapshot(api)
@@ -1471,12 +1470,8 @@ class GatewayState:
             self.credit_spending.prune(files)
             self.signins.prune(files)
             files = self.access.reconcile(files, api)
-            # The previous pool only sets the cadence. New readings below
-            # decide which credentials may serve requests in this cycle.
-            has_allowance = self.credit_spending.alternatives(None, files, previous, time.time()) == 'ready'
             for file in files:
-                self.usage_cache.check_codex_refill(
-                    file, paused=self.credit_spending.marked(file), has_allowance=has_allowance)
+                self.usage_cache.check_codex_refill(file, paused=self.credit_spending.marked(file))
             watched = watch_accounts() if claude_accounts else []
             self.models_cache.refresh(all_files, api)
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:

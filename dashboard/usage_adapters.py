@@ -520,8 +520,8 @@ class UsageCache:
         return any(w.get('remaining') == 0 or w.get('status') == 'rejected'
                    for w in view.get('windows', []))
 
-    def check_codex_refill(self, file, *, paused, has_allowance):
-        """Bring forward the next usage GET for an exhausted participating account."""
+    def check_codex_refill(self, file, *, paused):
+        """Check exhausted participants for early refills every 15 minutes."""
         if file.get('type') != 'codex' or (file.get('disabled') and not paused):
             return
         with self.lock:
@@ -531,9 +531,8 @@ class UsageCache:
                 return
             # Only an endpoint attempt counts here. Traffic on credits can keep
             # updating the header timestamp even while another plan is restored.
-            interval = 900 if has_allowance else 60
             now = self.clock()
-            if now >= entry['started'] + interval and (paused or self._codex_spent(entry['view'])):
+            if now >= entry['started'] + 15 * 60 and (paused or self._codex_spent(entry['view'])):
                 entry['due'] = min(entry['due'], now)
 
     def signed_in(self, file):
