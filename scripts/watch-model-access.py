@@ -206,7 +206,7 @@ def account_metadata(file):
 
 
 def needs_pause_catalog(email, identity, plan):
-    """Backfill a verified credit reserve without enabling it to inspect its models."""
+    """Keep a verified credit reserve's model list current without enabling it."""
     import stat
     if not email or not plan:
         return False
@@ -217,8 +217,7 @@ def needs_pause_catalog(email, identity, plan):
                 return False
             choice = json.loads(stream.read(1024 * 1024))['accounts'][email]
         pause = choice['paused']
-        return (choice['spend_credits'] is True and pause['access_identity'] == identity
-                and (pause.get('plan_type') != plan or not pause.get('models')))
+        return choice['spend_credits'] is True and pause['access_identity'] == identity
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return False
 

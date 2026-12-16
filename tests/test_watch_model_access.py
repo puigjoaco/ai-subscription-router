@@ -89,7 +89,7 @@ class OverlayTests(unittest.TestCase):
             row['disabled'] = True
             for spend, pause, expected in (
                     (True, None, False), (False, marker, False), (True, dict(access_identity='old'), False),
-                    (True, dict(marker, plan_type='pro', models=['astra']), False), (True, marker, True)):
+                    (True, dict(marker, plan_type='pro', models=['astra']), True), (True, marker, True)):
                 choice = dict(spend_credits=spend, paused=pause)
                 watch.CREDIT_CONTROLS.write_text(json.dumps({'accounts': {row['email']: choice}}))
                 call.side_effect = [{'files': [row, peer]}, response, response]

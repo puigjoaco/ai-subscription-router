@@ -400,15 +400,21 @@ class APIAndLifecycleTests(unittest.TestCase):
         catalogs[c_key] = self.models('shared', 'sol', 'astra', 'extra')
         poll()
         self.assertEqual(self.patches(), [('a', True)])
-        # Disabled accounts drop out of the watcher. Preserve the requirements across restart.
+        catalogs[a_key] = self.models('shared', 'sol', 'astra', 'new')  # A current list beats the saved one.
+        poll()
+        self.assertEqual(self.patches(), [('a', True), ('a', False)])
+        catalogs[a_key] = self.models('shared', 'sol', 'astra')
+        poll()
+        self.assertEqual(self.patches(), [('a', True), ('a', False), ('a', True)])
+        # Without a current list, preserve the saved requirements across restart.
         del catalogs[a_key]
         self.state.credit_spending = access.CreditSpending(self.guard.path)
         catalogs[c_key]['current'] = False
         poll()
-        self.assertEqual(self.patches(), [('a', True)])
+        self.assertEqual(self.patches(), [('a', True), ('a', False), ('a', True)])
         catalogs[c_key] = self.models('shared', 'sol')
         poll()
-        self.assertEqual(self.patches(), [('a', True), ('a', False)])
+        self.assertEqual(self.patches(), [('a', True), ('a', False), ('a', True), ('a', False)])
 
     def test_missing_partial_stale_or_wrong_plan_catalog_cannot_trigger_standby(self):
         b = record('b')

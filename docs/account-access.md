@@ -119,10 +119,10 @@ can still spend credits.
 The private `/var/lib/personal-codex-router/credit-spending-controls.json` file
 (mode `0600`, atomic writes) stores each email's `spend_credits` choice and any
 `paused: {since, windows, resets_at, access_identity}` recovery marker. When
-known, the marker also stores the required model IDs and plan. For older
-reserves missing these details, the watcher can confirm the requirements
-without enabling the account. This requires a matching automatic pause and
-permission to spend credits. The lookup never adds those models to the
+known, the marker also stores the required model IDs and plan. The watcher
+keeps each reserve's model list current without enabling the account, and that
+list wins over the saved one, which is used only when no current list exists.
+This requires a matching automatic pause and permission to spend credits. The lookup never adds those models to the
 active catalog. Replacement discards the marker and keeps the spending choice.
 The new credential is evaluated on its own readings. Refreshing tokens or signing
 in again keeps the choice. Missing or unreadable controls default to spending on.

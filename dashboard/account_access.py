@@ -319,12 +319,11 @@ class CreditSpending:
             observed = observations.get(key) or {}
             if any(observed.get(k) and observed[k] != plan for k in ('plan_type', '_usage_plan')):
                 return None
-            # The watcher stops checking a reserve once its requirements are saved.
-            if row is current and row.get('disabled') and marker and marker.get('plan_type') == plan:
-                saved = codex_catalog.model_ids(marker.get('models'))
-                if saved:
-                    return saved
-            return codex_catalog.current_models(catalogs, key, plan, now)
+            fresh = codex_catalog.current_models(catalogs, key, plan, now)
+            # Saved requirements cover a reserve only while the watcher has no current list.
+            if fresh is None and row is current and row.get('disabled') and marker and marker.get('plan_type') == plan:
+                return codex_catalog.model_ids(marker.get('models'))
+            return fresh
 
         required = models(current)
         result = 'exhausted'
@@ -369,7 +368,7 @@ class CreditSpending:
 
             def needs_backfill(row, required):
                 return (required and marker and row.get('disabled') and
-                        (marker.get('plan_type') != claim(row) or not marker.get('models')))
+                        (marker.get('plan_type') != claim(row) or marker.get('models') != sorted(required)))
 
             # Skip the controller lock for steady polls. Never authorize a write
             # from the poll alone: rebind the entire pool below before each PATCH.
