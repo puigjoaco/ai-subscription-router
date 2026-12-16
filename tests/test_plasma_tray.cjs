@@ -158,7 +158,7 @@ function activator(windows, options = {}) {
     const ready = [];
     const listeners = new Set();
     const removed = new Set();
-    const workspace = {activeWindow: null, windowList: () => windows, windowAdded: {
+    const workspace = {activeWindow: options.activeWindow ?? null, windowList: () => windows, windowAdded: {
         connect: fn => listeners.add(fn), disconnect: fn => listeners.delete(fn)
     }, windowRemoved: {
         connect: fn => removed.add(fn), disconnect: fn => removed.delete(fn)
@@ -172,7 +172,8 @@ function activator(windows, options = {}) {
         remove: window => [...removed].forEach(fn => fn(window)), listeners};
 }
 const dashboardWindow = (pid = 1234) => ({pid, resourceClass: 'chrome-127.0.0.1__-Default',
-    minimized: true, internalId: 'dedicated-window'});
+    minimized: true, internalId: 'dedicated-window', maximizeMode: 0,
+    setMaximize(vertical, horizontal) { this.maximizeMode = Number(vertical) | (Number(horizontal) << 1); }});
 test('activation restores exactly one dedicated window and ignores ordinary Chrome', () => {
     const ordinary = {pid: 1234, resourceClass: 'google-chrome', minimized: true};
     const sameAppOtherProfile = dashboardWindow(4321);
@@ -180,6 +181,7 @@ test('activation restores exactly one dedicated window and ignores ordinary Chro
     const result = activator([ordinary, sameAppOtherProfile, dedicated, dashboardWindow()]);
     assert.equal(result.workspace.activeWindow, dedicated);
     assert.equal(dedicated.minimized, false);
+    assert.equal(dedicated.maximizeMode, 3);
     assert.equal(dedicated.skipTaskbar, true);
     assert.equal(dedicated.skipSwitcher, true);
     assert.equal(dedicated.demandsAttention, false);
@@ -208,34 +210,38 @@ test('existing-window lookup reports absence without activating another profile'
     assert.equal(result.callbacks[0].at(-2), 'missing');
     assert.equal(result.listeners.size, 0);
 });
-test('toggle really closes an existing window without activating it, including when minimized', () => {
-    for (const minimized of [true, false]) {
-        const window = dashboardWindow();
-        let closes = 0;
-        window.minimized = minimized;
-        window.closeWindow = () => { closes++; };
-        const result = activator([window], {waitForWindow: false, toggleExisting: true});
-        assert.equal(closes, 1);
-        assert.equal(result.workspace.activeWindow, null);
-        assert.equal(result.ready.length, 0, 'closing an existing window must never request another launch');
-        assert.equal(result.callbacks.length, 0, 'close is confirmed only after windowRemoved');
-        result.remove(window);
-        assert.equal(result.callbacks[0].at(-2), 'closed');
-        result.add(dashboardWindow());
-        assert.equal(result.callbacks.length, 1);
+test('one click restores and maximizes a minimized, background or partially maximized dashboard', () => {
+    for (const [minimized, focused, maximizeMode] of [
+        [true, false, 0], [true, false, 3], [false, false, 3], [false, true, 0],
+        [false, true, 1], [false, true, 2]
+    ]) {
+        const window = {...dashboardWindow(), minimized, maximizeMode};
+        const other = {...dashboardWindow(4321), minimized: false, maximizeMode: 3};
+        const result = activator([other, window], {toggleExisting: true, activeWindow: focused ? window : other});
+        assert.equal(result.workspace.activeWindow, window);
+        assert.equal(window.minimized, false);
+        assert.equal(window.maximizeMode, 3);
+        assert.equal(result.ready.length, 0);
+        assert.equal(result.callbacks[0].at(-2), 'activated');
     }
 });
-test('toggle closes every duplicate dedicated window and confirms after the last one goes', () => {
-    const first = dashboardWindow(), second = {...dashboardWindow(), internalId: 'duplicate'};
+test('only a focused maximized dashboard toggles closed, including its duplicates', () => {
+    const first = dashboardWindow(), second = {...dashboardWindow(), minimized: false, maximizeMode: 3,
+        internalId: 'duplicate'};
     let closes = 0;
     first.closeWindow = second.closeWindow = () => { closes++; };
-    const result = activator([first, second], {waitForWindow: false, toggleExisting: true});
+    const result = activator([first, second], {toggleExisting: true, activeWindow: second});
     assert.equal(closes, 2);
     assert.equal(result.ready.length, 0);
     result.remove(first);
     assert.equal(result.callbacks.length, 0, 'one duplicate is still open');
     result.remove(second);
     assert.equal(result.callbacks[0].at(-2), 'closed');
+    result.add(dashboardWindow());
+    assert.equal(result.callbacks.length, 1);
+    const retry = activator([second], {toggleExisting: false, activeWindow: second});
+    assert.equal(retry.callbacks[0].at(-2), 'activated');
+    assert.equal(closes, 2);
 });
 test('a delayed Chrome app id is hidden immediately and activated when its class becomes ready', () => {
     const callbacks = new Set();
@@ -252,6 +258,7 @@ test('a delayed Chrome app id is hidden immediately and activated when its class
     window.resourceClass = 'chrome-127.0.0.1__-Default';
     [...callbacks].forEach(fn => fn());
     assert.equal(result.workspace.activeWindow, window);
+    assert.equal(window.maximizeMode, 3);
     assert.equal(result.callbacks[0].at(-2), 'activated');
     assert.equal(callbacks.size, 0);
 });
@@ -263,6 +270,7 @@ test('a warm toggle requests one launch only when absent and activates the newly
     window.closeWindow = () => { throw new Error('new windows must not close'); };
     result.add(window);
     assert.equal(result.workspace.activeWindow, window);
+    assert.equal(window.maximizeMode, 3);
     assert.equal(result.callbacks[0].at(-2), 'activated');
     result.add(dashboardWindow());
     assert.equal(result.ready.length, 1);

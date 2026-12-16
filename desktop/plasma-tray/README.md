@@ -29,9 +29,10 @@ It starts at graphical login and stops with the graphical session. The unit is w
 
 The window uses Chrome/Chromium app mode and a dedicated profile under
 `$XDG_DATA_HOME/router-personal-tray/browser` (normally
-`~/.local/share/router-personal-tray/browser`). The tray icon toggles the window:
-if closed, it opens in front; if already open (even behind another window or
-minimized), it really closes. The context action **Abrir panel del router** /
+`~/.local/share/router-personal-tray/browser`). One click opens the dashboard
+maximized or brings the existing window to the front and maximizes it, even
+when minimized. Clicking again while the dashboard is focused and fully
+maximized closes it. The context action **Abrir panel del router** /
 **Open router dashboard** uses the same toggle. Concurrent requests are serialized to avoid duplicate windows.
 
 The service keeps only this dedicated browser warm, with **no windows** while
@@ -69,17 +70,15 @@ tray click then uses a cold start. Uninstall disables/stops the service and
 removes its unit before deleting the dedicated profile.
 
 The dashboard window is hidden from the taskbar and Alt+Tab. The installer adds
-KWin's **Remember** rules for size and maximization: the first opening is a normal,
-non-maximized window at 90% of the current screen's available width and height,
-leaving a visible margin. The installer queries KWin's logical workarea, respecting
+KWin's **Remember** rules for size and maximization. The tray requests maximization
+on each opening. You can still restore and resize the window. Its default restored
+size is 90% of the current screen's available width and height.
+The installer queries KWin's logical workarea, respecting
 panels and display scaling, with Qt's available geometry as fallback. If neither
-can be queried, it uses a conservative 1152 × 720 logical size. Resize or maximize
-it normally; KWin remembers that choice across closes within the running session.
-The installer preserves saved normal sizes that fit inside the workarea, and
-clears the previous installer's maximized default on upgrade.
-KWin 6.6.7 was observed to retain these choices only within the running session;
-after a new session or rule reload it may return to the normal initial size.
-No size or position is forced, and ordinary Chrome windows are unaffected. The installer also adds
+can be queried, it uses a conservative 1152 × 720 logical size. The installer
+preserves saved normal sizes that fit inside the workarea. KWin 6.6.7 may reset
+the restored size on login or rule reload. Ordinary Chrome windows are unaffected.
+The installer also adds
 one KWin window rule, `router-personal-dashboard`, that matches only the exact
 app id of the dashboard window, `chrome-127.0.0.1__-Default` for the default
 address; KWin applies it before the task manager sees the window, so it never

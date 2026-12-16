@@ -2,7 +2,6 @@
 // Both the PID and app id must match: normal Chrome windows are never targets. The app id
 // follows the configured dashboard host (open_dashboard.py chrome_app_id).
 var finished = false;
-// Every existing dedicated window closes, so one click never leaves a duplicate open.
 var closing = [];
 var watched = [];
 function matches(window) {
@@ -26,18 +25,13 @@ function activate(window) {
     window.skipTaskbar = true;
     window.skipSwitcher = true;
     window.demandsAttention = false;
-    if (toggleExisting) {
-        if (closing.indexOf(window) >= 0) return;
-        closing.push(window);
-        window.closeWindow();
-        return;
-    }
     window.minimized = false;
+    window.setMaximize(true, true);
     workspace.activeWindow = window;
     finish(workspace.activeWindow === window ? 'activated' : 'failed', window);
 }
 function added(window) {
-    if (finished || Date.now() > expiresAt || Number(window.pid) !== expectedPid) return;
+    if (finished || closing.length || Date.now() > expiresAt || Number(window.pid) !== expectedPid) return;
     // Chrome can publish its final app id after windowAdded. This PID belongs
     // exclusively to our profile, so hide it immediately and await the app id.
     window.skipTaskbar = true;
@@ -63,15 +57,22 @@ function removed(window) {
 }
 workspace.windowAdded.connect(added);
 workspace.windowRemoved.connect(removed);
-// Existing windows already have their final app id: match both PID and app id
-// before touching them. Provisional PID-only hiding is only for new windows.
-workspace.windowList().forEach(activate);
-// Only the initial lookup toggles: a newly launched window must be activated.
-toggleExisting = false;
+// Decide once, before restoring a window can change which one has focus.
+var existing = workspace.windowList().filter(matches);
+var active = workspace.activeWindow;
+var focused = existing.indexOf(active) >= 0;
+if (existing.length && Date.now() <= expiresAt) {
+    // KWin's full maximize mode combines the vertical (1) and horizontal (2) flags.
+    if (toggleExisting && focused && !active.minimized && Number(active.maximizeMode) === 3) {
+        closing = existing.slice();
+        existing.forEach(function(window) { window.closeWindow(); });
+    } else {
+        activate(focused ? active : existing[0]);
+    }
+}
 if (!finished && closing.length === 0 && Date.now() <= expiresAt) {
     if (waitForWindow) {
-        // Stay subscribed while the helper launches a window. Existing windows
-        // close in this same script, so warm toggles need only one load/run.
+        // Stay subscribed while the helper launches a window.
         callDBus(callbackService, '/Activation', 'org.kde.routerpersonal.Activation',
             'finished', 'ready', '');
     } else finish('missing', null);
