@@ -1,4 +1,6 @@
-# T3 agents through the local gateway
+# T3 providers for AI Subscription Router
+
+For Codex search, follow [README steps 7 and 9](../README.md). Keep `supports_standalone_web_search=true` on the selected provider and verify `POST /v1/alpha/search`. Use the official direct connection for Antigravity.
 
 T3 can run the official Codex and Claude Code agents against the same
 CLIProxyAPI gateway. The agents retain their native installation and update
