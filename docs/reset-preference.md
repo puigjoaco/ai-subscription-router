@@ -28,12 +28,16 @@ when the workspace matches, the old file has disappeared from inventory and
 the new entry is unambiguous. The original priority remains available for
 rollback. Both paths recheck live identity before changing priorities.
 
-An older baseline can learn the workspace at its recorded filename. If that
-file has already changed, verify the original account and workspace against a
-trusted backup before repairing the record. A matching email or plan label
-alone cannot authorize that change. A different workspace also stops routing
-updates and rollback at the original filename. For an intentional workspace
-switch, verify the replacement and record its own original priority separately.
+An older baseline can learn the workspace at its recorded filename. It can
+also follow a sign-in under another plan: the gateway names Codex files
+`codex-<first 8 hex of SHA-256 of the workspace ID>-<email>-<plan>.json`, so
+both the old and the new filename must carry the account's email and the
+prefix computed from its current workspace ID. Otherwise, verify the original
+account and workspace against a trusted backup before repairing the record. A
+matching email or plan label alone cannot authorize that change. A different
+workspace also stops routing updates and rollback at the original filename.
+For an intentional workspace switch, verify the replacement and record its own
+original priority separately.
 
 ## Validation
 

@@ -1,5 +1,6 @@
 """Inventory membership, provider isolation and legacy email-keyed routing state."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -313,6 +314,33 @@ class SingleCodexTests(unittest.TestCase):
         with self.assertRaises(policy.Hold):
             self.reconcile()
         self.assertFalse(self.writes)
+
+    def test_legacy_baseline_follows_a_plan_rename_of_the_same_workspace(self):
+        directory = self.root / 'codex'
+        directory.mkdir()
+        baseline = directory / 'baseline.json'
+        stem = lambda workspace, email: f"codex-{hashlib.sha256(workspace.encode()).hexdigest()[:8]}-{email}"
+        plus = stem('workspace', A) + '-plus.json'
+        row = self.rows[0]
+        row.update(chatgpt_account_id='workspace')
+        for old, new in [(stem('another', A) + '-free.json', plus),
+                         (stem('workspace', B) + '-free.json', plus),
+                         (stem('workspace', A) + '-free.json', 'renamed.json'),
+                         (stem('workspace', A) + '.json', plus),
+                         ('codex-0.json', plus)]:
+            with self.subTest(old=old, new=new):
+                row['name'] = new
+                policy.write_json(baseline, {A: dict(name=old, priority=100)})
+                saved = baseline.read_bytes()
+                with self.assertRaises(policy.OwnershipHold):
+                    self.reconcile({'mode': 'round-robin'})
+                self.assertEqual(baseline.read_bytes(), saved)
+        self.assertFalse(self.writes)
+        row['name'] = plus
+        policy.write_json(baseline, {A: dict(name=stem('workspace', A) + '-free.json', priority=100)})
+        self.reconcile({'mode': 'round-robin'})
+        self.assertEqual(json.loads(baseline.read_text())[A],
+                         dict(name=plus, priority=100, workspace_hash=policy.codex_workspace(row)))
 
     def test_codex_reconnect_rechecks_workspace_before_binding_and_patch(self):
         row = self.rows[0]

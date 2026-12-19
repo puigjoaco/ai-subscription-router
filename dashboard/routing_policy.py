@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -60,8 +61,7 @@ def identities(provider, inventory):
                  if a.get('type', a.get('provider')) == provider and a.get('email') and not api_keys.is_api_key_row(a))
 
 
-def codex_workspace(row):
-    """Stable across a re-login, unlike the gateway filename and auth index."""
+def codex_workspace_id(row):
     claims = row.get('id_token')
     workspace = claims.get('chatgpt_account_id') if isinstance(claims, dict) else None
     workspace = row.get('chatgpt_account_id') if workspace is None else workspace
@@ -70,7 +70,22 @@ def codex_workspace(row):
     if (not isinstance(workspace, str) or not workspace.strip()
             or row.get('chatgpt_account_id', workspace) != workspace):
         raise Hold('Codex workspace identity is ambiguous')
-    return hashlib.sha256(json.dumps([row['email'], workspace]).encode()).hexdigest()
+    return workspace
+
+
+def codex_workspace(row):
+    """Stable across a re-login, unlike the gateway filename and auth index."""
+    workspace = codex_workspace_id(row)
+    return None if workspace is None else hashlib.sha256(json.dumps([row['email'], workspace]).encode()).hexdigest()
+
+
+def gateway_codex_filename(name, row):
+    """The gateway names Codex files codex-<sha256(workspace)[:8]>-<email>-<plan>.json."""
+    workspace = codex_workspace_id(row)
+    if workspace is None or not isinstance(name, str):
+        return False
+    stem = f"codex-{hashlib.sha256(workspace.encode()).hexdigest()[:8]}-{row['email']}"
+    return re.fullmatch(re.escape(stem) + r'-[a-z0-9_]+\.json', name) is not None
 
 
 def membership(inventory, provider):
@@ -649,8 +664,10 @@ def priority_baseline(call, state_dir, provider, inventory, rows):
         if 'workspace_hash' in entry and (not workspace or entry['workspace_hash'] != workspace):
             raise OwnershipHold('Codex workspace changed or cannot be verified')
         if name != entry['name']:
-            # A legacy baseline may learn a workspace only at its original filename.
-            if 'workspace_hash' not in entry:
+            # A legacy baseline learns a workspace at its original filename, or when both
+            # gateway filenames name this workspace and email (a sign-in under another plan).
+            if 'workspace_hash' not in entry and not (
+                    gateway_codex_filename(entry['name'], row) and gateway_codex_filename(name, row)):
                 raise OwnershipHold('Account files changed; check policy ownership before continuing')
             retired.add(entry['name'])
             entry = dict(entry, name=name)
