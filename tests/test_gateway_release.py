@@ -1,5 +1,6 @@
 import contextlib
 import datetime as dt
+from http.client import IncompleteRead
 import importlib.util
 import io
 import json
@@ -75,17 +76,48 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text())['latest_version'], '8.0.48')
 
     def test_timeout_invalid_payload_and_http_errors_preserve_previous_observation(self):
-        for error in (TimeoutError('PRIVATE'), URLError('PRIVATE'), HTTPError(release.API, 500, 'PRIVATE', {}, None)):
+        for error, calls, reason in (
+                (TimeoutError('PRIVATE'), 3, 'TimeoutError'), (URLError('PRIVATE'), 3, 'URLError'),
+                (URLError(ConnectionResetError('PRIVATE')), 3, 'ConnectionResetError'),
+                (IncompleteRead(b'PRIVATE'), 3, 'IncompleteRead'),
+                (HTTPError(release.API, 500, 'PRIVATE', {}, None), 1, None)):
             self.seed()
-            with patch.object(release, 'urlopen', side_effect=error):
+            with patch.object(release, 'urlopen', side_effect=error) as fetch, \
+                    patch.object(release.time, 'sleep') as sleep:
                 self.assertFalse(release.check(self.path, now=self.now))
-            self.assertEqual(json.loads(self.path.read_text())['latest_version'], '8.0.48')
+            self.assertEqual(fetch.call_count, calls)
+            self.assertEqual(sleep.call_args_list, [unittest.mock.call(10)] * (calls - 1))
+            state = json.loads(self.path.read_text())
+            self.assertEqual((state['latest_version'], state['checked_at']), ('8.0.48', 'previous'))
+            self.assertEqual(state.get('reason'), reason)
             self.assertNotIn('PRIVATE', self.path.read_text())
         for payload in ({}, [], [dict(tag_name='v9.0.0', draft=False, prerelease=True)]):
             self.seed()
-            with patch.object(release, 'urlopen', return_value=self.response(payload)):
+            with patch.object(release, 'urlopen', return_value=self.response(payload)) as fetch:
                 self.assertFalse(release.check(self.path, now=self.now))
+            self.assertEqual(fetch.call_count, 1)
             self.assertEqual(json.loads(self.path.read_text())['latest_version'], '8.0.48')
+
+    def test_a_connection_dropped_after_resume_is_retried_and_its_class_logged(self):
+        self.seed()
+        payload = [dict(tag_name='v8.0.49', draft=False, prerelease=False)]
+        with patch.object(release, 'urlopen', side_effect=[ConnectionResetError('PRIVATE'), self.response(payload)]) \
+                as fetch, patch.object(release.time, 'sleep') as sleep:
+            self.assertTrue(release.check(self.path, now=self.now))
+        self.assertEqual((fetch.call_count, sleep.call_count), (2, 1))
+        state = json.loads(self.path.read_text())
+        self.assertEqual((state['status'], state['latest_version']), ('ok', '8.0.49'))
+        self.assertNotIn('reason', state)
+        self.seed()
+        output = io.StringIO()
+        with patch.object(release, 'wait_for_network'), \
+                patch.object(release, 'urlopen', side_effect=URLError(ConnectionResetError('PRIVATE'))), \
+                patch.object(release.time, 'sleep'), \
+                patch('sys.argv', ['check-gateway-release.py', '--state', str(self.path)]), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(release.main(), 1)
+        self.assertEqual(output.getvalue(), 'Gateway release check unavailable (ConnectionResetError); '
+                                            'previous observation retained.\n')
 
     def test_waits_for_a_real_connection_within_one_deadline_after_resume(self):
         clock = [0.0]

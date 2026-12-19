@@ -120,14 +120,18 @@ prereleases and non-release tags. If no stable release is present, it records a
 failed attempt and preserves the previous observation. ETags avoid refetching
 unchanged metadata. HTTP 403/429 records rate limiting and honors numeric
 `Retry-After` and `X-RateLimit-Reset` headers with a bounded backoff; no immediate
-retry loop runs. Timeouts, malformed responses and other failures retain the
+retry loop runs. A network-level failure (DNS, connect, TLS, timeout or dropped
+connection), common while Wi-Fi or a VPN reconnects after resume, is retried twice,
+10 seconds apart; HTTP answers are never retried. Timeouts, malformed responses and other failures retain the
 last successful version and timestamp, with a separate attempt/error status.
 
 Atomic, fsynced state is stored at
 `/var/lib/personal-codex-router/gateway-release.json` (0600). Run
 `scripts/check-gateway-release.py --state /private/scratch/gateway-release.json`
 to check without modifying live state. Errors are allowlisted and never contain
-raw response bodies. A single-instance file lock prevents overlapping checks.
+raw response bodies. An unavailable check also records, in `reason` and in the
+journal line, the failing exception's class name, never its message. A
+single-instance file lock prevents overlapping checks.
 
 The dashboard compares that observation with the current `X-CPA-VERSION` value
 already in the gateway snapshot. A fresh, online gateway running an older
