@@ -7,7 +7,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dashboard'))
@@ -438,7 +438,8 @@ class ForecastOverviewTests(unittest.TestCase):
                 billing.assert_called_once_with(server.BILLING.with_name('codex-billing.json'))
                 credits.assert_called_once_with(server.account_access.CREDIT_SPENDING_STATE)
                 gateway_state.assert_called_once_with(forecasts=store, codex_billing=billing.return_value,
-                                                      credit_spending=credits.return_value)
+                                                      credit_spending=credits.return_value, quota_shadow=ANY)
+                self.assertIsInstance(gateway_state.call_args.kwargs['quota_shadow'], server.quota_notice.Shadow)
                 self.assertEqual(thread.call_count, 2)  # Reuses existing pollers.
                 observer = thread.call_args_list[1].kwargs['target']
                 with patch.object(server.time, 'sleep', side_effect=StopIteration):

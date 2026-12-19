@@ -192,6 +192,7 @@ The upstream usage queue removes records when read. Records already collected pe
 | Usage collector | `personal-codex-router-usage.timer`, every 15 seconds; SQLite at `/var/lib/personal-codex-router/usage.sqlite3` |
 | Codex speed policy | Native `fast-mode-policy` plugin, included in the full install; [policy and deployment](docs/fast-mode-policy.md) |
 | Routing controller | `personal-codex-router-preference.timer`, every minute; [routing contracts](docs/claude-routing.md) |
+| Quota notice | Read-only `/api/quota-notice` per provider, in silent comparison; [notice and shadow report](docs/quota-notice.md) |
 | Operations | Backup, health, retention, gateway-upgrade (with release check) and desktop-user timers; [automation](docs/operations-automation.md) |
 | Optional private access | Preview proxy and SSH forwarding; [private previews](docs/private-previews.md) |
 

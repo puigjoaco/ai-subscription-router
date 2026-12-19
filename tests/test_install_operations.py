@@ -282,7 +282,7 @@ class InstallOperationsTests(unittest.TestCase):
                     'availability.py', 'operations.py', 'claude_warnings.py', 'routing_policy.py', 'static/index.html', 'static/app.js',
                     'static/billing.js', 'static/style.css', 'static/boards.js', 'static/boards.css',
                     'static/charts.js', 'static/widgets.js', 'static/charts.css', 'provider_status.py',
-                    'fast_mode.py', 'codex_catalog.py'}
+                    'fast_mode.py', 'codex_catalog.py', 'quota_notice.py'}
         units = ('personal-codex-router-preference.service', 'personal-codex-router-dashboard.service')
         files = installer.install_files(account_access_only=True)
         self.assertEqual({dest for _, dest, _ in files},

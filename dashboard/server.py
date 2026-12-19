@@ -27,6 +27,7 @@ import routing_policy
 from routing_policy import claude_routing_records
 import providers
 import provider_status
+import quota_notice
 import usage_adapters
 import subscriptions
 import account_access
@@ -968,7 +969,8 @@ def fetch_account(file, resets=None, call=None, cache=None, manual=False, force=
 
 
 class GatewayState:
-    def __init__(self, resets=None, notices=None, fast_modes=None, forecasts=None, catalog=None, codex_billing=None, credit_spending=None):
+    def __init__(self, resets=None, notices=None, fast_modes=None, forecasts=None, catalog=None, codex_billing=None, credit_spending=None,
+                 quota_shadow=None):
         self.resets = resets if resets is not None else ResetManager(api, account_metadata)
         self.notices = notices if notices is not None else NoticeStore()
         self.fast_modes = fast_modes if fast_modes is not None else FastModeManager()
@@ -978,6 +980,7 @@ class GatewayState:
             controls.with_name('codex-model-catalog.json') if isinstance(controls, Path) else None)
         # main() supplies the durable store; isolated/embedded users can inject one.
         self.forecasts = forecasts
+        self.quota_shadow = quota_shadow
         self.lock = threading.Lock()
         self.lifecycle_lock = threading.RLock()
         self.access = account_access.AccountAccess()
@@ -1765,6 +1768,50 @@ def usage_retry_recovery(con, start, until=None):
     return result
 
 
+def linked_watch_accounts(gateway):
+    """Watch readings joined to their unique runtime Claude account, as the overview shows them."""
+    watched = watch_accounts()
+    for account in watched:
+        matches = [r for r in gateway.get('claude_accounts', [])
+                   if account.get('email') and str(r.get('email') or '').casefold() == account['email'].casefold()]
+        unique = sum(str(a.get('email') or '').casefold() == str(account.get('email') or '').casefold()
+                     for a in watched) == 1
+        runtime = matches[0] if len(matches) == 1 and unique else {}
+        account.update(key=runtime.get('key'), routing_id=runtime.get('routing_id'),
+                       routing_enabled=runtime.get('routing_enabled'), routing_draining=runtime.get('routing_draining'),
+                       runtime_available=routing_policy.claude_runtime_available(runtime) if runtime else None)
+    return watched
+
+
+def quota_notice_view(state, now=None):
+    """The informational notice from the cached snapshot; never refreshes quota or calls the gateway."""
+    gateway = state.snapshot()
+    overview = {'gateway': gateway, 'watch_accounts': linked_watch_accounts(gateway)}
+    return quota_notice.notice(overview, time.time() if now is None else now, socket.gethostname())
+
+
+def quota_notice_requests(since, gateway, db=DB):
+    """Subscription requests per provider as (time, failed, failure kind), oldest first."""
+    rows = {provider: [] for provider in quota_notice.PROVIDERS}
+    keys = sorted({a.get('auth_index') for a in gateway.get('api_key_accounts', []) if a.get('auth_index')})
+    con = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=3)
+    try:
+        columns = {row[1] for row in con.execute('PRAGMA table_info(usage)')}
+        provider = usage_provider_sql(columns)
+        kind = 'failure_kind' if 'failure_kind' in columns else 'NULL'
+        query = (f'SELECT timestamp, {provider}, failed, {kind} FROM usage '
+                 f"WHERE julianday(timestamp) >= julianday(?) AND {provider} IN ('codex', 'claude')")
+        if keys:
+            query += ' AND ifnull(auth_index, \'\') NOT IN (' + ', '.join('?' * len(keys)) + ')'
+        for timestamp, name, failed, failure in con.execute(query, (usage_adapters.stamp(since), *keys)):
+            moment = usage_adapters.epoch(timestamp)
+            if moment is not None:
+                rows[name].append((moment, bool(failed), failure))
+    finally:
+        con.close()
+    return rows
+
+
 def usage_provider_sql(columns):
     return "coalesce(nullif(provider, ''), 'codex')" if 'provider' in columns else "'codex'"
 
@@ -2340,16 +2387,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self.send(400, b'{"error":"Invalid date"}')
             gateway = self.server.state.snapshot()
-            watched = watch_accounts()
-            for account in watched:
-                matches = [r for r in gateway.get('claude_accounts', [])
-                           if account.get('email') and str(r.get('email') or '').casefold() == account['email'].casefold()]
-                unique = sum(str(a.get('email') or '').casefold() == str(account.get('email') or '').casefold()
-                             for a in watched) == 1
-                runtime = matches[0] if len(matches) == 1 and unique else {}
-                account.update(key=runtime.get('key'), routing_id=runtime.get('routing_id'),
-                               routing_enabled=runtime.get('routing_enabled'), routing_draining=runtime.get('routing_draining'),
-                               runtime_available=routing_policy.claude_runtime_available(runtime) if runtime else None)
+            watched = linked_watch_accounts(gateway)
             usage = usage_summary(start, DB, self.server.state.fast_modes, gateway)
             data = {'generated_at': utcnow(), 'gateway': gateway,
                     'provider_status': provider_status.read_snapshot(),
@@ -2365,6 +2403,25 @@ class Handler(BaseHTTPRequestHandler):
                 forecasts.decorate(gateway, watched, data['providers'])
             data['layout'] = layout_view(data['providers'])
             return self.send(200, json.dumps(data, allow_nan=False).encode())
+        if url.path == '/api/quota-notice':
+            return self.send(200, json.dumps(quota_notice_view(self.server.state), allow_nan=False).encode())
+        if url.path == '/api/quota-notice/shadow':
+            query = parse_qs(url.query, keep_blank_values=True)
+            raw = query.get('days', ['7'])
+            if len(raw) != 1 or not re.fullmatch(r'[0-9]{1,2}', raw[0]) or not 1 <= int(raw[0]) <= quota_notice.RETENTION_DAYS:
+                return self.send(400, b'{"error":"Invalid days"}')
+            now = time.time()
+            since = now - int(raw[0]) * 86400
+            shadow = getattr(self.server.state, 'quota_shadow', None)
+            if shadow is None:
+                return self.send(503, b'{"error":"Quota notice samples are unavailable"}')
+            samples = shadow.samples(since - quota_notice.SAMPLE_REACH)
+            try:
+                requests = quota_notice_requests(since - quota_notice.IDLE_SECONDS, self.server.state.snapshot())
+            except sqlite3.Error:
+                return self.send(503, b'{"error":"Usage history is temporarily unavailable"}')
+            result = quota_notice.report(samples, requests, since, now)
+            return self.send(200, json.dumps(result, allow_nan=False).encode())
         if url.path == '/api/health':
             status = health(self.server.state.snapshot(), watched=watch_accounts())
             return self.send(200, json.dumps({'ok': status['usage_collection']['status'] == 'healthy',
@@ -2821,7 +2878,8 @@ def main():
     args = parser.parse_args()
     state = GatewayState(forecasts=AllowanceForecastStore(),
                          credit_spending=account_access.CreditSpending(account_access.CREDIT_SPENDING_STATE),
-                         codex_billing=subscriptions.CodexBilling(BILLING.with_name('codex-billing.json')))
+                         codex_billing=subscriptions.CodexBilling(BILLING.with_name('codex-billing.json')),
+                         quota_shadow=quota_notice.Shadow())
     def poll():
         while True:
             state.refresh()
@@ -2851,6 +2909,15 @@ def main():
                     state.forecasts.decorate(gateway, watched, provider_groups(gateway, watched))
                 except Exception:
                     pass  # Local forecast history must not interrupt other observers.
+            now = time.time()
+            shadow = getattr(state, 'quota_shadow', None)
+            if shadow is not None and shadow.claim(now):
+                try:
+                    started = time.perf_counter()
+                    view = quota_notice_view(state, now)
+                    shadow.record(view, now, (time.perf_counter() - started) * 1000)
+                except Exception:
+                    logging.warning('Could not record a quota notice sample')
             time.sleep(10)
     threading.Thread(target=reset_poll, daemon=True).start()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)

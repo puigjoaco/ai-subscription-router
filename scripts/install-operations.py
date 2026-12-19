@@ -58,7 +58,8 @@ PREVIEW_BACKUPS = Path('/var/lib/personal-codex-router-backups/preview-deploymen
 # Ship a consistent backend with server.py, even over an older installation.
 T3_USAGE_FILES = ('server.py', 'series.py', 't3_usage.py', 'providers.py', 'usage_adapters.py', 'quota_headers.py', 'subscriptions.py', 'routing_policy.py', 'operations.py', 'claude_warnings.py',
                   'account_access.py', 'account_add.py', 'account_mutations.py', 'api_keys.py', 'signin.py', 'credential_replace.py', 'request_deadline.py',
-                  'availability.py', 'reset_credits.py', 'fast_mode.py', 'codex_catalog.py', 'usage_time.py', 'provider_status.py')
+                  'availability.py', 'reset_credits.py', 'fast_mode.py', 'codex_catalog.py', 'usage_time.py', 'provider_status.py',
+                  'quota_notice.py')
 ANTIGRAVITY_NOTE = ('Enable/start personal-codex-router-antigravity-usage.timer and its manual refresh socket (systemd --user): '
                     "Google's official CLI from T3 Code reads Antigravity limits; the gateway is not involved.")
 T3_USAGE_BACKUPS = Path('/var/lib/personal-codex-router-backups/t3-usage-deployments')
@@ -68,7 +69,7 @@ ACCOUNT_ACCESS_FILES = ('series.py', 't3_usage.py', 'providers.py', 'usage_adapt
                         'availability.py', 'operations.py', 'claude_warnings.py', 'routing_policy.py', 'static/index.html', 'static/app.js',
                         'static/billing.js', 'static/style.css', 'static/boards.js', 'static/boards.css',
                         'static/charts.js', 'static/widgets.js', 'static/charts.css', 'provider_status.py',
-                        'fast_mode.py', 'codex_catalog.py')
+                        'fast_mode.py', 'codex_catalog.py', 'quota_notice.py')
 FAST_MODE_FAILURE = 4
 # New Codex models: overlay catalogs the gateway reads via models.catalog / models.codex-catalog.
 MODEL_CATALOG = Path('/var/lib/codex-router-model-catalog')
