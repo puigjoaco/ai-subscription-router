@@ -144,8 +144,8 @@ class LauncherTests(unittest.TestCase):
         with patch.object(launcher, 'control_window', side_effect=RuntimeError('timeout')), patch.object(
                 launcher.Path, 'exists', return_value=False):
             result, alive = launcher.toggle_window('/chrome', Path('/profile'), 'http://127.0.0.1:8320', 1234)
+            self.assertFalse(alive())  # Inside the patch: PID 1234 can be a real process on this host.
         self.assertIsNone(result)
-        self.assertFalse(alive())
         with patch.object(launcher, 'control_window', side_effect=RuntimeError('timeout')), patch.object(
                 launcher.Path, 'exists', return_value=True):
             with self.assertRaises(RuntimeError):
