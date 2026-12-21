@@ -209,6 +209,19 @@ input modalities. In `codex_client_models.json` it is the account's own entry.
 Upstream entries always win. `status.json`'s `catalog_overlay` lists the slugs
 added.
 
+Claude models get the same treatment. On each run the watcher reads
+Anthropic's model list (`GET https://api.anthropic.com/v1/models`) through the
+first enabled Claude account that answers. It keeps the last good list when
+none does. An active model whose `claude-<line>-<version>` ID upstream lacks,
+for example `claude-opus-5-6` while upstream stops at `claude-opus-5-5`, is
+added to the `claude` section as a copy of the newest upstream entry of the
+same line. The copy takes Anthropic's name, release date, input and output
+limits, effort levels, thinking modes, image input and web search. A
+model with no upstream sibling line is not added. Requests keep the model ID
+unchanged; nothing is aliased. Once upstream publishes the model, its entry
+replaces the copy. `tests/gateway_claude_overlay_isolated.py` checks
+registration and routing against a mock on an exact gateway binary.
+
 The **Models** panel reads the watcher's `dashboard-access.json` in the
 catalog directory. It contains per-account model IDs, plan type and Persistent
 support, keyed by an opaque account identity. The dashboard checks the plan

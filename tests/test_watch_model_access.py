@@ -138,6 +138,78 @@ class OverlayTests(unittest.TestCase):
                                  [{'slug': slug, 'priority': 9}])
                 self.assertEqual(added, [slug] if channels or client_added else [])
 
+    def test_anthropic_listed_claude_models_the_upstream_lacks_are_added(self):
+        def caps(disabled=False, between=False):
+            return {'effort': {'supported': True, 'low': {'supported': True}, 'max': {'supported': True},
+                               'medium': {'supported': False}},
+                    'thinking': {'supported': True, 'types': {'adaptive': {'supported': True},
+                                                              'disabled': {'supported': disabled},
+                                                              'between_tools': {'supported': between}}},
+                    'image_input': {'supported': True}, 'server_tools': {'web_search': {'supported': False}}}
+        claude = [dict(id='claude-opus-5', created=1, description='Old opus'),
+                  dict(id='claude-opus-5-5', created=2, description='Opus', native_capabilities={'web_search': True},
+                       thinking={'zero_allowed': False, 'dynamic_allowed': True, 'levels': ['high']}),
+                  dict(id='claude-sonnet-5-5', created=2, description='Sonnet',
+                       thinking={'zero_allowed': True, 'dynamic_allowed': True, 'disable_type': 'between_tools',
+                                 'levels': ['high']})]
+        models = upstream('gpt-6.2-astra') | {'claude': claude}
+        listed = [dict(id='claude-sonnet-5-6', display_name='Claude Sonnet 5.6', created_at='2026-12-21T00:00:00Z',
+                       max_input_tokens=500000, max_tokens=64000, capabilities=caps(), lifecycle='active'),
+                  dict(id='claude-opus-5-6', display_name='Claude Opus 5.6', created_at='2026-12-21T00:00:00Z',
+                       capabilities=caps(between=True)),
+                  dict(id='claude-opus-5-5', display_name='Renamed', capabilities=caps(disabled=True)),
+                  dict(id='claude-opus-4-9', lifecycle='deprecated'),
+                  dict(id='claude-ember-1', display_name='No sibling'),
+                  dict(id='claude-3-9-sonnet-20270101')]
+        snapshot = json.loads(json.dumps(models))
+        merged, _, added = watch.overlay_catalogs(models, {'models': [{'slug': 'x'}]}, {}, listed)
+        self.assertEqual(models, snapshot, 'inputs stay untouched')
+        self.assertEqual(added, ['claude-opus-5-6', 'claude-sonnet-5-6'])
+        ids = [entry['id'] for entry in merged['claude']]
+        self.assertEqual(ids, ['claude-opus-5', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6',
+                               'claude-sonnet-5-5'])
+        sonnet, opus = merged['claude'][3], merged['claude'][1]
+        self.assertEqual(sonnet, {'id': 'claude-sonnet-5-6', 'display_name': 'Claude Sonnet 5.6', 'created': 1797811200,
+                                  'description': 'Sonnet', 'context_length': 500000, 'max_completion_tokens': 64000,
+                                  'thinking': {'zero_allowed': False, 'dynamic_allowed': True, 'levels': ['low', 'max']},
+                                  'supportedInputModalities': ['text', 'image']})
+        self.assertEqual(opus['thinking'], {'zero_allowed': True, 'dynamic_allowed': True,
+                                            'disable_type': 'between_tools', 'levels': ['low', 'max']})
+        self.assertNotIn('native_capabilities', opus)
+        self.assertEqual(merged['claude'][2], claude[1], 'upstream entries always win')
+
+    def test_claude_list_comes_from_an_enabled_account_or_the_last_good_copy(self):
+        files = {'files': [dict(type='claude', auth_index='off', disabled=True), dict(type='codex', auth_index='c'),
+                           dict(type='claude', auth_index='a'), dict(type='claude', auth_index='b')]}
+        good = {'status_code': 200, 'body': json.dumps({'data': [{'id': 'claude-opus-5-6'}]})}
+        cases = [('first account answers', [files, good], [{'id': 'claude-opus-5-6'}], ['a']),
+                 ('falls through to the next account', [files, OSError(), good], [{'id': 'claude-opus-5-6'}],
+                  ['a', 'b']),
+                 ('keeps the last good list', [files, {'status_code': 401, 'body': {}}, {'status_code': 200,
+                                                                                         'body': {'data': []}}],
+                  [{'id': 'previous'}], ['a', 'b'])]
+        for name, responses, expected, asked in cases:
+            with self.subTest(name), patch.object(watch, 'management', side_effect=responses) as call:
+                self.assertEqual(watch.fetch_claude_models([{'id': 'previous'}]), expected)
+                calls = [c.args[1] for c in call.call_args_list[1:]]
+                self.assertEqual([c['auth_index'] for c in calls], asked)
+                self.assertEqual(calls[0]['url'], watch.CLAUDE_MODELS)
+                self.assertEqual(calls[0]['header']['Authorization'], 'Bearer $TOKEN$')
+
+    def test_saved_claude_list_keeps_new_models_when_no_account_answers(self):
+        saved = [dict(id='claude-opus-5-6', display_name='Claude Opus 5.6')]
+        models = upstream('gpt-6.2-astra') | {'claude': [dict(id='claude-opus-5-5', created=2)]}
+        fetched = {'models.json': models, 'codex_client_models.json': {'models': [{'slug': 'gpt-6.2-astra'}]}}
+        with tempfile.TemporaryDirectory() as directory, patch.object(watch, 'CATALOG', Path(directory)), \
+                patch.object(watch, 'fetch_upstream', side_effect=lambda name, etags: (fetched[name], {})), \
+                patch.object(watch, 'management', side_effect=OSError()), \
+                patch.object(watch, 'refresh_router_catalogs') as refresh:
+            overlay, refreshed = watch.refresh_overlay({}, {'claude_models': saved})
+            written = json.loads((Path(directory) / 'models.json').read_text())
+        self.assertEqual((overlay['claude_models'], overlay['catalog_overlay'], refreshed), (saved, ['claude-opus-5-6'], True))
+        self.assertEqual([entry['id'] for entry in written['claude']], ['claude-opus-5-6', 'claude-opus-5-5'])
+        refresh.assert_called_once()
+
     def test_gateway_rejection_or_wrong_source_is_a_failure(self):
         good = {'source': str(watch.CATALOG / 'models.json'), 'refreshed': True}
         codex = {'source': str(watch.CATALOG / 'codex_client_models.json'), 'refreshed': True}
@@ -240,6 +312,22 @@ class PortableUpdateTests(unittest.TestCase):
                 status = json.loads((state / 'status.json').read_text())
                 self.assertEqual((status['router_pending'], status['catalog_overlay'], status['reload_pending']),
                                  ([], ['gpt-6.3-astra'], client and unit))
+
+    def test_overlay_failure_keeps_the_saved_claude_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            watch.configure(SimpleNamespace(pw_name='friend', pw_uid=1001, pw_gid=1001, pw_dir=str(state / 'home')))
+            saved = [{'id': 'claude-opus-5-6'}]
+            (state / 'state.json').write_text(json.dumps({'claude_models': saved, 'catalog_overlay': ['claude-opus-5-6']}))
+            account = {'key': 'a', 'label': 'A', 'models': [account_entry('gpt-6.3-astra')]}
+            with patch.object(watch, 'STATE', state), patch.object(watch, 'CATALOG', state), \
+                    patch.object(watch, 'request_json', return_value={'version': '0.178.0'}), \
+                    patch.object(watch, 'fetch_accounts', return_value=[account]), \
+                    patch.object(watch, 'refresh_overlay', side_effect=ValueError('rejected')), \
+                    self.assertRaises(ValueError):
+                watch.update()
+            kept = json.loads((state / 'state.json').read_text())
+        self.assertEqual((kept['claude_models'], kept['catalog_overlay']), (saved, ['claude-opus-5-6']))
 
     def test_no_known_client_version_is_a_failure(self):
         with patch.object(watch, 'request_json', side_effect=OSError()), self.assertRaises(ValueError):

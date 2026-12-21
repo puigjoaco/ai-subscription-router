@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import copy
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -39,6 +40,8 @@ UPSTREAM = {
         'https://models.router-for.me/codex_client_models.json'),
 }
 CODEX_CHANNELS = ('codex-free', 'codex-team', 'codex-plus', 'codex-pro')
+# Anthropic's model list, read through a connected Claude account.
+CLAUDE_MODELS = 'https://api.anthropic.com/v1/models?limit=1000'
 # Same plan-to-channel choice the gateway makes per account (unknown plans use codex-pro).
 PLAN_CHANNELS = {'free': 'codex-free', 'team': 'codex-team', 'business': 'codex-team', 'go': 'codex-team',
                  'plus': 'codex-plus', 'pro': 'codex-pro', 'prolite': 'codex-pro', 'promax': 'codex-pro'}
@@ -473,8 +476,117 @@ def synthesized_entry(template, slug, meta):
     return entry
 
 
-def overlay_catalogs(models, client, account_models):
-    """Add account-visible Codex slugs each upstream catalog lacks; upstream entries always win."""
+def fetch_claude_models(previous):
+    """Anthropic's model list through an enabled Claude account; the last good list on failure."""
+    try:
+        files = [file for file in management('/auth-files').get('files') or [] if isinstance(file, dict)]
+    except Exception:
+        files = []
+    for file in files:
+        if file.get('type') != 'claude' or file.get('disabled'):
+            continue
+        try:
+            response = management('/api-call', {
+                'auth_index': file['auth_index'], 'method': 'GET', 'url': CLAUDE_MODELS,
+                'header': {'Authorization': 'Bearer $TOKEN$', 'Accept': 'application/json', 'Connection': 'close',
+                           'anthropic-version': '2023-06-01', 'anthropic-beta': 'oauth-2025-04-20'}})
+            body = response.get('body') or {}
+            if isinstance(body, str):
+                body = json.loads(body)
+            listed = body.get('data')
+            if (response.get('status_code') == 200 and isinstance(listed, list) and listed
+                    and all(isinstance(model, dict) and isinstance(model.get('id'), str) for model in listed)):
+                return listed
+        except Exception:
+            continue
+    return previous or []
+
+
+def supported(capabilities, *path):
+    node = capabilities
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+    return isinstance(node, dict) and node.get('supported') is True
+
+
+def claude_line(model_id):
+    """claude-opus-5-6 -> 'opus'; None for older names such as claude-3-7-sonnet-20250219."""
+    match = re.fullmatch(r'claude-([a-z]+)(?:-\d+)+', model_id)
+    return match.group(1) if match else None
+
+
+def claude_entry(template, model):
+    """The newest same-line sibling's entry with Anthropic's own name, limits and thinking modes."""
+    entry = copy.deepcopy(template)
+    entry.update(id=model['id'], display_name=model.get('display_name') or model['id'])
+    try:
+        entry['created'] = int(datetime.fromisoformat(model['created_at'].replace('Z', '+00:00')).timestamp())
+    except (KeyError, AttributeError, TypeError, ValueError):
+        pass
+    for key, field in (('context_length', 'max_input_tokens'), ('max_completion_tokens', 'max_tokens')):
+        value = model.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            entry[key] = value
+    capabilities = model.get('capabilities')
+    if not isinstance(capabilities, dict):
+        return entry
+    thinking = dict(entry.get('thinking') or {})
+    effort = capabilities.get('effort')
+    levels = [level for level in effort if level != 'supported' and supported(effort, level)] \
+        if isinstance(effort, dict) else []
+    if levels:
+        thinking['levels'] = levels
+    if isinstance((capabilities.get('thinking') or {}).get('types'), dict):
+        disabled = supported(capabilities, 'thinking', 'types', 'disabled')
+        between = supported(capabilities, 'thinking', 'types', 'between_tools') and not disabled
+        thinking.update(zero_allowed=disabled or between,
+                        dynamic_allowed=supported(capabilities, 'thinking', 'types', 'adaptive'))
+        if between:
+            thinking['disable_type'] = 'between_tools'
+        else:
+            thinking.pop('disable_type', None)
+    if thinking:
+        entry['thinking'] = thinking
+    if 'image_input' in capabilities:
+        entry['supportedInputModalities'] = ['text', 'image'] if supported(capabilities, 'image_input') else ['text']
+    if 'server_tools' in capabilities:
+        native = dict(entry.get('native_capabilities') or {})
+        native.pop('web_search', None)
+        if supported(capabilities, 'server_tools', 'web_search'):
+            native['web_search'] = True
+        entry.pop('native_capabilities', None)
+        if native:
+            entry['native_capabilities'] = native
+    return entry
+
+
+def overlay_claude(models, listed):
+    """Add active Anthropic-listed Claude models the upstream catalog lacks; upstream entries always win."""
+    entries = models.get('claude')
+    if not isinstance(entries, list) or not entries:
+        return []
+    # Templates come from upstream entries only, never from a copy added in this loop.
+    upstream_entries = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get('id'), str)]
+    known = {entry['id'] for entry in upstream_entries}
+    added = []
+    for model in listed:
+        line = claude_line(model['id'])
+        if not line or model['id'] in known or model.get('lifecycle', 'active') != 'active':
+            continue
+        siblings = [entry for entry in upstream_entries if claude_line(entry['id']) == line
+                    and isinstance(entry.get('created'), (int, float))]
+        if not siblings:
+            continue
+        template = max(siblings, key=lambda entry: entry['created'])
+        entries.insert(entries.index(template), claude_entry(template, model))
+        known.add(model['id'])
+        added.append(model['id'])
+    return added
+
+
+def overlay_catalogs(models, client, account_models, claude_models=()):
+    """Add account-visible Codex slugs and Anthropic-listed Claude models each upstream catalog lacks;
+    upstream entries always win."""
     models, client = copy.deepcopy(models), copy.deepcopy(client)
     upstream_ids = {entry.get('id') for channel in CODEX_CHANNELS for entry in models.get(channel) or []}
     client_slugs = {entry.get('slug') for entry in client['models']}
@@ -492,6 +604,7 @@ def overlay_catalogs(models, client, account_models):
         if slug not in client_slugs:
             client['models'].append(copy.deepcopy(meta))
             added.add(slug)
+    added.update(overlay_claude(models, claude_models))
     return models, client, sorted(added)
 
 
@@ -553,7 +666,8 @@ def refresh_overlay(available, previous):
     etags = previous.get('upstream_etags') or {}
     models, models_etag = fetch_upstream('models.json', etags)
     client, client_etag = fetch_upstream('codex_client_models.json', etags)
-    models, client, added = overlay_catalogs(models, client, available)
+    claude = fetch_claude_models(previous.get('claude_models'))
+    models, client, added = overlay_catalogs(models, client, available, claude)
     digest = hashlib.sha256()
     for name, data in (('models.json', models), ('codex_client_models.json', client)):
         atomic_json(CATALOG / name, data)
@@ -562,7 +676,7 @@ def refresh_overlay(available, previous):
     if refreshed:
         refresh_router_catalogs()
     return {'upstream_etags': {**models_etag, **client_etag}, 'overlay_hash': digest.hexdigest(),
-            'catalog_overlay': added}, refreshed
+            'catalog_overlay': added, 'claude_models': claude}, refreshed
 
 
 def gateway_client():
@@ -601,7 +715,7 @@ def update():
         overlay_error = None
     except Exception as error:
         overlay, refreshed = {key: previous.get(key) for key in
-                              ['upstream_etags', 'overlay_hash', 'catalog_overlay']}, False
+                              ['upstream_etags', 'overlay_hash', 'catalog_overlay', 'claude_models']}, False
         overlay_error = error
     # Without the desktop's gateway client (a plain install), the overlay is the whole job.
     missing = set()
