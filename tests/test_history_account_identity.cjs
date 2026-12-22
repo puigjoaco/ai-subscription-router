@@ -24,7 +24,13 @@ const {install,context:widgetContext,historyKeys}=require('./helpers/board-widge
 install(c);const keys=historyKeys(c);assert(keys.some(k=>k.name===b.email&&k.series.total===7));assert(keys.some(k=>k.name==='Removed account'&&k.series.total===3));
 (async()=>{
  const host={classList:{add(){},remove(){}},innerHTML:''};await c.window.boardTest.defs.get('usage-accounts').render(host,widgetContext(c,'usage-accounts'));
- assert.match(host.innerHTML,/data-series="claude:b.json"[^]*b@example.test/);assert.doesNotMatch(host.innerHTML,/a@example.test/);
+ assert.match(host.innerHTML,/data-series="claude:b.json"[^]*b@example.test/);assert.match(host.innerHTML,/data-series="claude:b.json"[^]*?data-label="Requests">7</);
+ // An account unused in the range still has its row, with zeros, after its gateway's used ones; a signed-out placeholder has none.
+ assert.match(host.innerHTML,/data-series="claude:a.json"[^]*?a@example.test[^]*?data-label="Requests">0</);
+ const x={key:'x.json',provider:'codex',id:'x1',auth_index:'x1',email:'x@example.test'};
+ c.fixture.providers.push({id:'codex',name:'Codex',accounts:[x]},{id:'antigravity',name:'Antigravity',accounts:[{key:'antigravity',provider:'antigravity',auth_index:'antigravity',error:'not_signed_in'}]});
+ await c.window.boardTest.defs.get('usage-accounts').render(host,widgetContext(c,'usage-accounts'));const order=['claude:b.json','claude:a.json','codex:x.json'].map(k=>host.innerHTML.indexOf(`data-series="${k}"`));
+ assert.ok(order[0]>=0&&order[0]<order[1]&&order[1]<order[2],String(order));assert.doesNotMatch(host.innerHTML,/data-series="antigravity:/);
  const html=c.requestTable([{...row,provider:'claude',timestamp:new Date().toISOString()}],false);assert.match(html,/data-series="claude:b.json"[^]*b@example.test/);
  console.log('Widget account identity: filename-first, missing IDs, removed series and table attribution passed');
 })().catch(e=>{console.error(e);process.exitCode=1});
