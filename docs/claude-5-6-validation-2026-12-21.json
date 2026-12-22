@@ -85,6 +85,45 @@
         }
       }
     },
+    "8.1.31": {
+      "gateway_version": "8.1.31",
+      "checks": 21,
+      "passed": true,
+      "failed": [],
+      "forwarded": {
+        "claude-sonnet-5-6 with thinking reaches mock": {
+          "sent": {
+            "thinking": {
+              "type": "disabled"
+            }
+          },
+          "forwarded": {
+            "thinking": {
+              "type": "adaptive",
+              "display": "omitted"
+            }
+          }
+        },
+        "claude-opus-5-6 with output_config, thinking reaches mock": {
+          "sent": {
+            "thinking": {
+              "type": "adaptive"
+            },
+            "output_config": {
+              "effort": "xhigh"
+            }
+          },
+          "forwarded": {
+            "thinking": {
+              "type": "adaptive"
+            },
+            "output_config": {
+              "effort": "xhigh"
+            }
+          }
+        }
+      }
+    },
     "8.1.32": {
       "gateway_version": "8.1.32",
       "checks": 21,
@@ -127,7 +166,7 @@
   },
   "live": {
     "torre": {
-      "gateway_version": "8.1.29",
+      "gateway_version": "8.1.31",
       "pid_before": "2098",
       "pid_after": "2098",
       "routes_before": 41,
