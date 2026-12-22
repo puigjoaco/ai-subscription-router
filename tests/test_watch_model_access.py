@@ -329,6 +329,13 @@ class PortableUpdateTests(unittest.TestCase):
             kept = json.loads((state / 'state.json').read_text())
         self.assertEqual((kept['claude_models'], kept['catalog_overlay']), (saved, ['claude-opus-5-6']))
 
+    def test_failure_line_names_the_watcher_check_but_not_other_error_text(self):
+        line = watch.failure_line(watch.WatchError('Gateway did not accept the catalog overlay'))
+        self.assertEqual(line, 'Model access refresh failed (WatchError: Gateway did not accept the catalog overlay); '
+                               'preserving working state')
+        self.assertEqual(watch.failure_line(ValueError("invalid literal for int(): 'response data'")),
+                         'Model access refresh failed (ValueError); preserving working state')
+
     def test_no_known_client_version_is_a_failure(self):
         with patch.object(watch, 'request_json', side_effect=OSError()), self.assertRaises(ValueError):
             watch.access_client_version(None, {})

@@ -47,6 +47,10 @@ PLAN_CHANNELS = {'free': 'codex-free', 'team': 'codex-team', 'business': 'codex-
                  'plus': 'codex-plus', 'pro': 'codex-pro', 'prolite': 'codex-pro', 'promax': 'codex-pro'}
 
 
+class WatchError(ValueError):
+    """A failed watcher check. Its message is a fixed string with no account data, so the journal shows it."""
+
+
 GATEWAY_ENV_NAME = 'PERSONAL_CODEX_GATEWAY_API_KEY'
 
 
@@ -77,18 +81,18 @@ def gateway_file_value():
                 or info.st_uid != GATEWAY_ENV_OWNER
                 or stat.S_IMODE(parent.st_mode) != 0o700
                 or parent.st_uid != GATEWAY_ENV_OWNER):
-            raise ValueError('Unsafe gateway environment file permissions')
+            raise WatchError('Unsafe gateway environment file permissions')
         raw = stream.read(65537)
     prefix = (GATEWAY_ENV_NAME + '=').encode('ascii')
     if len(raw) > 65536 or not raw.startswith(prefix) or not raw.endswith(b'\n'):
-        raise ValueError('Invalid gateway environment file')
+        raise WatchError('Invalid gateway environment file')
     value = raw[len(prefix):-1]
     if not value or any(byte <= 32 or byte == 127 for byte in value):
-        raise ValueError('Invalid gateway environment file')
+        raise WatchError('Invalid gateway environment file')
     try:
         return value.decode('utf-8')
     except UnicodeError:
-        raise ValueError('Invalid gateway environment file') from None
+        raise WatchError('Invalid gateway environment file') from None
 
 
 def gateway_variable(name, environ):
@@ -166,7 +170,7 @@ def request_json(url, headers, body=None, timeout=30):
     with urlopen(request, timeout=timeout) as response:
         raw = response.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
-        raise ValueError('Response is too large')
+        raise WatchError('Response is too large')
     return json.loads(raw)
 
 
@@ -229,7 +233,7 @@ def fetch_accounts(cache, version):
     files = [file for file in management('/auth-files').get('files', [])
              if file.get('type') == 'codex']
     if not any(not f.get('disabled') for f in files):
-        raise ValueError('No enabled Codex accounts')
+        raise WatchError('No enabled Codex accounts')
     accounts = []
     for file in files:
         key = hashlib.sha256(str(file['auth_index']).encode()).hexdigest()[:16]
@@ -281,9 +285,9 @@ def fetch_accounts(cache, version):
                 if (not isinstance(models, list) or not models
                         or any(not isinstance(model, dict) or not isinstance(model.get('slug'), str)
                                for model in models)):
-                    raise ValueError('Invalid account catalog')
+                    raise WatchError('Invalid account catalog')
             else:
-                raise ValueError('Account access check failed')
+                raise WatchError('Account access check failed')
             response_headers = response.get('header', {})
             etag = next((value for key, value in response_headers.items()
                          if key.lower() == 'etag'), previous.get('etag') if status == 304 else None)
@@ -360,7 +364,7 @@ async def daemon_snapshot():
                 response = json.loads(await asyncio.wait_for(connection.recv(), 10))
                 if response.get('id') == ident:
                     if 'error' in response:
-                        raise ValueError('Codex daemon query failed')
+                        raise WatchError('Codex daemon query failed')
                     return response['result']
 
         await rpc('initialize', {'clientInfo': {'name': 'model_access_watcher', 'version': '1.0'},
@@ -439,7 +443,7 @@ def access_client_version(installed, cache):
         cache = {'version': latest if stable else cache.get('version'), 'checked_at': time.time()}
     known = [version for version in (installed, cache.get('version')) if version]
     if not known:
-        raise ValueError('No Codex client version known yet')
+        raise WatchError('No Codex client version known yet')
     return max(known, key=version_key), cache
 
 
@@ -644,7 +648,7 @@ def fetch_upstream(name, etags):
     if cached.exists():
         print(f'Upstream {name} unavailable; using the last good copy')
         return json.loads(cached.read_text()), {}
-    raise ValueError('Upstream model catalog unavailable')
+    raise WatchError('Upstream model catalog unavailable')
 
 
 def refresh_router_catalogs():
@@ -658,7 +662,7 @@ def refresh_router_catalogs():
                        ('codex-catalog', CATALOG / 'codex_client_models.json')):
         status = (result.get('catalogs') or {}).get(name) or {}
         if status.get('source') != str(path) or status.get('error') or not status.get('refreshed'):
-            raise ValueError(f'Gateway did not accept the {name} overlay')
+            raise WatchError(f'Gateway did not accept the {name} overlay')
 
 
 def refresh_overlay(available, previous):
@@ -701,7 +705,7 @@ def update():
     accounts = [a for a in accounts if not a.get('pause_only')]
     available = visible_models(accounts)
     if not available:
-        raise ValueError('No confirmed account models; preserving the catalog')
+        raise WatchError('No confirmed account models; preserving the catalog')
     public_accounts = [{key: account.get(key) for key in
                         ['prefix', 'label', 'models', 'checked_at', 'status']} for account in accounts]
     atomic_json(STATE / 'access.json', {'checked_at': time.time(), 'accounts': public_accounts})
@@ -734,7 +738,7 @@ def update():
         result = as_user(['/usr/bin/systemctl', '--user', 'start',
                           'codex-router-model-catalog.service'], timeout=70)
         if result.returncode:
-            raise ValueError('User catalog validation or synchronization failed')
+            raise WatchError('User catalog validation or synchronization failed')
         content = USER_CATALOG.read_bytes()
         catalog_hash = hashlib.sha256(content).hexdigest()
         desired = {model['slug'] for model in json.loads(content)['models']
@@ -747,10 +751,10 @@ def update():
             result = as_user(['/usr/bin/systemctl', '--user', 'reload',
                               'codex-shared-server-start.service'], timeout=90)
             if result.returncode:
-                raise ValueError('Codex background service reload failed')
+                raise WatchError('Codex background service reload failed')
             snapshot = asyncio.run(daemon_snapshot())
             if snapshot['models'] != desired:
-                raise ValueError('Reloaded Codex catalog verification failed')
+                raise WatchError('Reloaded Codex catalog verification failed')
             loaded_hash = catalog_hash
     ready_names = []
     ready_slugs = []
@@ -815,9 +819,15 @@ def main():
             raise
 
 
+def failure_line(error):
+    """The journal line for a failed run. Other errors show only their type: their text may quote response data."""
+    reason = f': {error}' if isinstance(error, WatchError) else ''
+    return f'Model access refresh failed ({type(error).__name__}{reason}); preserving working state'
+
+
 if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        print(f'Model access refresh failed ({type(error).__name__}); preserving working state')
+        print(failure_line(error))
         raise SystemExit(1)
