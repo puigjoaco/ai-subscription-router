@@ -616,6 +616,12 @@ def valid_upstream(name, data):
     if not isinstance(data, dict):
         return False
     if name == 'models.json':
+        # The gateway refuses the whole catalog when any channel lists a model twice.
+        for entries in data.values():
+            ids = [entry['id'].strip() for entry in (entries if isinstance(entries, list) else ())
+                   if isinstance(entry, dict) and isinstance(entry.get('id'), str)]
+            if len(ids) != len(set(ids)):
+                return False
         lists = [data.get(channel) for channel in CODEX_CHANNELS if channel in data]
         return (any(lists) and all(isinstance(entries, list) and all(isinstance(entry, dict) for entry in entries)
                                    for entries in lists))
@@ -646,7 +652,7 @@ def fetch_upstream(name, etags):
             atomic_json(cached, data)
             return data, {url: etag} if etag else {}
     if cached.exists():
-        print(f'Upstream {name} unavailable; using the last good copy')
+        print(f'Upstream {name} unavailable or invalid; using the last good copy')
         return json.loads(cached.read_text()), {}
     raise WatchError('Upstream model catalog unavailable')
 
@@ -658,11 +664,18 @@ def refresh_router_catalogs():
     except HTTPError as error:
         # 502 still carries per-catalog statuses; an unrelated devin-catalog failure is not ours.
         result = json.loads(error.read(MAX_BYTES))
+    failed, refused = [], []
     for name, path in (('catalog', CATALOG / 'models.json'),
                        ('codex-catalog', CATALOG / 'codex_client_models.json')):
         status = (result.get('catalogs') or {}).get(name) or {}
         if status.get('source') != str(path) or status.get('error') or not status.get('refreshed'):
-            raise WatchError(f'Gateway did not accept the {name} overlay')
+            failed.append(name)
+            if (status.get('source') or str(path)) == str(path):  # An error may answer without any catalog.
+                refused.append(path.name)
+    if failed:
+        error = WatchError(f'Gateway did not accept the {failed[0]} overlay')
+        error.refused = refused  # It applies each catalog on its own, and one it reads elsewhere was not judged.
+        raise error
 
 
 def refresh_overlay(available, previous):
@@ -673,12 +686,21 @@ def refresh_overlay(available, previous):
     claude = fetch_claude_models(previous.get('claude_models'))
     models, client, added = overlay_catalogs(models, client, available, claude)
     digest = hashlib.sha256()
-    for name, data in (('models.json', models), ('codex_client_models.json', client)):
-        atomic_json(CATALOG / name, data)
-        digest.update((CATALOG / name).read_bytes())
-    refreshed = previous.get('overlay_hash') != digest.hexdigest()
-    if refreshed:
-        refresh_router_catalogs()
+    wanted = {'models.json': models, 'codex_client_models.json': client}
+    accepted = {name: (CATALOG / name).read_text() for name in wanted if (CATALOG / name).exists()}
+    try:
+        for name, data in wanted.items():
+            atomic_json(CATALOG / name, data)
+            digest.update((CATALOG / name).read_bytes())
+        refreshed = previous.get('overlay_hash') != digest.hexdigest()
+        if refreshed:
+            refresh_router_catalogs()
+    except Exception as error:
+        # The gateway keeps the last catalog it accepted in memory; a restart must find that one on disk.
+        for name in getattr(error, 'refused', accepted):
+            if name in accepted:
+                atomic_json(CATALOG / name, json.loads(accepted[name]))
+        raise
     return {'upstream_etags': {**models_etag, **client_etag}, 'overlay_hash': digest.hexdigest(),
             'catalog_overlay': added, 'claude_models': claude}, refreshed
 
@@ -718,8 +740,8 @@ def update():
         overlay, refreshed = refresh_overlay(available, previous)
         overlay_error = None
     except Exception as error:
-        overlay, refreshed = {key: previous.get(key) for key in
-                              ['upstream_etags', 'overlay_hash', 'catalog_overlay', 'claude_models']}, False
+        # Without the ETag and the hash, the next run downloads upstream and asks the gateway again.
+        overlay, refreshed = {key: previous.get(key) for key in ['catalog_overlay', 'claude_models']}, False
         overlay_error = error
     # Without the desktop's gateway client (a plain install), the overlay is the whole job.
     missing = set()

@@ -210,6 +210,63 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual([entry['id'] for entry in written['claude']], ['claude-opus-5-6', 'claude-opus-5-5'])
         refresh.assert_called_once()
 
+    def test_a_catalog_with_a_repeated_model_is_not_taken_from_upstream(self):
+        models = upstream('gpt-6.2-astra')
+        self.assertTrue(watch.valid_upstream('models.json', models | {'notes': ['a', 'a'], 'updated': 'today'}))
+        for channel in ('claude', 'codex-pro', 'vertex'):
+            repeated = models | {channel: [upstream_entry('same'), upstream_entry('other'), upstream_entry(' same ')]}
+            self.assertFalse(watch.valid_upstream('models.json', repeated), channel)
+        broken = json.dumps(models | {'claude': [upstream_entry('same')] * 2}).encode()
+        with tempfile.TemporaryDirectory() as directory, patch.object(watch, 'STATE', Path(directory)), \
+                patch.object(watch, 'urlopen') as opened, redirect_stdout(io.StringIO()):
+            (Path(directory) / 'upstream-models.json').write_text(json.dumps(models))
+            opened.return_value.__enter__.return_value = Mock(read=Mock(return_value=broken), headers={})
+            self.assertEqual(watch.fetch_upstream('models.json', {}), (models, {}))
+            self.assertEqual(opened.call_count, len(watch.UPSTREAM['models.json']))
+
+    def test_a_refused_catalog_leaves_the_accepted_one_on_disk(self):
+        names = ('models.json', 'codex_client_models.json')
+        fetched = {names[0]: upstream('gpt-6.2-astra'), names[1]: {'models': [{'slug': 'gpt-6.2-astra'}]}}
+        with tempfile.TemporaryDirectory() as directory, patch.object(watch, 'CATALOG', Path(directory)), \
+                patch.object(watch, 'fetch_upstream', side_effect=lambda name, etags: (fetched[name], {})), \
+                patch.object(watch, 'fetch_claude_models', return_value=[]), patch.object(watch, 'management') as management:
+            paths = [Path(directory) / name for name in names]
+            read = lambda: ['gpt-6.3-astra' if '6.3' in path.read_text() else 'gpt-6.2-astra' for path in paths]
+            good = [{'source': str(path), 'refreshed': True} for path in paths]
+            bad = [{'source': str(path), 'refreshed': False, 'error': 'no valid model catalog source'} for path in paths]
+            answer = lambda catalog, codex: {'catalogs': {'catalog': catalog, 'codex-catalog': codex}}
+            management.return_value = answer(*good)
+            accepted = watch.refresh_overlay({}, {})[0]
+            earlier = [path.read_text() for path in paths]
+            fetched.update({names[0]: upstream('gpt-6.3-astra'), names[1]: {'models': [{'slug': 'gpt-6.3-astra'}]}})
+            elsewhere = {'source': watch.UPSTREAM[names[0]][0], 'refreshed': True}
+            for name, reply, kept in (
+                    ('both refused', answer(*bad), ['gpt-6.2-astra', 'gpt-6.2-astra']),
+                    ('only the client catalog refused', answer(good[0], bad[1]), ['gpt-6.3-astra', 'gpt-6.2-astra']),
+                    ('the gateway reads another source', answer(elsewhere, elsewhere), ['gpt-6.3-astra', 'gpt-6.3-astra']),
+                    ('an error without catalogs', {'error': 'busy'}, ['gpt-6.2-astra', 'gpt-6.2-astra']),
+                    ('no answer', OSError(), ['gpt-6.2-astra', 'gpt-6.2-astra'])):
+                for path, content in zip(paths, earlier):
+                    path.write_text(content)
+                management.side_effect, management.return_value = (reply, None) if isinstance(reply, OSError) else (None, reply)
+                with self.subTest(name), self.assertRaises((watch.WatchError, OSError)):
+                    watch.refresh_overlay({}, accepted)
+                self.assertEqual(read(), kept, name)
+            write, writes = watch.atomic_json, []
+
+            def full_disk(path, data):
+                writes.append(path.name)
+                if len(writes) == 2:
+                    raise OSError()
+                write(path, data)
+
+            with patch.object(watch, 'atomic_json', side_effect=full_disk), self.assertRaises(OSError):
+                watch.refresh_overlay({}, accepted)
+            self.assertEqual((read(), len(writes)), (['gpt-6.2-astra', 'gpt-6.2-astra'], 4))
+            management.side_effect, management.return_value = None, answer(*good)
+            self.assertTrue(watch.refresh_overlay({}, accepted)[1])  # The next run asks for the new one again.
+            self.assertEqual(read(), ['gpt-6.3-astra', 'gpt-6.3-astra'])
+
     def test_gateway_rejection_or_wrong_source_is_a_failure(self):
         good = {'source': str(watch.CATALOG / 'models.json'), 'refreshed': True}
         codex = {'source': str(watch.CATALOG / 'codex_client_models.json'), 'refreshed': True}
@@ -318,7 +375,8 @@ class PortableUpdateTests(unittest.TestCase):
             state = Path(directory)
             watch.configure(SimpleNamespace(pw_name='friend', pw_uid=1001, pw_gid=1001, pw_dir=str(state / 'home')))
             saved = [{'id': 'claude-opus-5-6'}]
-            (state / 'state.json').write_text(json.dumps({'claude_models': saved, 'catalog_overlay': ['claude-opus-5-6']}))
+            (state / 'state.json').write_text(json.dumps({'claude_models': saved, 'catalog_overlay': ['claude-opus-5-6'],
+                                                          'overlay_hash': 'old', 'upstream_etags': {'url': 'tag'}}))
             account = {'key': 'a', 'label': 'A', 'models': [account_entry('gpt-6.3-astra')]}
             with patch.object(watch, 'STATE', state), patch.object(watch, 'CATALOG', state), \
                     patch.object(watch, 'request_json', return_value={'version': '0.178.0'}), \
@@ -328,6 +386,7 @@ class PortableUpdateTests(unittest.TestCase):
                 watch.update()
             kept = json.loads((state / 'state.json').read_text())
         self.assertEqual((kept['claude_models'], kept['catalog_overlay']), (saved, ['claude-opus-5-6']))
+        self.assertFalse({'overlay_hash', 'upstream_etags'} & set(kept))  # Ask upstream and the gateway again.
 
     def test_failure_line_names_the_watcher_check_but_not_other_error_text(self):
         line = watch.failure_line(watch.WatchError('Gateway did not accept the catalog overlay'))

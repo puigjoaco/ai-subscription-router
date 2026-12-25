@@ -202,7 +202,8 @@ The desktop-only steps (router `/models` check through the shared client,
 user catalog sync, Codex daemon reload) run only when that client selects the
 gateway and their files exist; a plain install runs the overlay alone. They hold the upstream `models.json` and
 `codex_client_models.json` from router-for-me/models (ETag-cached, fallback URL,
-last good copy kept on failure), plus every account-visible slug upstream lacks.
+last good copy kept on failure or when a channel lists a model twice, which the
+gateway refuses), plus every account-visible slug upstream lacks.
 In `models.json` such a slug is a copy of its newest same-family sibling (else
 the channel's top model) in each Codex channel its `available_in_plans` maps to,
 with the account's name, description, context window, reasoning levels and
@@ -241,7 +242,8 @@ refresh report; 8.0.43 returns 404, 8.0.47, 8.0.79 and 8.1.12 accept the
 overlay). When either file changes, the watcher calls
 `POST /v8/management/routing/model-definitions/refresh` and fails unless both
 sources report the overlay path, refreshed, with no error. The gateway keeps its
-last valid catalog on a rejection; no restart is involved. A model the router
+last valid catalog on a rejection, and the watcher puts back the earlier copy of the
+refused file so a restart finds it too; no restart is involved. A model the router
 still lacks afterwards stays in `router_pending` and sends the
 "router support is still pending" notification.
 
