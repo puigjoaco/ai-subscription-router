@@ -189,6 +189,9 @@ select a single provider's account.
  "accounts":{"codex":["account.json"]},"inventory":["codex"],"boards":null}}
 ```
 
+JSON and text answers of 1 KiB or more are gzip-compressed when `Accept-Encoding`
+allows it. The decompressed body is the same one.
+
 A v1 file upgrades on read with revision 0 and `boards:null`, without modifying
 the file. The client creates default boards from the normalized legacy provider
 order. Missing/invalid files use the same empty migration state and log one

@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import subprocess
 import threading
 import time
 import uuid
@@ -107,12 +106,11 @@ def enforcement(status_path=STATUS, policy_path=POLICY):
                 or status.get('policy_path') != str(policy_path)
                 or type(status.get('pid')) is not int or status['pid'] <= 0):
             return 'unavailable'
-        result = subprocess.run(['systemctl', 'show', 'cliproxyapi', '--property=MainPID', '--value'],
-                                capture_output=True, text=True, timeout=3, check=True)
-        pid = int(result.stdout.strip())
-        if pid != status['pid']:
+        proc = Path('/proc') / str(status['pid'])
+        # Every snapshot asks this, so read the service from /proc instead of starting systemctl.
+        # A PID left by an earlier gateway is gone or belongs to something else.
+        if not (proc / 'cgroup').read_text().strip().endswith('/cliproxyapi.service'):
             return 'unavailable'
-        proc = Path('/proc') / str(pid)
         try:
             if 'cli-proxy-api' in (proc / 'exe').resolve(strict=True).name:
                 return 'active'
@@ -121,7 +119,7 @@ def enforcement(status_path=STATUS, policy_path=POLICY):
         return 'active' if b'cli-proxy-api' in (proc / 'cmdline').read_bytes() else 'unavailable'
     except FileNotFoundError:
         return 'unavailable'
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError):
         return 'unknown'
 
 

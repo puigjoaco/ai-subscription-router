@@ -3,6 +3,8 @@ from html.parser import HTMLParser
 import importlib.util
 import contextlib
 import copy
+import gzip
+import http.client
 import io
 import json
 from pathlib import Path
@@ -1277,6 +1279,54 @@ done.catch(error=>{process.stderr.write(String(error));process.exitCode=1;});
                      'user@localhost:9000', 'localhost:65536', 'localhost:invalid'):
             self.assertFalse(app.valid_host(host, 9000), host)
 
+    def test_gzip_carries_the_same_body_and_leaves_refusals_and_connections_apart(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        httpd = app.ThreadingHTTPServer(('127.0.0.1', 0), app.Handler)
+        self.addCleanup(httpd.server_close)
+        httpd.state = app.GatewayState(app.ResetManager(app.api, app.account_metadata, Path(directory.name) / 'resets.json'),
+                                      app.NoticeStore(Path(directory.name) / 'notices.json'))
+        self.addCleanup(httpd.state.signins.close)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+
+        def fetch(encoding, path='/api/overview', **headers):
+            connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=10)
+            headers = {'Host': 'router.localhost', 'X-Router-Request': '1', **headers}
+            connection.request('GET', path, headers=headers | ({'Accept-Encoding': encoding} if encoding else {}))
+            response = connection.getresponse()
+            body = response.read()
+            self.assertEqual(response.headers['Content-Length'], str(len(body)))
+            connection.close()
+            return response.status, response.headers, body
+
+        with patch.object(app, 'utcnow', return_value='2026-10-30T15:00:00+00:00'), \
+                patch.object(app, 'watch_accounts', return_value=[]), \
+                patch.object(app.provider_status, 'read_snapshot', return_value={}), \
+                patch.object(app, 'antigravity_group', return_value=None):
+            _, headers, plain = fetch('identity')
+            self.assertGreater(len(plain), app.GZIP_MIN_BYTES)
+            self.assertEqual((headers['Content-Encoding'], headers['Vary']), (None, 'Accept-Encoding'))
+            for encoding in ('gzip', 'gzip, deflate, br, zstd', 'br;q=1.0, GZIP;q=0.5'):
+                _, headers, body = fetch(encoding)
+                self.assertEqual([headers[name] for name in ('Content-Encoding', 'Vary', 'Cache-Control', 'X-Frame-Options')],
+                                 ['gzip', 'Accept-Encoding', 'no-store', 'DENY'])
+                self.assertEqual(gzip.decompress(body), plain)
+            for encoding in (None, 'br', 'gzip;q=0', 'deflate, gzip; q = 0.000'):
+                _, headers, body = fetch(encoding)
+                self.assertEqual((headers['Content-Encoding'], body), (None, plain))
+            for sent, expected in (({'X-Router-Read-Only': '1'}, (True, 'local')), ({}, (False, 'local')),
+                                   ({'X-Router-Transport': 'tailscale'}, (False, 'tailscale'))):
+                view = json.loads(gzip.decompress(fetch('gzip', **sent)[2]))
+                self.assertEqual((view['read_only'], view['access_transport']), expected)
+            script = fetch('gzip', '/app.js')
+            self.assertEqual(gzip.decompress(script[2]), (Path(app.__file__).parent / 'static/app.js').read_bytes())
+            for sent, refusal in (({'Host': 'evil.test'}, (421, b'{"error":"Unrecognized host"}')),
+                                  ({'Origin': 'https://evil.test'}, (403, b'{"error":"Same-origin request required"}')),
+                                  ({'X-Router-Request': '0'}, (403, b'{"error":"Same-origin request required"}'))):
+                status, headers, body = fetch('gzip', **sent)
+                self.assertEqual((status, headers['Content-Encoding'], body), (refusal[0], None, refusal[1]))
+
     def test_host_and_origin_protection(self):
         self.assertTrue(app.valid_host('router.localhost'))
         self.assertTrue(app.valid_host('127.0.0.1:18320'))
@@ -1395,7 +1445,7 @@ done.catch(error=>{process.stderr.write(String(error));process.exitCode=1;});
                     with patch.object(app.sqlite3, 'connect', side_effect=traced):
                         actual = app.usage_summary(start, db)
                     self.assertEqual(actual, expected)
-                    self.assertEqual(any('sum(requests)' in sql for sql in queries), use_rollup)
+                    self.assertEqual(any('UNION ALL' in sql for sql in queries), use_rollup)
             rows = app.usage_summary('2026-10-03T03:00:00Z', db)['models']
             self.assertEqual([r['model'] for r in rows], ['a', 'z', ''])
             hours = app.usage_summary('2026-10-03T03:00:00Z', db)['hours']
@@ -1523,6 +1573,61 @@ done.catch(error=>{process.stderr.write(String(error));process.exitCode=1;});
             else:
                 app.os.environ['TZ'] = previous_tz
             app.time.tzset()
+
+    def test_today_from_the_hourly_rollup_matches_the_raw_requests(self):
+        class Clock(app.dt.datetime):
+            day = None
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls(*cls.day, 12, tzinfo=tz)
+
+        collector = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/collect-usage.py'))
+        self.addCleanup(app.time.tzset)
+        self.enterContext(patch.dict(app.os.environ))
+        self.enterContext(patch.object(app.dt, 'datetime', Clock))
+        with tempfile.TemporaryDirectory() as directory:
+            db, raw_db, spool = (Path(directory) / name for name in ('usage.sqlite3', 'raw.sqlite3', 'rows.json'))
+            # Santiago's 25-hour and 23-hour days, then a usual day with both sides of midnight.
+            stamps = ['2026-04-05T02:59:58Z', '2026-04-05T03:10:00Z', '2026-04-05T04:15:00.25Z', '2026-04-06T03:59:59.5Z',
+                      '2026-09-06T03:59:00Z', '2026-09-06T04:00:00Z', '2026-09-07T02:59:59Z', '2026-10-30T02:59:59.9Z',
+                      '2026-10-30T03:00:00Z', '2026-10-30T13:10:00.123456789Z', '2026-10-30T13:50:00Z', '2026-10-31T03:00:00Z',
+                      '2026-10-30t13:55:00Z']  # SQLite cannot read the last one, so neither side counts it.
+            spool.write_text(json.dumps([
+                dict(timestamp=stamp, provider=provider, auth_index=account, model=model, failed=n % 3 == 0)
+                for n, stamp in enumerate(stamps)
+                for provider, account, model in (('codex', 'a', 'x'), ('codex', 'a', 'y'), ('claude', 'b', 'z'))]))
+            with contextlib.closing(collector['connect'](db)) as con:
+                collector['replay_spool'](con, spool)
+                with contextlib.closing(sqlite3.connect(raw_db)) as raw:
+                    con.backup(raw)
+                    raw.execute('DROP TABLE usage_hourly')
+                    raw.commit()
+            real_connect, queries = sqlite3.connect, []
+
+            def traced(*args, **kwargs):
+                con = real_connect(*args, **kwargs)
+                con.set_trace_callback(queries.append)
+                return con
+
+            for zone, day, hourly in (('America/Santiago', (2026, 4, 4), True), ('America/Santiago', (2026, 9, 6), True),
+                                      ('America/Santiago', (2026, 10, 30), True), ('Asia/Kolkata', (2026, 10, 30), False)):
+                with self.subTest(zone=zone, day=day):
+                    app.os.environ['TZ'], Clock.day = zone, day
+                    app.time.tzset()
+                    queries.clear()
+                    with patch.object(app.sqlite3, 'connect', side_effect=traced):
+                        actual = app.usage_summary('1970-01-01T00:00:00Z', db)['providers']
+                    expected = app.usage_summary('1970-01-01T00:00:00Z', raw_db)['providers']
+                    today = [sql for sql in queries if 'usage_hourly AS day' in sql]
+                    self.assertEqual(bool(today), hourly)
+                    with contextlib.closing(sqlite3.connect(db)) as con:
+                        for sql in today:  # The traced statement already has its values.
+                            plan = ' '.join(row[3] for row in con.execute('EXPLAIN QUERY PLAN ' + sql))
+                            self.assertRegex(plan, r'SEARCH usage USING INDEX usage_by_\w*request_time \([^)]*request_time>')
+                    for provider in ('codex', 'claude'):
+                        self.assertGreater(expected[provider]['today_accounts'][0]['requests'], 1)
+                        self.assertEqual(actual[provider]['today_accounts'], expected[provider]['today_accounts'])
 
     def test_usage_timestamp_keys_preserve_precision_and_reject_invalid_dates(self):
         for value in ['2026-10-03T00:49:40.216142847-03:00',

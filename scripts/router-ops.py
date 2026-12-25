@@ -169,7 +169,9 @@ def gvariant_string(value):
 
 def deliver():
     # One canonical outbox survives dashboard restarts and browser reloads.
-    req = Request('http://127.0.0.1:8320/api/overview', headers={'X-Router-Request': '1'})
+    # Only the notices matter here, so ask for this hour of usage instead of all of it.
+    hour = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:00:00Z')
+    req = Request('http://127.0.0.1:8320/api/overview?since=' + hour, headers={'X-Router-Request': '1'})
     try:
         with urlopen(req, timeout=5) as response:
             notices = json.load(response).get('notifications', {})

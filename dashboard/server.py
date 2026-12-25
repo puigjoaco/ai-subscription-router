@@ -5,6 +5,7 @@ import base64
 import concurrent.futures
 import copy
 import datetime as dt
+import gzip
 import importlib.util
 import json
 import logging
@@ -86,6 +87,8 @@ CLAUDE_USAGE = Path('/var/lib/personal-codex-router-watch/claude.json')
 CLAUDE_RESETS = CLAUDE_USAGE.with_name('claude-resets.json')
 CLAUDE_SOCKET = CLAUDE_USAGE.with_name('claude-redeem.sock')
 ALLOWED_HOSTS = {'router.localhost', 'localhost', '127.0.0.1'}
+GZIP_MIN_BYTES = 1024
+RETRY_MEMO = {}  # Per database, for usage_retry_recovery.
 
 
 def utcnow():
@@ -1668,7 +1671,17 @@ def usage_failure_counts():
     return dict.fromkeys(USAGE_FAILURE_LABELS, 0)
 
 
-def usage_retry_recovery(con, start, until=None):
+def remembered(memo, name, key, first, load):
+    """Reuse what was last read for the same key from the same start or an earlier one."""
+    saved = (memo or {}).get(name)
+    if saved is None or saved[0] != key or saved[1] > first:
+        saved = key, first, load()
+        if memo is not None:
+            memo[name] = saved
+    return saved[2]
+
+
+def usage_retry_recovery(con, start, until=None, memo=None):
     """Count unique HTTP outcomes independently of usage attempts."""
     result = dict(source='journal', available=False, evidence_since=None, evidence_through=None, last_scanned_at=None,
                   recovered_requests=None, recovered_upstream_429s=None, final_429_after_retry=None,
@@ -1693,9 +1706,12 @@ def usage_retry_recovery(con, start, until=None):
     fresh = (current - dt.timedelta(minutes=3)).isoformat() <= scanned <= now and through <= scanned
     live = (current - dt.timedelta(seconds=1)).isoformat() <= hi <= now
     partial = since > lo or through > scanned or (not fresh if live else scanned < hi)
+    # The journal collector only appends, about once a minute, so the same newest row
+    # means the same rows however many times the dashboard refreshes in between.
+    newest = con.execute('SELECT max(id) FROM usage_retry_events').fetchone()[0]
     # Start with the sparse 429 index, including terminal 429s without a
     # warning. A second closure anywhere in the invocation invalidates a join.
-    counts = con.execute('''WITH candidates AS (
+    counts = remembered(memo, 'counts', (newest, since, lo), '', lambda: con.execute('''WITH candidates AS (
         SELECT DISTINCT invocation_id, request_id FROM usage_retry_events WHERE status_code=429
     ), linked AS (
         SELECT r.status_code AS code, sum(e.event_kind='upstream_429' AND e.id<r.id
@@ -1710,7 +1726,7 @@ def usage_retry_recovery(con, start, until=None):
              coalesce(sum(attempts) FILTER (WHERE code=200),0),
              count(*) FILTER (WHERE code=429 AND attempts>0),
              count(*) FILTER (WHERE code=429 AND attempts=0), coalesce(sum(attempts),0)
-      FROM linked''', (since, lo, hi)).fetchone()
+      FROM linked''', (since, lo, hi)).fetchone())
     result.update(available=True, evidence_since=state[0], evidence_through=state[1], last_scanned_at=state[2],
                   partial=partial, recovered_requests=counts[0], recovered_upstream_429s=counts[1],
                   final_429_after_retry=counts[2], final_429_without_retry_evidence=counts[3], upstream_429s=counts[4])
@@ -1733,7 +1749,10 @@ def usage_retry_recovery(con, start, until=None):
         GROUP BY r.id ORDER BY stamp,r.id'''
     success = dict(claude=None, codex=None)
     failed, window, opened = {}, [], None
-    for stamp, code, evidence in con.execute(events, (min(session_start, recent), now, since)):
+    first = min(session_start, recent)
+    # The loop ignores rows from before each of its own starts, so an earlier read serves too.
+    for stamp, code, evidence in remembered(memo, 'events', (newest, since), first,
+                                            lambda: con.execute(events, (first, now, since)).fetchall()):
         tags = evidence.split(',')
         choices = [tag for tag in tags if not tag.startswith('dns:')]
         if stamp >= session_start and len(choices) == 1:
@@ -2110,7 +2129,7 @@ def usage_summary(start, db=DB, fast_modes=None, gateway=None):
                 kind = kind if kind in USAGE_FAILURE_LABELS else 'unknown'
                 provider_failures.setdefault(provider_name, usage_failure_counts())[kind] += count
                 result['failure_counts'][kind] += count
-            result['retry_recovery'] = usage_retry_recovery(con, start)
+            result['retry_recovery'] = usage_retry_recovery(con, start, memo=RETRY_MEMO.setdefault(str(db), {}))
             metadata_table = 'usage_hourly' if has_rollup else 'usage'
             collected_field = 'last_collected_at' if has_rollup else 'collected_at'
             result['last_collected_at'], = query('SELECT max(' + collected_field + ') FROM ' + metadata_table)[0]
@@ -2121,13 +2140,30 @@ def usage_summary(start, db=DB, fast_modes=None, gateway=None):
             today_start = midnight.astimezone().isoformat()
             today_end = (midnight + dt.timedelta(days=1)).astimezone().isoformat()
             today_accounts = {}
-            today_sql, today_args = window(today_start)
-            end_sql, end_args = window(today_end, before=True)
-            today_rows = query('SELECT ' + provider_sql + ''' AS provider, auth_index,
-                cast(strftime('%H', timestamp, 'localtime') AS INTEGER) AS hour,
-                count(*) AS requests, coalesce(sum(failed), 0) AS failures,
-                max(strftime('%Y-%m-%dT%H:%M:%fZ', timestamp)) AS last_request
-                FROM usage WHERE ''' + today_sql + ' AND ' + end_sql + ' GROUP BY 1, 2, 3', today_args + end_args)
+            day = [dt.datetime.fromisoformat(edge).astimezone(dt.timezone.utc) for edge in (today_start, today_end)]
+            # Reading every request of the day gets slower as it grows, and the rollup already counts each hour.
+            # Raw rows round up to the next hour in its last millisecond, so a request there needs the raw read.
+            # The + keeps SQLite off the account index, which would sort an account's whole history per hour.
+            if (has_rollup and indexed and not any(edge.minute or edge.second for edge in day) and not query(
+                    'SELECT 1 FROM usage WHERE request_time >= ? AND request_time < ?'
+                    " AND substr(request_time, 15, 9) = '59:59.999' LIMIT 1",
+                    [edge.strftime('%Y-%m-%dT%H:%M:%S') for edge in (day[0] - dt.timedelta(seconds=1), day[1])])):
+                today_rows = query('''SELECT provider, auth_index, cast(strftime('%H', hour, 'localtime') AS INTEGER) AS hour,
+                    sum(requests) AS requests, coalesce(sum(failed), 0) AS failures,
+                    (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', timestamp) FROM usage WHERE ''' + provider_sql + ''' = day.provider
+                        AND +auth_index IS day.auth_index AND request_time BETWEEN substr(day.hour, 1, 13) || ':00:00.000000000Z'
+                        AND substr(day.hour, 1, 13) || ':59:59.999999999Z' AND julianday(timestamp) IS NOT NULL
+                        ORDER BY request_time DESC LIMIT 1) AS last_request
+                    FROM usage_hourly AS day WHERE hour >= ? AND hour < ? GROUP BY provider, auth_index, day.hour''',
+                    [edge.strftime('%Y-%m-%dT%H:00:00Z') for edge in day])
+            else:
+                today_sql, today_args = window(today_start)
+                end_sql, end_args = window(today_end, before=True)
+                today_rows = query('SELECT ' + provider_sql + ''' AS provider, auth_index,
+                    cast(strftime('%H', timestamp, 'localtime') AS INTEGER) AS hour,
+                    count(*) AS requests, coalesce(sum(failed), 0) AS failures,
+                    max(strftime('%Y-%m-%dT%H:%M:%fZ', timestamp)) AS last_request
+                    FROM usage WHERE ''' + today_sql + ' AND ' + end_sql + ' GROUP BY 1, 2, 3', today_args + end_args)
             for row in today_rows:
                 account = today_accounts.setdefault(row['provider'], {}).setdefault(row['auth_index'],
                     dict(auth_index=row['auth_index'], requests=0, failures=0, hours=[0] * 24,
@@ -2243,6 +2279,15 @@ def valid_host(host, server_port=None):
         return False
 
 
+def accepts_gzip(value):
+    """True when an Accept-Encoding header names gzip without refusing it with q=0."""
+    for item in value.lower().split(','):
+        name, *parameters = (part.strip() for part in item.split(';'))
+        if name == 'gzip':
+            return not any(re.fullmatch(r'q\s*=\s*0(\.0*)?', parameter) for parameter in parameters)
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'PersonalRouter'
 
@@ -2272,8 +2317,16 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send(self, status, body, content_type='application/json'):
+        text = status == 200 and content_type.startswith(('application/json', 'text/'))
+        compress = text and len(body) >= GZIP_MIN_BYTES and accepts_gzip(self.headers.get('Accept-Encoding') or '')
+        if compress:
+            body = gzip.compress(body, 6)
         self.send_response(status)
         self.send_header('Content-Type', content_type)
+        if text:
+            self.send_header('Vary', 'Accept-Encoding')
+        if compress:
+            self.send_header('Content-Encoding', 'gzip')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store' if content_type.startswith('application/json') else 'no-cache')
         self.send_header('X-Content-Type-Options', 'nosniff')

@@ -353,28 +353,33 @@ print(json.dumps(report))
             state.snapshot()
             self.assertFalse(json.loads(self.manager.policy_path.read_text())['accounts']['index1']['allow_fast'])
 
-    def test_enforcement_requires_current_mainpid_gateway_process_and_valid_status(self):
+    def test_enforcement_requires_the_running_gateway_service_and_valid_status(self):
         status = {'plugin': 'fast-mode-policy', 'pid': 321, 'policy_path': str(self.manager.policy_path)}
         self.manager.status_path.write_text(json.dumps(status))
-        with patch.object(fast.subprocess, 'run', return_value=Mock(stdout='321\n')) as run, \
-                patch.object(Path, 'resolve', return_value=Path('/opt/cliproxyapi/cli-proxy-api')):
-            self.assertEqual(fast.enforcement(self.manager.status_path, self.manager.policy_path), 'active')
-            self.assertEqual(run.call_args.args[0], ['systemctl', 'show', 'cliproxyapi', '--property=MainPID', '--value'])
-            for changed in ({'disabled': True}, {'enabled': False}, {'pid': 320}, {'pid': True},
-                            {'plugin': 'other'}, {'policy_path': '/wrong'}):
-                self.manager.status_path.write_text(json.dumps({**status, **changed}))
-                self.assertEqual(fast.enforcement(self.manager.status_path, self.manager.policy_path), 'unavailable')
-            self.manager.status_path.write_text(json.dumps(status))
-            run.side_effect = subprocess.TimeoutExpired('systemctl', 3)
-            self.assertEqual(fast.enforcement(self.manager.status_path, self.manager.policy_path), 'unknown')
-        with patch.object(fast.subprocess, 'run', return_value=Mock(stdout='321')), \
-                patch.object(Path, 'resolve', side_effect=FileNotFoundError), \
-                patch.object(Path, 'read_bytes', return_value=b'/opt/cli-proxy-api\x00'):
-            self.assertEqual(fast.enforcement(self.manager.status_path, self.manager.policy_path), 'active')
-        with patch.object(fast.subprocess, 'run', return_value=Mock(stdout='321')), \
-                patch.object(Path, 'resolve', return_value=Path('/usr/bin/python3')), \
-                patch.object(Path, 'read_bytes', return_value=b'python3\x00'):
-            self.assertEqual(fast.enforcement(self.manager.status_path, self.manager.policy_path), 'unavailable')
+        real_text, unit = Path.read_text, '0::/system.slice/cliproxyapi.service\n'
+
+        def enforcement(cgroup=unit, exe=Path('/opt/cliproxyapi/cli-proxy-api'), cmdline=b''):
+            def read_text(path, *args, **kwargs):
+                if path != Path('/proc/321/cgroup'):
+                    return real_text(path, *args, **kwargs)
+                if isinstance(cgroup, Exception):
+                    raise cgroup
+                return cgroup
+            with patch.object(Path, 'read_text', read_text), patch.object(Path, 'read_bytes', return_value=cmdline), \
+                    patch.object(Path, 'resolve', **({'side_effect': exe} if isinstance(exe, Exception) else {'return_value': exe})):
+                return fast.enforcement(self.manager.status_path, self.manager.policy_path)
+
+        self.assertEqual(enforcement(), 'active')
+        for changed in ({'disabled': True}, {'enabled': False}, {'pid': True}, {'plugin': 'other'}, {'policy_path': '/wrong'}):
+            self.manager.status_path.write_text(json.dumps({**status, **changed}))
+            self.assertEqual(enforcement(), 'unavailable')
+        self.manager.status_path.write_text(json.dumps(status))
+        # The status file outlives its gateway: the PID is gone, or another service has it now.
+        self.assertEqual(enforcement(FileNotFoundError()), 'unavailable')
+        self.assertEqual(enforcement('0::/system.slice/other.service\n'), 'unavailable')
+        self.assertEqual(enforcement(PermissionError()), 'unknown')
+        self.assertEqual(enforcement(exe=FileNotFoundError(), cmdline=b'/opt/cli-proxy-api\x00'), 'active')
+        self.assertEqual(enforcement(exe=Path('/usr/bin/python3'), cmdline=b'python3\x00'), 'unavailable')
         self.manager.status_path.unlink()
         self.assertEqual(fast.enforcement(self.manager.status_path, self.manager.policy_path), 'unavailable')
         for raw in ('{broken', '[]', 'null'):

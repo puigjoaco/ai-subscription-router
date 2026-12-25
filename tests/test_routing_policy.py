@@ -670,7 +670,7 @@ class RoutingTests(unittest.TestCase):
                 patch.object(policy,'reconcile',return_value={'status':'active'}) as reconcile, \
                 patch.object(sys,'argv',['routing-policy','--apply']),contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(policy.main(),0)
-        self.assertEqual(fetch.call_args.args[0].full_url,'http://127.0.0.1:8320/api/overview')
+        self.assertRegex(fetch.call_args.args[0].full_url,r'^http://127\.0\.0\.1:8320/api/overview\?since=\d{4}-\d\d-\d\dT\d\d:00:00Z$')
         reconcile.assert_called_once_with(data, inventory=CODEX_INVENTORY)
 
     def test_cli_and_timer_wrapper_accept_expected_controller_states(self):
@@ -710,5 +710,5 @@ class RoutingTests(unittest.TestCase):
                 patch.object(policy,'reconcile',return_value={'status':'active'}) as reconcile, \
                 patch.object(sys,'argv',['routing-policy','--apply']),contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(policy.main(),0)
-        self.assertEqual(fetch.call_args.args[0].full_url,'http://127.0.0.1:8320/api/overview')
+        self.assertRegex(fetch.call_args.args[0].full_url,r'^http://127\.0\.0\.1:8320/api/overview\?since=\d{4}-\d\d-\d\dT\d\d:00:00Z$')
         reconcile.assert_called_once_with(data, inventory=CODEX_INVENTORY)

@@ -929,12 +929,17 @@ def reconcile(overview, selected=None, call=request, state_dir=None, provider='c
         return public_status(status)
 
 
+def overview_request():
+    """Current state only. Routing reads no usage history, so ask for this hour instead of all of it."""
+    hour = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:00:00Z')
+    return Request('http://127.0.0.1:8320/api/overview?since=' + hour, headers={'X-Router-Request': '1'})
+
+
 def reconcile_providers():
     """One timer reconciles independently; an unsaved Claude default is passive."""
     overview = {}
     try:
-        req = Request('http://127.0.0.1:8320/api/overview', headers={'X-Router-Request': '1'})
-        with urlopen(req, timeout=15) as response:
+        with urlopen(overview_request(), timeout=15) as response:
             overview = json.load(response)
     except Exception:
         pass  # Each policy reports a hold and retains its saved selection.
@@ -987,9 +992,8 @@ def main():
             wanted = selection(inventory=inventory)
             overview = {}
             if wanted['mode'] != 'round-robin' and len(emails) > 1 and not suspended(STATE):
-                req = Request('http://127.0.0.1:8320/api/overview', headers={'X-Router-Request': '1'})
                 try:
-                    with urlopen(req, timeout=15) as response:
+                    with urlopen(overview_request(), timeout=15) as response:
                         overview = observations(json.load(response).get('gateway', {}))
                 except Exception:
                     if not args.apply:

@@ -368,11 +368,49 @@ class JournalTests(UsageFixture):
                 self.assertFalse(report['retry_recovery']['available'])
                 self.assertIsNone(report['retry_recovery']['dns_incident'])
 
-    def live_view(self, con, seconds=90, start=START):
+    def live_view(self, con, seconds=90, start=START, memo=None):
         now = dt.datetime.fromisoformat(START) + dt.timedelta(seconds=seconds)
         con.execute('UPDATE usage_journal_state SET last_scanned_at=?', (now.isoformat(),))
         with patch.object(app, 'utcnow', return_value=now.isoformat()):
-            return app.usage_retry_recovery(con, start)
+            return app.usage_retry_recovery(con, start, memo=memo)
+
+    def test_repeated_refreshes_reuse_the_journal_and_match_a_fresh_read(self):
+        steps = [[entry(1, selector('11111111')), entry(2, response('11111111')), entry(3, upstream('22222222')),
+                  entry(4, response('22222222'))],
+                 [],
+                 [entry(20, dns('33333333', 'codex')), entry(21, response('33333333', 500)), entry(22, dns('44444444', 'claude')),
+                  entry(23, response('44444444', 500)), entry(24, dns('55555555', 'codex')), entry(25, response('55555555', 500))],
+                 [],
+                 # A late second response takes back the first session and the recovered request.
+                 [entry(40, response('11111111')), entry(41, response('22222222'))]]
+        memo, queries = {}, []
+        with contextlib.closing(collector.connect(self.db)) as con:
+            for n, events in enumerate(steps):
+                if events:
+                    outcomes.ingest_entries(con, events)
+                # The panel, a timer and an all-time board ask for different ranges in between.
+                queries.clear()
+                # 03:01 is after every event; the other two start before the journal does.
+                for start in ('2026-10-03T03:01:00Z', '1970-01-01T00:00:00Z', '2026-10-03T03:01:00Z', START, START):
+                    fresh = self.live_view(con, 60 + 15 * n, start)
+                    con.set_trace_callback(queries.append)
+                    self.assertEqual(self.live_view(con, 60 + 15 * n, start, memo), fresh)
+                    con.set_trace_callback(None)
+                # New rows are read once per longer range, and not at all while the journal stays the same.
+                reads = sum('GLOB' in sql for sql in queries)
+                self.assertTrue(1 <= reads <= 2 if events else reads == 0, (n, reads))
+            self.assertEqual((fresh['sessions'], fresh['recovered_requests']), ({}, 0))
+            self.assertEqual(fresh['dns_incident']['pending'], ['claude', 'codex'])
+            # Twenty minutes later a late start reads recent rows only, so an earlier start must read again.
+            outcomes.ingest_entries(con, [entry(50, selector('66666666')), entry(51, response('66666666'))])
+            queries.clear()
+            for start, sessions in (('2026-10-03T03:19:00Z', 0), (START, 1), ('2026-10-03T03:19:00Z', 0)):
+                fresh = self.live_view(con, 1200, start)
+                self.assertEqual(len(fresh['sessions']), sessions)
+                con.set_trace_callback(queries.append)
+                self.assertEqual(self.live_view(con, 1200, start, memo), fresh)
+                con.set_trace_callback(None)
+            self.assertEqual(sum('GLOB' in sql for sql in queries), 2)
 
     def test_dns_clusters_distinct_failed_requests_recover_per_service_and_expire(self):
         events = [entry(n, dns('11111111', 'codex')) for n in range(12)]

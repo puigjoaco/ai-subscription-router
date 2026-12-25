@@ -165,8 +165,8 @@ account metadata. The plugin status is transient and must be recreated by the
 running gateway; neither derived policy nor status needs a separate backup.
 
 The dashboard treats enforcement as live only when this non-disabled status PID
-matches the running `cliproxyapi` MainPID, whose executable or command line
-identifies `cli-proxy-api`. Status timestamps may include fractional seconds.
+belongs to the running `cliproxyapi` service, read from `/proc/<pid>/cgroup`, and
+its executable or command line identifies `cli-proxy-api`. Status timestamps may include fractional seconds.
 Shutdown removes a status file only if it still belongs to that library instance;
 a retired version cannot delete a new version's marker. Registration fails if
 status publication fails, and failed registration/reconfiguration clears its owned marker. A newly loaded plugin
@@ -347,7 +347,7 @@ state directory. The dashboard can read the gateway directory; it writes control
 and policy through `ReadWritePaths=/var/lib/personal-codex-router`. Both services
 have `ProtectHome=yes` and `PrivateTmp=yes`, so shared files belong in `/var/lib`,
 with libraries under the root-owned, read-only `/opt` tree. Neither service hides
-`/proc`; the dashboard checks MainPID over the system bus and then `/proc/<pid>`.
+`/proc`, where the dashboard checks the status PID.
 No gateway unit change or restart is needed for these paths.
 
 Before preparing backups or libraries, the installer checks its config, backup,
