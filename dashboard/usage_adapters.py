@@ -24,6 +24,8 @@ PRIMARY_WATCH_MAX_COOLDOWN = 86400
 MODEL_BLOCK_RETRY = 180
 # A block that returns within this long of a retry is the same block, not a new event.
 MODEL_BLOCK_QUIET = 900
+# How often an exhausted account, or one in use without readable headers, is read before its scheduled time.
+REFILL_CHECK = 900
 # Weekly usage must fall this many points to count as a redeemed reset; less can be rounding.
 RESET_DROP = 5
 CLAUDE_URL = 'https://api.anthropic.com/api/oauth/usage'
@@ -516,12 +518,12 @@ class UsageCache:
                 entry['invalidated'] = entry['inflight']
 
     @staticmethod
-    def _codex_spent(view):
+    def _spent(view):
         return any(w.get('remaining') == 0 or w.get('status') == 'rejected'
-                   for w in view.get('windows', []))
+                   for w in view.get('windows', []) if w.get('kind') in (None, 'five_hour', 'seven_day'))
 
     def check_codex_refill(self, file, *, paused):
-        """Check exhausted participants for early refills every 15 minutes."""
+        """Every 15 minutes, look for an early refill or for usage that no response header reported."""
         if file.get('type') != 'codex' or (file.get('disabled') and not paused):
             return
         with self.lock:
@@ -532,8 +534,26 @@ class UsageCache:
             # Only an endpoint attempt counts here. Traffic on credits can keep
             # updating the header timestamp even while another plan is restored.
             now = self.clock()
-            if now >= entry['started'] + 15 * 60 and (paused or self._codex_spent(entry['view'])):
+            # Requests served since the last read, with no newer reading: the account may already be spending credits.
+            unseen = (file.get('success') != entry['served']
+                      and not fresh(entry['view'].get('checked_at'), self.wall_clock()))
+            if now >= entry['started'] + REFILL_CHECK and (paused or unseen or self._spent(entry['view'])):
                 entry['due'] = min(entry['due'], now)
+
+    def _early_look(self, file, entry, watch):
+        """Called under the cache lock: whether to check an exhausted Claude account, which gets no traffic, for a refill.
+
+        Never from an hour before a reset until a minute after it: the read scheduled for then goes first, and not even
+        a 429 may delay it.
+        """
+        now, watch = self.wall_clock(), watch or {}
+        view = max(entry['view'], watch, key=lambda v: epoch(v.get('checked_at')) or 0)
+        blocked = [w for w in view.get('windows', []) if (epoch(w.get('resets_at')) or math.inf) > now]
+        return (file['type'] == 'claude' and not file.get('disabled') and self._spent(dict(windows=blocked))
+                and now - (epoch(view.get('checked_at')) or now) >= REFILL_CHECK
+                and self.clock() >= entry.get('started', -math.inf) + min(86400, REFILL_CHECK * 2 ** entry.get('missed', 0))
+                and not passed_resets(view['windows'], max(entry.get('read_at') or 0, epoch(view['checked_at']), now - 60), now + 3660)
+                and not (watch.get('error') == 'http_429' and (epoch(watch.get('next_attempt_at')) or 0) > now))
 
     def signed_in(self, file):
         # A confirmed sign-in replaced the credential an earlier 401 was read with.
@@ -721,9 +741,10 @@ class UsageCache:
                 entry.pop('weekly_header', None)
             if (entry and entry['binding'] == binding and not cooled_down(file, self.wall_clock())):
                 entry['episode'] = None
-        if (not (manual or force) and not pending and not cooled_down(file, self.wall_clock())
-                and file['type'] == 'claude' and active_primary_watch(watch, self.wall_clock())
-                and not file.get('quota')):
+            early = (not entry or entry['binding'] == binding) and self._early_look(file, entry or dict(view=empty), watch)
+            owned = file['type'] == 'claude' and active_primary_watch(watch, self.wall_clock())
+        if (not (manual or force or early) and not pending and not cooled_down(file, self.wall_clock())
+                and owned and not file.get('quota')):
             return self.cached(file) or empty
         with self.lock:
             entry = self.entries.setdefault(key, dict(view=empty, binding=binding,
@@ -731,8 +752,7 @@ class UsageCache:
             if entry['binding'] == binding and file['type'] in ('claude', 'codex'):
                 self._events(key, entry, file, list(entry['view'].get('windows', [])) + list(event_windows))
             pending = key in self.pending
-        if (not (manual or force or pending) and file['type'] == 'claude'
-                and active_primary_watch(watch, self.wall_clock()) and not file.get('quota')):
+        if not (manual or force or pending or early) and owned and not file.get('quota'):
             return self.cached(file) or empty
         with self.lock:
             entry = self.entries.setdefault(key, dict(view=empty, binding=binding,
@@ -740,6 +760,8 @@ class UsageCache:
             if entry['binding'] == binding:
                 before = entry['view']
                 entry['view'], has_headers = self._headers(file, before, normalize)
+                if entry['view'].get('checked_at') != before.get('checked_at'):
+                    entry['served'] = file.get('success')  # This header reading covers every request so far.
                 if self._reset_redeemed(entry, file, before):
                     # Every other figure, Fable included, is out of date too.
                     self.pending.add(key)
@@ -748,8 +770,7 @@ class UsageCache:
             else:
                 has_headers = False
             pending = key in self.pending
-        if not (manual or force or pending) and file['type'] == 'claude' and active_primary_watch(
-                watch, self.wall_clock()):
+        if not (manual or force or pending or early) and owned:
             # Leave the credential's cached view and retry budget untouched.
             return self.cached(file) or empty
         with self.lock:
@@ -775,14 +796,15 @@ class UsageCache:
             refused_at = epoch(entry['view'].get('attempted_at')) if entry.get('refused') else None
             renewed = (entry['binding'] == binding and refused_at is not None
                        and (epoch(file.get('last_refresh')) or 0) > refused_at)
-            if entry['inflight'] or (not manual and (
-                    self.clock() < max(entry['provider_due'], entry.get('scheduled_retry_due', 0))
-                    or self.clock() < entry['due'] and not (reset_due or renewed))):
+            due = manual or force or pending or not owned and (self.clock() >= entry['due'] or reset_due or renewed)
+            if entry['inflight'] or not (due or early) or (not manual and
+                    self.clock() < max(entry['provider_due'], entry.get('scheduled_retry_due', 0))):
                 return copy.deepcopy(entry['view']) if entry['binding'] == binding else empty
+            early = not due  # Nothing else asked for this read, as when the watch owns the ordinary ones.
             view = copy.deepcopy(entry['view']) if entry['binding'] == binding else empty
             self.pending.discard(key)
             entry.update(inflight=True, binding=binding, view=copy.deepcopy(view),
-                         read_at=self.wall_clock(), started=self.clock())
+                         read_at=self.wall_clock(), started=self.clock(), served=file.get('success'))
         view['attempted_at'] = stamp(self.wall_clock())
         wait = 0
         provider_wait = 0
@@ -805,7 +827,7 @@ class UsageCache:
             normalized = normalizer(response.get('body'))
             # An empty response must not turn an exhausted account into a
             # successful idle read and postpone the next check for a day.
-            if (file['type'] == 'codex' and self._codex_spent(view)
+            if (file['type'] == 'codex' and self._spent(view)
                     and not any(number(w.get('remaining')) for w in normalized['windows'])):
                 raise ValueError('no_usage_data')
             if not normalized['windows'] and file['type'] != 'codex' and not self.allow_empty:
@@ -821,7 +843,7 @@ class UsageCache:
             for row in normalized['windows'] + normalized.get('recovery_windows', []):
                 if 'measured_at' not in row:
                     row.update(measured_at=checked, usage_source='gateway')
-            view.update(normalized, status='ok', error=None, checked_at=checked, usage_checked_at=checked,
+            view.update(normalized, status='ok', error=None, usage_endpoint_error=None, checked_at=checked, usage_checked_at=checked,
                         fresh_until=None, usage_source='gateway')
             for field in ('extra_usage', 'usage_credits', 'resets', 'recovery_windows'):
                 if field in normalized:
@@ -836,10 +858,14 @@ class UsageCache:
                 wait = max(wait, provider_wait)
             if rate_limited:
                 wait = max(3600, wait)
-            view.update(status='error', error='http_429' if rate_limited else 'usage_unavailable')
+            code = 'http_429' if rate_limited else 'usage_unavailable'
+            # A missed early look changes neither the reading, which holds until its reset, nor the scheduled read.
+            view.update(dict(usage_endpoint_error=code) if early else dict(status='error', error=code))
         finally:
             with self.lock:
-                entry['failures'] = 0 if success else min(10, entry['failures'] + 1)
+                missed = early and not success
+                entry['missed'] = entry.get('missed', 0) + 1 if missed else 0
+                entry['failures'] = 0 if success else min(10, entry['failures'] + (not missed))
                 backoff = 0 if success else min(86400, INTERVAL * 2 ** (entry['failures'] - 1))
                 normal = self.interval or (86400 + self.daily_jitter() if success and file['type'] in ('codex', 'claude') else INTERVAL)
                 jitter = self.jitter()
@@ -879,7 +905,7 @@ class UsageCache:
                 entry.update(view=view, inflight=False, refused=refused,
                              provider_due=max(entry['provider_due'], self.clock() + provider_wait),
                              scheduled_retry_due=self.clock() + 3600 if rate_limited else 0,
-                             due=self.clock() + max(scheduled, local_backoff, retry_wait))
+                             due=entry['due'] if missed else self.clock() + max(scheduled, local_backoff, retry_wait))
                 if entry.pop('invalidated', False) and not rate_limited:
                     entry['due'] = entry['provider_due']
         return copy.deepcopy(view)

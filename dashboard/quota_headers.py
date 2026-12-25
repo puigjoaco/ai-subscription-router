@@ -2,7 +2,8 @@
 
 Contract: sdk/cliproxy/auth/quota_signals.go and management/auth_files.go.
 Claude requires weekly allowance and may add the Fable slot; Codex requires at least one valid slot.
-Present slots must be complete, with distinct window lengths. Unknown namespaces stay out.
+Present slots must be complete, with distinct window lengths; a zero-minute slot counts as absent.
+Unknown namespaces stay out.
 """
 import usage_adapters as usage
 
@@ -57,6 +58,8 @@ def payload(file, now):
                 return None
             used = usage.numeric(headers.get(prefix + 'used-percent'))
             minutes = usage.numeric(headers.get(prefix + 'window-minutes'))
+            if minutes == 0:
+                continue  # Weekly-only plans still name the other slot: zero usage, zero minutes, no reset time.
             reset = usage.numeric(headers.get(prefix + 'reset-at'))
             after = usage.numeric(headers.get(prefix + 'reset-after-seconds'))
             if (prefix + 'reset-at' in headers and reset is None or

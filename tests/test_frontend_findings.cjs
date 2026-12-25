@@ -14,7 +14,7 @@ function fixture(){
   return {gateway:{online:true,checked_at:new Date().toISOString(),routing_linked:false,accounts:[{id:'a',email:A,windows:[]},{id:'b',email:B,windows:[]}],
     claude_accounts:[{auth_index:'ca',email:A},{auth_index:'cb',email:B}],
     preference:{policy:'round-robin',status:'active'},claude_preference:{policy:'round-robin',status:'active'}},
-    watch_accounts:[account('claude',A,'c'.repeat(64)),account('claude-b',B,'d'.repeat(64))],health:{},notifications:{available:true,items:[]}};
+    watch_accounts:[account('claude',A,'c'.repeat(64)),account('claude-b',B,'d'.repeat(64))],health:{codex:{status:'healthy'}},notifications:{available:true,items:[]}};
 }
 function harness(data=fixture()){
   const elements=new Map(),storage=new Map();

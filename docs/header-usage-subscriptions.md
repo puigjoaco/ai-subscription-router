@@ -8,7 +8,8 @@ primary/secondary percentages, window lengths and absolute/relative resets.
 Claude requires a weekly window and accepts an absent/null 5-hour window; a
 present malformed window invalidates the reading. Codex accepts either or both
 primary/secondary slots, each with complete valid usage, window length and reset
-headers. An absent slot is omitted; a partial or malformed slot invalidates the
+headers. An absent slot is omitted. So is one with zero window minutes, which is
+how weekly-only plans fill the slot they lack. A partial or malformed slot invalidates the
 reading. Two present slots must have different window lengths. Rejected/limit-reached evidence cannot
 establish positive allowance. Unknown supplemental namespaces are ignored.
 
@@ -67,13 +68,30 @@ reading with a later reset needs none, and this read does not force a profile re
 Failed reads back off exponentially up to one day.
 Provider Retry-After and the scheduled-429 minimum remain minimum delays.
 
-For Codex, the 60-second dashboard poll can also bring the next usage GET
-forward before the announced reset. Exhausted or automatically paused
-accounts are eligible 15 minutes after the last endpoint attempt regardless
-of how many other accounts have allowance.
-New traffic headers do not restart this timer. Manual routing exclusions
-skip this extra check. A failed check follows the retry budget even if
-the retained reading shows a reset days away.
+The 60-second dashboard poll also reads usage 15 minutes after the last
+endpoint attempt, before the scheduled time, in two cases:
+
+- An exhausted Codex or Claude account, or an automatically paused Codex one,
+  regardless of how many other accounts have allowance. Its allowance can
+  return before the announced reset, and no traffic would show it.
+- A Codex account that served requests since its last reading, once that reading
+  is over 15 minutes old. Its responses carry no usage headers we can read, so
+  it could run out unseen and keep spending credits.
+
+New traffic headers do not restart this timer. Accounts you turned off skip
+these checks, and the checks never force a profile read. A failed Codex check
+follows the retry budget even if the retained reading shows a reset days away.
+
+A failed Claude check changes nothing else: the exhausted reading stays valid
+until its reset, the read scheduled after that reset keeps its time, and the
+failure is kept in `usage_endpoint_error`. The next check waits twice as long
+each time, up to a day. No Claude check runs from an hour before a reported
+reset until a minute after it, when the read scheduled for that reset goes
+first, so the one-hour wait after a 429 cannot delay that read; only a longer
+provider Retry-After can. If that read fails, or none was scheduled, while
+another window is still exhausted, the checks continue. They also run through
+the gateway while an active primary watch owns the account's ordinary reads,
+once its exhausted reading is 15 minutes old and unless it is waiting out a 429.
 
 For Claude, a due event reads OAuth profile before usage. Profile and usage have
 separate endpoint budgets; a blocked or failed profile does not prevent an

@@ -233,6 +233,87 @@ class BudgetTests(unittest.TestCase):
                 account, = routing_policy.claude_observations(overview, NOW)['gateway']['accounts']
                 self.assertEqual((account['email'], account['usage_source']), (row['email'], 'gateway'))
 
+    def test_missed_early_looks_leave_an_exhausted_reading_and_its_reset_read_untouched(self):
+        weekly = lambda used, reset: dict(status_code=200, body=dict(seven_day=dict(
+            utilization=used, resets_at=usage.stamp(NOW + reset))))
+        for failure in (dict(status_code=503), dict(status_code=429), dict(status_code=401), dict(status_code=200, body={})):
+            with self.subTest(failure=failure):
+                now, reads = [0], []
+                cache = usage.UsageCache(clock=lambda: now[0], wall_clock=lambda: NOW + now[0], jitter=lambda: 0)
+                def call(*_):
+                    reads.append(now[0])
+                    return weekly(100, 19980) if now[0] == 0 else failure if now[0] < 19980 else weekly(0, 620000)
+                for now[0] in range(0, 20041, 60):
+                    view = cache.fetch(file(), call)
+                    if now[0] < 19980:
+                        overview = dict(gateway=dict(claude_accounts=[runtime(view)]), watch_accounts=[])
+                        # The account stays excluded for its spent allowance; an error would hold routing for every account.
+                        account, = routing_policy.claude_observations(overview, NOW + now[0])['gateway']['accounts']
+                        self.assertEqual(account['windows'][0]['remaining'], 0)
+                self.assertEqual(view['windows'][0]['remaining'], 100)
+                # Every look doubles the wait, and none comes from an hour before the reset on: a 429 may ask for an hour.
+                pauses = [b - a for a, b in zip(reads, reads[1:-1])]
+                self.assertEqual(pauses, [900, 1800, 3600, 7200] if failure.get('status_code') != 429 else [900, 3600, 3600, 7200])
+                self.assertEqual(reads[-1], 20040)
+
+    def test_failed_reads_after_a_reset_follow_the_error_budget_or_early_looks_while_the_week_is_still_spent(self):
+        spent = lambda reset: dict(utilization=100, resets_at=usage.stamp(NOW + reset))
+        for body, retries in ((dict(seven_day=spent(3000)), [3360, 3960, 5160, 7560, 12360, 21960]),
+                              (dict(five_hour=spent(3000), seven_day=spent(30000)), [3960, 5760, 9360, 16560, 30060, 30660, 31860])):
+            with self.subTest(body=body):
+                now, reads = [0], []
+                cache = usage.UsageCache(clock=lambda: now[0], wall_clock=lambda: NOW + now[0], jitter=lambda: 0)
+                def call(*_):
+                    reads.append(now[0])
+                    return dict(status_code=503) if reads[1:] else dict(status_code=200, body=body)
+                for now[0] in range(0, 32000, 60):
+                    cache.fetch(file(), call)
+                self.assertEqual(reads, [0, 3060] + retries)
+
+    def test_early_looks_continue_when_no_read_follows_a_reset(self):
+        # An event read that failed before the 5-hour reset leaves that reset without a read of its own.
+        now, reads = [0], []
+        cache = usage.UsageCache(clock=lambda: now[0], wall_clock=lambda: NOW + now[0], jitter=lambda: 0)
+        def call(*_):
+            reads.append(now[0])
+            return dict(status_code=503) if now[0] == 2700 else dict(status_code=200, body=dict(
+                five_hour=dict(utilization=40, resets_at=usage.stamp(NOW + 6000)),
+                seven_day=dict(utilization=100, resets_at=usage.stamp(NOW + 400000))))
+        for now[0] in range(0, 7261, 60):
+            if now[0] == 2700:
+                cache.due_now(file())
+            cache.fetch(file(), call)
+        self.assertEqual(reads, [0, 900, 1800, 2700, 6060, 6960])
+
+    def test_exhausted_collector_reading_still_gets_early_looks_through_the_gateway(self):
+        spent = dict(primary_watch(), next_attempt_at=usage.stamp(NOW + 40060), windows=[dict(
+            kind='seven_day', used=100, remaining=0, resets_at=NOW + 40000)])
+        refilled = dict(status_code=200, body=dict(seven_day=dict(utilization=0, resets_at=usage.stamp(NOW + 40000))))
+        for response, looks, selected in ((refilled, 1, ('gateway', 100)), (dict(status_code=503), 2, ('watch', 0))):
+            with self.subTest(response=response):
+                now, call = [0], Mock(return_value=response)
+                cache = usage.UsageCache(clock=lambda: now[0], wall_clock=lambda: NOW + now[0], jitter=lambda: 0)
+                for now[0] in range(0, 3601, 60):
+                    view = cache.fetch(file(), call, runtime_rows=[runtime()], watched=[spent])
+                    # Each miss doubles the wait even on an account the gateway never read itself.
+                    self.assertEqual(call.call_count, (now[0] >= 900) + (now[0] >= 2700 and looks > 1))
+                self.assertNotEqual(view['status'], 'error')
+                self.assertTrue(usage.active_primary_watch(spent, NOW + now[0]))
+                seen = usage.claude_observation(runtime(view), [runtime()], [spent], NOW + now[0])
+                self.assertEqual((seen['usage_source'], seen['windows'][0]['remaining']), selected)
+        # The collector's own 429 also holds the gateway's look until its next attempt.
+        limited, call = dict(spent, status='error', error='http_429', next_attempt_at=usage.stamp(NOW + 3000)), Mock(return_value=refilled)
+        cache = usage.UsageCache(clock=lambda: now[0], wall_clock=lambda: NOW + now[0], jitter=lambda: 0)
+        for now[0] in range(0, 3061, 60):
+            cache.fetch(file(), call, runtime_rows=[runtime()], watched=[limited])
+            self.assertEqual(call.call_count, now[0] >= 3000)
+        # A spent allowance of one model leaves the account in use, so it needs no early look.
+        call.reset_mock()
+        model = dict(spent, windows=[dict(spent['windows'][0], used=40, remaining=60), dict(spent['windows'][0], kind='seven_day_opus')])
+        cache.fetch(file(suffix='b'), call, runtime_rows=[dict(runtime(), email='claudeb@example.test')],
+                    watched=[dict(model, email='claudeb@example.test')])
+        call.assert_not_called()
+
     def test_successful_watch_ownership_requires_fresh_windows_but_failures_keep_backoff(self):
         stale = dict(primary_watch(NOW - 1800), next_attempt_at=usage.stamp(NOW + 7200))
         stale['windows'][0].update(resets_at=NOW - 60)

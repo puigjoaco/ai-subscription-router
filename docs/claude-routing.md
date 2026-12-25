@@ -258,9 +258,13 @@ So the dashboard also releases a Claude model quota block every three minutes
 without proof (`MODEL_BLOCK_RETRY`), and the next request for that model tests
 it against Claude. If the limit still applies, that request gets the `429`, is
 served by the other account, and the gateway sets the block again; otherwise the
-model simply works. Either way a reset, redeemed or scheduled, takes effect
-within about four minutes with no action, at the cost of one refused upstream
-request per account every three minutes while a model is exhausted and in use.
+model simply works. On an account that still receives requests, a reset, redeemed
+or scheduled, therefore takes effect within about four minutes with no action, at
+the cost of one refused upstream request per account every three minutes while a
+model is exhausted and in use. An account that ran out of its all-model weekly
+allowance receives no requests while the other one has some. The dashboard
+[reads its usage every 15 minutes](header-usage-subscriptions.md) instead, so an
+early reset there is noticed within about 16 minutes.
 The release applies only when every block on the account is a model-scoped
 quota `429` and the account is otherwise routable, and it passes the same final
 recheck. A block that returns within fifteen minutes of a release starts no

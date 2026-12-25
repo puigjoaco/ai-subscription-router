@@ -2486,9 +2486,9 @@ function healthItems(data) {
     detail:failed ? "This tab can't reach your desktop. It reconnects on its own." : gateway==='down' ? 'The desktop can’t reach the gateway.'
       : gateway==='stale' ? 'Account checks stopped updating. Quotas may be out of date.' : '',
     title:'Account checks by the gateway on your Linux desktop'},
-    {name:'Codex server',status:local(h.codex?.status || 'unknown'),
-      title:"The Codex server on your Linux desktop, for Phone Remote and Mac SSH. OpenAI's service status is separate."}];
-  // T3 has its own light beside the Codex server, only where a T3 runtime exists.
+    ...h.codex ? [{name:'Codex server',status:local(h.codex.status || 'unknown'),
+      title:"The Codex server on your Linux desktop, for Phone Remote and Mac SSH. OpenAI's service status is separate."}] : []];
+  // The Codex server and T3 have separate lights, each only where that service was set up.
   if(h.t3 && typeof h.t3==='object')items.push({name:'T3 Code server',status:local(h.t3.status || 'unknown'),
     title:'The local T3 Code server process and listening port. Model requests are checked separately.'});
   const dns=data.usage?.retry_recovery?.dns_incident;

@@ -3,6 +3,7 @@ import copy
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import time
 import tempfile
 from zoneinfo import ZoneInfo
 
+import account_access
 from account_add import NAMES
 import usage_adapters
 import claude_warnings
@@ -451,13 +453,21 @@ def exhaustion_candidates(accounts, gateway, now):
                              and not can_resume(accounts[email]))
            for email, w in windows.items()):
         return {}
+    def serving(account):
+        # "cooling": credits pay for the account and only a brief cooldown holds it.
+        return can_serve(account, gateway, now) or (account.get('availability') or {}).get('cooling') is True
     exhausted = [accounts[email] for email in accounts
-                 if windows[email] is not None and windows[email]['remaining'] == 0
-                 and not can_serve(accounts[email], gateway, now)]
+                 if windows[email] is not None and windows[email]['remaining'] == 0 and not serving(accounts[email])]
     if not exhausted:
         return {}
     both = len(accounts) > 1 and len(exhausted) == len(accounts)
-    fallback = not both and any(can_serve(a, gateway, now) for a in accounts.values() if a not in exhausted)
+    fallback = not both and any(serving(a) for a in accounts.values() if a not in exhausted)
+    if both:
+        return {'exhausted:pool': exhaustion_notice(exhausted, windows, both, fallback, now)}
+    return {'exhausted:' + a['email']: exhaustion_notice([a], windows, both, fallback, now) for a in exhausted}
+
+
+def exhaustion_notice(exhausted, windows, both, fallback, now):
     details, choices = [], []
     for account in exhausted:
         resets = account.get('resets') or {}
@@ -482,7 +492,21 @@ def exhaustion_candidates(accounts, gateway, now):
         account = min(choices, key=lambda c: (c[0], c[1]))[2]
         values['action'] = {'type': 'redeem_reset', 'account_id': account['id'],
                             'label': account['email']}
-    return {'exhausted:' + ('pool' if both else exhausted[0]['email']): values}
+    return values
+
+
+def credits_candidate(accounts, gateway, now):
+    """Codex now costs credits: nobody has included allowance and somebody serves. Drop its one call to drop the notice."""
+    usable = [a for a in accounts.values() if can_resume(a)]
+    spent = [account_access.exhausted_windows(a, now) for a in usable]
+    # An unknown reading (None) or remaining allowance ([]) cannot start an episode.
+    if not all(spent) or not any(can_serve(a, gateway, now) and a['availability']['state'] == 'on_credits' for a in usable):
+        return {}
+    # Empty windows decide when an account is back. A refusal header can mark them all empty, hence "within".
+    first = min(max(w['resets_at'] for w in [w for w in windows if w.get('remaining') == 0] or windows) for windows in spent)
+    when = f'{claude_warnings.duration(first, now)} [{claude_warnings.clock(first, now)}]'
+    return {'credits:codex': {'email': 'All Codex accounts', 'kind': 'codex_credits', 'urgency': 'normal',
+                              'message': 'Included allowance used up · now spending credits · first back within ' + when}}
 
 
 def usage_health(probe, now):
@@ -549,7 +573,6 @@ def health(gateway, now=None, directory=OPS, watched=()):
         elif not fresh(probe.get('checked_at'), now, 120):
             status = 'stale'
         return status if status in ('healthy', 'down', 'unknown', 'stale') else 'unknown'
-    daemon = server(probe.get('codex', {}))
     gateway_state = 'unknown'
     if gateway.get('online') is False:
         gateway_state = 'down'
@@ -579,10 +602,10 @@ def health(gateway, now=None, directory=OPS, watched=()):
                 status = claude_health(matches[0], runtime, watched, now) or status
         account_rows.append(dict(provider=file.get('type'), key=file.get('name'), email=file.get('email'),
                                  status=status, reason=None))
-    # T3 is its own light beside the Codex server, present only where the probe found a T3 runtime.
-    t3 = probe.get('t3')
-    t3 = {'t3': {'status': server(t3), 'checked_at': probe.get('checked_at')}} if isinstance(t3, dict) else {}
-    return {'codex': {'status': daemon, 'checked_at': probe.get('checked_at')}, **t3,
+    # The Codex server and T3 are separate lights, each present only where the probe found that service.
+    lights = {name: {'status': server(entry), 'checked_at': probe.get('checked_at')}
+              for name, entry in (('codex', probe.get('codex', {})), ('t3', probe.get('t3'))) if isinstance(entry, dict)}
+    return {**lights,
             'usage_collection': usage_health(probe, now),
             'gateway': {'status': gateway_state, 'checked_at': gateway.get('checked_at')},
             'accounts': account_rows,
@@ -624,6 +647,7 @@ def candidates(gateway, now, usage=None, release=None, upgrade=None):
                                       'message': ' '.join(usage['issues']) or 'Usage collection health is unknown.'}
     accounts = {a.get('email'): a for a in gateway.get('accounts', [])}
     result.update(exhaustion_candidates(accounts, gateway, now))
+    result.update(credits_candidate(accounts, gateway, now))
     today = dt.datetime.fromtimestamp(now, ZoneInfo('America/Santiago')).date()
     for email in accounts:
         a = accounts.get(email)
@@ -682,6 +706,7 @@ class NoticeStore:
         self.lock = threading.RLock()
         self.rows = {}
         self.error = False
+        self.unsaved, self.warned = False, -math.inf
         try:
             if self.path.exists():
                 value = json.loads(self.path.read_text())
@@ -756,7 +781,7 @@ class NoticeStore:
                         row['urgency'] = 'critical'
                     emails = tuple(accounts) if key == 'exhausted:pool' else (row['email'],)
                     if any((w := weekly_allowance(accounts.get(email), gateway, now)) is not None
-                           and (w['remaining'] > 0 or can_serve(accounts.get(email), gateway, now))
+                           and (w['remaining'] > 0 or key == 'exhausted:pool' and can_serve(accounts.get(email), gateway, now))
                            for email in emails) or (
                             gateway.get('online') is True and fresh(gateway.get('checked_at'), now)
                             and any(accounts.get(email) and not can_resume(accounts[email]) for email in emails)):
@@ -777,11 +802,20 @@ class NoticeStore:
                 elif key.startswith('usage:'):
                     if usage['status'] == 'healthy':
                         row['active'] = False
+                elif key.startswith('credits:'):
+                    # Allowance that really came back ends the episode; an outage, a restart or rounding only hides it.
+                    row['hidden'] = key not in wanted
+                    if any(can_serve(a, gateway, now) and a['availability']['state'] == 'ready' and min(
+                            w['remaining'] for w in a['windows']) >= usage_adapters.RESET_DROP for a in accounts.values()):
+                        row['active'] = False
                 elif not key.startswith(('signin:', 'claude:', 'gemini:')):
                     row['active'] = key in wanted
             for key, values in wanted.items():
                 row = self.rows.get(key)
-                if row is None or (key.startswith(('signin:', 'free:', 'usage:', 'exhausted:')) and not row.get('active')):
+                # After a spell on credits, going back to the reserve is the same episode; running out of them is not.
+                if (row is None or key.startswith(('signin:', 'free:', 'usage:', 'exhausted:', 'credits:')) and not row.get('active')
+                        or row.get('paid') and values.get('urgency') == 'critical'
+                        and (accounts[row['email']].get('availability') or {}).get('state') == 'quota_exhausted'):
                     identity = hashlib.sha256((key + ':' + str(now)).encode()).hexdigest()[:24]
                     self.rows[key] = {'id': identity, 'created_at': now, 'dismissed': False, **values, 'active': True}
                 else:
@@ -793,16 +827,21 @@ class NoticeStore:
                 if key.startswith('exhausted:') and key != 'exhausted:pool':
                     # Supersession lasts only for the pool episode. Unknown quota
                     # retains the individual episode, its identity and dismissal.
-                    row['hidden'] = pool_active
+                    row['paid'] = row.get('paid', False) or can_serve(accounts.get(row['email']), gateway, now)
+                    row['hidden'] = pool_active or row['paid'] and key not in wanted
             self._update_claude(gateway, now)
             self.rows = {k: r for k, r in self.rows.items() if r.get('active') or k.startswith('gateway:release:')
                          or now - r.get('created_at', now) < 90 * 86400}
+            self.unsaved = False
             if before != self.rows:
                 try:
                     self.save()
                 except OSError:
-                    self.rows = before
-                    self.error = True
+                    self.rows = before  # Nothing unsaved is shown or delivered; the next update tries again.
+                    self.unsaved = True
+                    if time.monotonic() - self.warned >= 300:
+                        self.warned = time.monotonic()
+                        logging.getLogger(__name__).warning('Could not save notices; trying again')
 
     def gemini(self, read_group, *, change=None, now=None):
         """Watch the two Gemini limits together, including while the panel is closed."""
@@ -954,7 +993,7 @@ class NoticeStore:
         # Honor saved dismissals from older dashboards for desktop delivery.
         with self.lock:
             pending = self.rows.get('gemini:back')
-            return {'available': not self.error,
+            return {'available': not self.error and not self.unsaved,
                     'gemini_waiting': pending.get('profile') if pending and not pending['active'] else None,
                     'items': [
                 {k: r[k] for k in ('id', 'email', 'kind', 'message', 'created_at', 'urgency', 'accounts', 'action') if k in r}

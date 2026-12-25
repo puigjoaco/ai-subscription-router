@@ -254,6 +254,9 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(ops.health(self.gateway, self.now + 121, self.path)['t3']['status'], 'stale')
         write(codex={'status': 'healthy'}, t3=None)
         self.assertNotIn('t3', ops.health(self.gateway, self.now, self.path))
+        write(codex=None, t3={'status': 'healthy', 'client': 't3'})  # The daemon was never set up on this machine.
+        result = ops.health(self.gateway, self.now, self.path)
+        self.assertEqual((result.get('codex'), result['t3']['status']), (None, 'healthy'))
 
     def test_usage_health_requires_recent_observations_and_available_units(self):
         self.assertEqual(ops.health(self.gateway, self.now, self.path)['usage_collection']['status'], 'unknown')
@@ -533,6 +536,107 @@ class OperationsTests(unittest.TestCase):
         other['resets']['credits'] = [{'id': 'earlier', 'expires_at': self.now + 300}]
         self.gateway['accounts'].append(other)
         return other
+
+    def codex(self, name, state, weekly=0, five_hour=None, resets_at=None, **availability):
+        windows = [] if five_hour is None else [dict(label='5-hour', seconds=18000, remaining=five_hour,
+                                                     resets_at=self.now + 9000)]
+        return dict(self.account, id=name, email=name + '@example.test', billing={}, resets={}, quota_checked_at=self.stamp,
+                    availability=dict(state=state, scope='account', **availability), windows=windows + [
+                        dict(label='Weekly', seconds=604800, remaining=weekly, resets_at=resets_at or self.now + 200000)])
+
+    def replay(self, store, *steps):
+        """Kinds and accounts that desktop delivery would send at each step; it sends each notice identity once."""
+        delivered, sent = set(), []
+        for accounts in steps:
+            self.now += 10
+            self.gateway['accounts'] = accounts
+            store.update(self.gateway, self.now)
+            new = [n for n in store.view()['items'] if n['id'] not in delivered]
+            delivered.update(n['id'] for n in new)
+            sent.append(sorted((n['kind'], n['email'].split('@')[0]) for n in new))
+        return sent
+
+    def test_each_exhausted_account_is_announced_once_through_spells_on_credits(self):
+        # The third account hits its 5-hour limit twice, so the spent ones leave the reserve to spend credits and return.
+        reserve = [self.codex('a', 'paused'), self.codex('b', 'paused')]
+        credits = [self.codex('a', 'on_credits'), self.codex('b', 'on_credits'), self.codex('c', 'on_credits', 80, 0)]
+        ready = self.codex('c', 'ready', 80, 100)
+        store = ops.NoticeStore(self.path / 'notices.json', self.path)
+        self.assertEqual(self.replay(store, [reserve[0], self.codex('b', 'ready', 2), ready], [*reserve, ready], credits,
+                                     [*reserve, ready], credits, [*reserve, ready]),
+                         [[('weekly_exhausted', 'a')], [('weekly_exhausted', 'b')],
+                          [('codex_credits', 'All Codex accounts')], [], [('codex_credits', 'All Codex accounts')], []])
+        self.assertEqual([[a['account_id'] for a in n['accounts']] for n in store.view()['items']], [['a'], ['b']])
+
+    def test_credits_running_out_alert_again_when_no_account_can_serve(self):
+        paid, off = self.codex('a', 'on_credits'), dict(self.codex('b', 'disabled'), disabled=True)
+        store = ops.NoticeStore(self.path / 'notices.json', self.path)
+        cooling, spent = self.codex('a', 'quota_exhausted', cooling=True), self.codex('a', 'quota_exhausted')
+        self.assertEqual(self.replay(store, [spent, off], [paid, off], [cooling, off], [paid, off], [cooling, off],
+                                     [dict(paid, quota_error='Quota unavailable'), off], [spent, off], [spent, off]),
+                         [[('weekly_exhausted', 'a')], [('codex_credits', 'All Codex accounts')], [], [], [], [],
+                          [('weekly_exhausted', 'a')], []])
+        self.assertEqual([n['urgency'] for n in store.view()['items']], ['critical'])
+        # With another account in reserve, the same cooldown is not "Codex requests fail" either.
+        reserve, paid, cooling = (self.codex('a', 'paused'), self.codex('b', 'on_credits'),
+                                  self.codex('b', 'quota_exhausted', cooling=True))
+        store = ops.NoticeStore(self.path / 'pool.json', self.path)
+        self.assertEqual(self.replay(store, [reserve, paid], [reserve, cooling], [reserve, paid], [reserve, cooling],
+                                     [self.codex('a', 'quota_exhausted'), self.codex('b', 'quota_exhausted')]),
+                         [[('codex_credits', 'All Codex accounts'), ('weekly_exhausted', 'a')], [], [], [],
+                          [('pool_exhausted', 'All Codex accounts')]])
+
+    def test_a_brief_failure_of_the_account_with_allowance_does_not_announce_the_reserve_again(self):
+        reserve, ready = self.codex('a', 'paused'), self.codex('c', 'ready', 80, 100)
+        store = ops.NoticeStore(self.path / 'notices.json', self.path)
+        for blip in (dict(state='provider_unavailable', scope='model'), dict(state='rate_limited', scope='account')):
+            with self.subTest(blip=blip):
+                self.replay(store, [reserve, ready], [self.codex('a', 'on_credits'), self.codex('c', 'on_credits', 80, 0)], [reserve, ready])
+                before = [n['id'] for n in store.view()['items']]
+                self.replay(store, [reserve, dict(ready, availability=blip)], [reserve, ready])
+                self.assertEqual([n['id'] for n in store.view()['items']], before)
+
+    def test_spending_credits_is_announced_once_per_episode_with_the_first_return(self):
+        first, later = self.now + 90000, self.now + 200000
+        a, b = self.codex('a', 'on_credits', resets_at=later), self.codex('b', 'on_credits', 0, 100, resets_at=first)
+        b['windows'][0].update(status='rejected', resets_at=first + 9000)  # An unused window refused with the account.
+        path = self.path / 'notices.json'
+        store = ops.NoticeStore(path, self.path)
+        unknown = dict(b, quota_error='Quota unavailable')
+        self.assertEqual(self.replay(store, [a, self.codex('b', 'ready', 5)], [a, unknown], [a, b])[:2], [[], []])
+        notice, = store.view()['items']
+        self.assertEqual((notice['kind'], notice['urgency']), ('codex_credits', 'normal'))
+        self.assertEqual(notice['message'], 'Included allowance used up · now spending credits · first back within 1d 1h '
+                         f'[{ops.claude_warnings.clock(first, self.now)}]')
+        # Another account serving, an unknown reading, rounding, an outage or a dashboard restart continue the same episode.
+        for accounts, online in (([self.codex('a', 'quota_exhausted', resets_at=later), b], True), ([a, unknown], True),
+                                 ([a, self.codex('b', 'ready', 4, resets_at=first)], True), ([a, b], False), ([], None),
+                                 ([b, a], True)):
+            store = ops.NoticeStore(path, self.path)
+            self.gateway.update(online=online)
+            self.replay(store, accounts)
+        self.assertEqual([n['id'] for n in store.view()['items']], [notice['id']])
+        # Allowance that really came back ends it, even if the next round has the same first return.
+        self.assertEqual(self.replay(store, [self.codex('a', 'ready', 100), b])[0], [])
+        self.assertEqual(store.view()['items'], [])
+        self.replay(store, [a, b])
+        self.assertNotIn(notice['id'], [n['id'] for n in store.view()['items']])
+        self.assertEqual([n['kind'] for n in store.view()['items']], ['codex_credits'])
+
+    def test_a_failed_save_is_retried_instead_of_silencing_later_notices(self):
+        self.exhausted_accounts()
+        store = ops.NoticeStore(self.path / 'notices.json', self.path)
+        with patch.object(store, 'save', side_effect=OSError()), self.assertLogs('operations', 'WARNING') as logs, \
+                patch.object(ops.time, 'monotonic', side_effect=lambda: self.now):
+            for self.now in range(int(self.now), int(self.now) + 301, 10):
+                self.gateway['checked_at'] = ops.usage_adapters.stamp(self.now)
+                store.update(self.gateway, self.now)
+        self.assertEqual(len(logs.output), 2)  # Every attempt fails, but the journal gets one line per five minutes.
+        # Never show or deliver what was not saved, nor let "no notices" pass for "nothing to report".
+        self.assertEqual((store.view()['items'], store.view()['available']), ([], False))
+        store.update(self.gateway, self.now + 10)
+        self.assertTrue(store.view()['available'])
+        self.assertEqual([n['kind'] for n in ops.NoticeStore(store.path, self.path).view()['items']], ['weekly_exhausted'])
 
     def test_verified_signin_notice_uses_compact_server_copy(self):
         self.account.update(billing={}, access_identity='a' * 64,

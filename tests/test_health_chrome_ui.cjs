@@ -146,6 +146,10 @@ test('T3 is its own light beside the Codex server, never instead of it',()=>{
   assert.match(c.healthSummary(c.healthItems(data)).text,/Codex server down/);
   data.health.codex.status='healthy';data.health.t3.status='down';
   assert.match(c.healthSummary(c.healthItems(data)).text,/T3 Code server down/);
+  delete data.health.codex;data.health.t3.status='healthy';  // The daemon was never set up on this machine.
+  c.renderOperations(data);
+  assert.doesNotMatch($('health-panel').innerHTML,/Codex server/);
+  assert.deepEqual({...c.healthSummary(c.healthItems(data))},{tone:'ok',text:'Gateway online',short:''});
 });
 test('markup: unique ids, a working refresh button, the health button and popover, provider-neutral copy',()=>{
   const ids=[...html.matchAll(/\sid="([^"]+)"/g)].map(m=>m[1]);

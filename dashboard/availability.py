@@ -52,18 +52,20 @@ def classify(record, account, now=None):
         spending = account.get('credit_spending') or {}
         balance = credits.get('balance')
         # An upstream quota refusal or an active cooldown outranks credit-backed availability.
-        if (not cooldowns and not (quota and record.get('unavailable'))
+        paid = (not (quota and record.get('unavailable'))
                 and any(usage_adapters.number(w.get('resets_at')) and w['resets_at'] > now for w in spent)
                 and spending.get('enabled') is True and not spending.get('paused')
                 and credits.get('limit_reached') is not True
-                and (credits.get('unlimited') is True or (usage_adapters.number(balance) and balance > 0))):
+                and (credits.get('unlimited') is True or (usage_adapters.number(balance) and balance > 0)))
+        if paid and not cooldowns:
             return state('on_credits')
         empty = [w for w in windows if w.get('remaining') == 0]
         if empty:
             resets = [w['resets_at'] for w in empty if isinstance(w.get('resets_at'), (float, int))
                       and not isinstance(w['resets_at'], bool) and math.isfinite(w['resets_at'])
                       and w['resets_at'] > now]
-            return state('quota_exhausted', max(resets) if resets else None)
+            # Notices must tell a cooldown that credits outlast from running out of them.
+            return state('quota_exhausted', max(resets) if resets else None) | ({'cooling': True} if paid else {})
     if cooldowns:
         code = 'rate_limited' if any(c.get('http_status') == 429 for c in cooldowns) else 'provider_unavailable'
         scope = 'account' if any(c.get('scope') == 'credential' for c in cooldowns) else 'model'

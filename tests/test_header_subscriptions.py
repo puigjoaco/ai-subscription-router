@@ -320,6 +320,24 @@ class HeaderTests(unittest.TestCase):
                 self.assertEqual(limits[key]['used_percent'], 100)
                 self.assertFalse(limits['allowed'])
 
+    def test_codex_weekly_only_plan_reads_usage_beside_its_empty_second_slot(self):
+        # These plans still name the second slot, with zero usage, zero minutes and no reset time.
+        row = dict(file('codex'), success=0)
+        read = Mock(return_value=dict(status_code=200, body=dict(rate_limit=dict(primary_window=dict(
+            used_percent=1, reset_at=NOW + 500000, limit_window_seconds=604800)))))
+        for minute in range(720):
+            self.now, used = NOW + minute * 60, 1 + minute // 10
+            row.update(success=minute * 5, quota=codex_traffic(self.now, used=used))
+            row['quota']['signals'].update({'X-Codex-Secondary-Used-Percent': '0', 'X-Codex-Secondary-Window-Minutes': '0',
+                                            'X-Codex-Secondary-Reset-After-Seconds': '0'})
+            self.cache.check_codex_refill(row, paused=False)
+            window, = server.fetch_account(row, call=read, cache=self.cache)['windows']
+            self.assertEqual((window['label'], window['used']), ('Weekly', used))
+        for self.now in range(self.now, self.now + 3600, 60):  # Idle: the last header already covers every request.
+            self.cache.check_codex_refill(row, paused=False)
+            server.fetch_account(row, call=read, cache=self.cache)
+        read.assert_called_once()  # Readable headers keep the balance current without endpoint reads.
+
     def test_codex_partial_malformed_or_duplicate_windows_reject_the_payload(self):
         for slot in ('Primary', 'Secondary'):
             for field, value in (('Used-Percent', None), ('Used-Percent', 'bad'),
@@ -1325,6 +1343,19 @@ class EventTests(unittest.TestCase):
         self.now += 1
         self.cache.fetch(dict(file(), unavailable=True), self.call)
         self.assertEqual(self.call.call_count, 2)
+
+    def test_early_claude_refill_is_noticed_without_traffic_or_extra_profile_reads(self):
+        profiles = subscriptions.Profiles(clock=lambda: self.now - NOW, wall_clock=lambda: self.now,
+            jitter=lambda: 0, daily_jitter=lambda: 0)
+        profile_call, row = Mock(return_value=dict(status_code=200, body=profile())), file()
+        for self.now in range(NOW, NOW + 20901, 60):
+            self.call.return_value = dict(status_code=200, body=dict(seven_day=dict(
+                utilization=0 if self.now >= NOW + 20000 else 100, resets_at=usage.stamp(NOW + 500000))))
+            profiles.fetch(row, profile_call, self.cache)
+            view = self.cache.fetch(row, self.call)
+        self.assertEqual([w['remaining'] for w in view['windows']], [100])
+        self.assertEqual(self.call.call_count, 1 + 20900 // 900)
+        profile_call.assert_called_once()
 
     def test_profile_events_follow_same_episode_reset_and_daily_rules(self):
         profiles = subscriptions.Profiles(clock=lambda: self.now - NOW, wall_clock=lambda: self.now,

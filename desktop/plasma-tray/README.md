@@ -2,7 +2,8 @@
 
 A read-only tray widget for the local account router. Left click opens the
 dashboard (`http://127.0.0.1:8320` by default) in its own **Personal Router**
-window; hover shows its health. The context menu can open the dashboard, copy
+window; hover shows its health. A Codex account the router keeps in reserve
+counts as at its limit, not as a problem. The context menu can open the dashboard, copy
 its address. Middle click does nothing. It polls `/api/health` every 30 seconds with a five-second timeout and
 never sends notifications or changes router settings.
 

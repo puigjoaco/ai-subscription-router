@@ -1033,7 +1033,7 @@ function healthRows(ctx) {
   const o = ctx.overview || {}, h = o.health || {}, g = o.gateway || {};
   const gw = g.online === false ? 'down' : g.online !== true ? 'unknown' : h.gateway?.status === 'stale' ? 'stale' : 'healthy';
   const rows = [{name: 'Gateway', tone: healthTone(gw), word: {down: 'Unreachable', unknown: 'Connecting', stale: 'Stale', healthy: 'Online'}[gw] + (gw === 'healthy' && g.gateway_version ? ' · ' + g.gateway_version : '')},
-    {name: 'Codex server', status: h.codex?.status || 'unknown'}];
+    ...h.codex ? [{name: 'Codex server', status: h.codex.status || 'unknown'}] : []];
   const u = h.usage_collection;
   if (u && typeof u === 'object') rows.push({name: 'Usage collection', status: u.status || 'unknown', when: u.last_success_at});
   rows.push({name: 'Backup', status: h.backup?.status || 'unknown', when: h.backup?.last_success_at});

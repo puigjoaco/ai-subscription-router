@@ -84,6 +84,14 @@ class T3HealthTests(unittest.TestCase):
             self.assertEqual(probe.daemon_health(), {'status': 'down'})
             run.assert_called_once()
 
+    def test_codex_daemon_never_set_up_here_has_no_status_but_a_failing_one_does(self):
+        home = Path(self.tmp.name)
+        with patch.object(probe, 'HOME', home), \
+                patch.object(probe.subprocess, 'run', return_value=Mock(returncode=1, stdout=b'')):
+            self.assertIsNone(probe.daemon_health())
+            (home / '.codex/app-server-control').mkdir(parents=True)
+            self.assertEqual(probe.daemon_health(), {'status': 'unknown'})
+
     def test_probe_records_codex_and_t3_side_by_side(self):
         written = {}
         with patch.object(probe, 'read', return_value={}), \

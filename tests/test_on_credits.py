@@ -89,7 +89,10 @@ class OnCreditsTests(unittest.TestCase):
         self.assertNotEqual(availability.classify(refusal, rejected, NOW)['state'], 'on_credits')
         cooldown = dict(unavailable=True, cooldowns=[dict(http_status=503, scope='credential',
                                                           retry_at=usage_adapters.stamp(NOW + 60))])
-        self.assertNotEqual(availability.classify(cooldown, account, NOW)['state'], 'on_credits')
+        # A cooldown hides the credits for a moment; a refusal or an empty balance means they do not pay.
+        exhausted = dict(state='quota_exhausted', retry_at=NOW + 3600, scope='account')
+        self.assertEqual(availability.classify(cooldown, account, NOW), dict(exhausted, cooling=True))
+        self.assertEqual(availability.classify(cooldown, dict(account, usage_credits=dict(balance=0)), NOW), exhausted)
         self.assertEqual(availability.classify(dict(disabled=True), account, NOW)['state'], 'disabled')
         self.assertEqual(availability.classify({}, dict(account, auth_state='sign_in_required'), NOW)['state'],
                          'auth_required')

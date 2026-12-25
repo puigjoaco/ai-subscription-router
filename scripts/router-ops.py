@@ -151,6 +151,8 @@ def daemon_health():
             'CODEX_HOME=' + str(HOME / '.codex'),
             str(HOME / '.local/bin/codex'), 'app-server', 'daemon', 'version'],
             capture_output=True, timeout=8, check=False)
+        if result.returncode and not any((HOME / '.codex').glob('app-server-*')):
+            return None  # The daemon was never set up on this machine: there is nothing to watch.
         data = json.loads(result.stdout) if result.returncode == 0 else {}
         status = data.get('status')
         return {'status': 'healthy' if status == 'running' else

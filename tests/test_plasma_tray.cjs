@@ -43,6 +43,13 @@ test('Claude primary quota exhaustion warns only when its whole provider is unav
     assert.equal(describe(data).attention, true);
     assert.ok(describe(data, 'en').details.includes('No Claude account available right now'));
 });
+test('an account kept in reserve counts as at its limit and warns only when none is left', () => {
+    const data = healthy(); data.health.accounts[1].status = 'paused';
+    assert.equal(describe(data).kind, 'ok');
+    assert.deepEqual(describe(data).details, ['2 cuentas · 1 en su límite']);
+    data.health.accounts[0].status = 'paused';
+    assert.deepEqual(describe(data).details, ['Ninguna cuenta de Codex disponible ahora']);
+});
 test('dashboard failure has priority over gateway down, which has priority over warnings', () => {
     const data = healthy(); data.health.gateway.status = 'down'; data.health.backup.status = 'failed';
     const state = observe(data);

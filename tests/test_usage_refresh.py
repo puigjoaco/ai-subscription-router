@@ -102,15 +102,19 @@ class GatewayBudgetTests(unittest.TestCase):
             dict(kind='five_hour', used=100, resets_at=None),
             dict(kind='seven_day', used=100, resets_at=NOW)], NOW))
 
-    def test_scheduled_read_waits_until_blocked_reset(self):
+    def test_exhausted_claude_account_is_read_every_fifteen_minutes_and_just_after_its_reset(self):
         self.call.return_value['body'] = claude_body(100, reset=NOW + 9000, weekly_reset=NOW + 90000)
-        self.cache.fetch(account(), self.call)
-        self.elapsed = 3599
-        self.cache.fetch(account(), self.call)
-        self.call.assert_called_once()
+        turned_off, off = dict(account(suffix='off'), disabled=True), Mock(return_value=self.call.return_value)
+        for self.elapsed in range(0, 9001, 60):
+            self.cache.fetch(account(), self.call)
+            self.cache.fetch(turned_off, off)
+            # No early look from an hour before the reset on, so nothing can replace or delay the read that follows it.
+            self.assertEqual(self.call.call_count, 1 + min(self.elapsed, 5399) // 900)
+        off.assert_called_once()
         self.elapsed = 9060
         self.call.return_value['body'] = claude_body(10)
         result = self.cache.fetch(account(), self.call)
+        self.assertEqual(self.call.call_count, 7)
         self.assertEqual(result['windows'][0]['used'], 10)
         self.assertEqual(self.cache.entries[('claude', 'claude-a')]['due'], 95460)
 
@@ -184,27 +188,44 @@ class GatewayBudgetTests(unittest.TestCase):
             server.fetch_account(row, call=self.call, cache=self.cache)
             self.assertEqual(self.call.call_count, 1 + self.elapsed // 900)
 
-    def test_codex_refill_failures_retry_before_old_reset_but_obey_backoff(self):
-        row = account('codex')
-        for failure, delay in ((dict(status_code=503), 300), (dict(status_code=200, body={}), 300),
-                               (dict(status_code=429), 3600),
-                               (dict(status_code=429, header={'Retry-After': '7200'}), 7200)):
-            with self.subTest(failure=failure):
-                self.elapsed = 0
-                cache = usage.UsageCache(clock=lambda: self.elapsed, wall_clock=lambda: NOW + self.elapsed,
-                                         jitter=lambda: 0)
-                call = Mock(side_effect=[dict(status_code=200, body=codex_body(reset=NOW+15000)),
-                                         failure, dict(status_code=200, body=codex_body(used=10, reset=NOW+15000))])
-                def poll(at):
-                    self.elapsed = at
-                    cache.check_codex_refill(row, paused=False)
-                    return server.fetch_account(row, call=call, cache=cache)
-                self.assertEqual(poll(0)['windows'][0]['remaining'], 0)
-                self.assertTrue(poll(900)['quota_error'])
-                self.assertTrue(poll(900 + delay - 1)['quota_error'])
-                self.assertEqual(call.call_count, 2)
-                self.assertEqual(poll(900 + delay)['windows'][0]['remaining'], 90)
-                self.assertEqual(call.call_count, 3)
+    def test_refill_failures_retry_before_old_reset_but_obey_backoff_and_provider_waits(self):
+        far = dict(weekly_reset=NOW + 90000)
+        for provider, body, pause in (('codex', codex_body, 0), ('claude', lambda *a: claude_body(*a, **far), 1800)):
+            for failure, delay in ((dict(status_code=503), 300), (dict(status_code=200, body={}), 300),
+                                   (dict(status_code=429), 3600),
+                                   (dict(status_code=429, header={'Retry-After': '7200'}), 7200)):
+                with self.subTest(provider=provider, failure=failure):
+                    self.elapsed, wait = 0, max(delay, pause)  # A missed Claude look doubles its own 15 minutes.
+                    cache = usage.UsageCache(clock=lambda: self.elapsed, wall_clock=lambda: NOW + self.elapsed,
+                                             jitter=lambda: 0)
+                    call = Mock(side_effect=[dict(status_code=200, body=body(100, NOW + 15000)), failure,
+                                             dict(status_code=200, body=body(10, NOW + 15000))])
+                    def poll(at):
+                        self.elapsed = at
+                        cache.check_codex_refill(account(provider), paused=False)
+                        view = (server.fetch_account(account(provider), call=call, cache=cache) if provider == 'codex'
+                                else cache.fetch(account(provider), call))
+                        return view['windows'][0]['remaining'], bool(view.get('quota_error') or view.get('error'))
+                    self.assertEqual(poll(0), (0, False))
+                    self.assertEqual(poll(900), (0, provider == 'codex'))
+                    self.assertEqual(poll(900 + wait - 1), (0, provider == 'codex'))
+                    self.assertEqual(call.call_count, 2)
+                    self.assertEqual(poll(900 + wait), (90, False))
+                    self.assertEqual(call.call_count, 3)
+
+    def test_codex_use_that_no_header_reports_is_read_at_most_every_fifteen_minutes(self):
+        row = dict(account('codex'), success=0, failed=0)
+        self.call.return_value['body'] = codex_body(10, reset=NOW + 150000, secondary_reset=NOW + 500000)
+        def poll():
+            self.cache.check_codex_refill(row, paused=False)
+            server.fetch_account(row, call=self.call, cache=self.cache)
+            return self.call.call_count
+        for self.elapsed in range(0, 43200, 60):
+            row['success'] += 5
+            self.assertEqual(poll(), 1 + self.elapsed // 960)  # Due after 900 seconds, on the next one-minute poll.
+        # Once idle, a single read settles the last requests.
+        busy = self.call.call_count
+        self.assertEqual({poll() for self.elapsed in range(43200, 86400, 60)}, {busy + 1})
 
     def test_codex_refill_tracks_the_endpoint_and_matching_workspace(self):
         row = dict(account('codex'), chatgpt_account_id='first')

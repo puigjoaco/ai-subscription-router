@@ -163,7 +163,8 @@ function describe(state, now, lang, url) {
             providers[provider].total++;
             if (account.status === 'healthy') providers[provider].usable++;
             var name = account.email || account.key || providerName(provider);
-            if (account.status === 'limited') {
+            // "paused": the router keeps a spent account in reserve while another one serves.
+            if (account.status === 'limited' || account.status === 'paused') {
                 limited++;
             } else if (account.status === 'sign_in_required') {
                 warnings.push(t('signIn', {account: name, provider: providerName(provider)}));
