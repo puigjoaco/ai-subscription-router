@@ -16,6 +16,8 @@ PRIMARY = ('five_hour', 'seven_day')
 LOW_PREFIX = 'claude:low:'
 OUT_KEY = 'claude:out'
 RESET_TOLERANCE = 300
+# Allowance only falls within a period, so a later reading this high means the provider restored it early.
+RESTORED = 20
 
 
 def number(value):
@@ -56,6 +58,7 @@ def validate_notice(key, notice):
                 or key != LOW_PREFIX + warning['id']
                 or not number(warning.get('resets_at')) or warning['resets_at'] < 0
                 or left(warning) is None or type(notice.get('banner_dismissed', False)) is not bool
+                or not number(notice.get('restored', 0))
                 or not isinstance(notice.get('aliases', []), list)
                 or any(not isinstance(alias, str) or len(alias) != 24
                        or any(c not in '0123456789abcdef' for c in alias)
@@ -83,10 +86,12 @@ def model_key(row):
     return str(model or '').casefold()
 
 
+def same_limit(a, b):
+    return all(a.get(k) == b.get(k) for k in ('account_id', 'kind')) and model_key(a) == model_key(b)
+
+
 def same_period(a, b):
-    return (all(a.get(k) == b.get(k) for k in ('account_id', 'kind'))
-            and model_key(a) == model_key(b)
-            and number(a.get('resets_at')) and number(b.get('resets_at'))
+    return (same_limit(a, b) and number(a.get('resets_at')) and number(b.get('resets_at'))
             and abs(a['resets_at'] - b['resets_at']) <= RESET_TOLERANCE)
 
 
@@ -118,15 +123,17 @@ def project(gateway, watched, history, now):
         accounts.append((account, observed))
     ids = {account_id(a): a for a, _ in accounts}
     history = coalesce_history(history)
-    low = {}
+    low, noticed, restored = {}, {}, {}
     for key, notice in history.items():
         row = notice.get('warning')
-        if not key.startswith(LOW_PREFIX) or not isinstance(row, dict) or row['resets_at'] <= now:
+        if (not key.startswith(LOW_PREFIX) or not isinstance(row, dict) or row['resets_at'] <= now
+                or notice.get('restored')):
             continue
         account = ids.get(row['account_id'])
         if authoritative and (account is None or account.get('routing_enabled') is False):
             continue
         low[row['id']] = dict(copy.deepcopy(row), dismissed=bool(notice.get('banner_dismissed')))
+        noticed[row['id']] = usage.epoch(row.get('measured_at')) or notice['created_at']
     blocked, ready, enabled = [], [], []
     for account, observed in accounts:
         identity = account_id(account)
@@ -139,17 +146,25 @@ def project(gateway, watched, history, now):
             for window in valid:
                 reset = usage.epoch(window.get('resets_at'))
                 remaining = left(window)
+                row = dict(account_id=identity, email=email, limit=label(window),
+                           kind=window.get('kind'), model=window.get('model'),
+                           remaining=remaining, resets_at=reset, measured_at=window.get('measured_at'))
+                measured = usage.epoch(row['measured_at'])
+                if remaining >= RESTORED:
+                    # A reading from before the last low one, kept by another source, must not hide the shortage.
+                    for r in [r for r in low.values() if same_limit(r, row) and measured > noticed.get(r['id'], math.inf)]:
+                        restored[low.pop(r['id'])['id']] = measured
                 if remaining >= 10 or reset is None:
                     continue
                 # Match persisted legacy IDs by fields before generating a new identity.
-                row = dict(account_id=identity, email=email, limit=label(window),
-                           kind=window.get('kind'), model=window.get('model'),
-                           remaining=remaining, resets_at=reset)
                 old = next((r for r in low.values() if same_period(r, row)), None)
                 if old is None:
-                    old = next((n['warning'] | {'dismissed': bool(n.get('banner_dismissed'))}
-                                for k, n in history.items()
-                                if k.startswith(LOW_PREFIX) and same_period(n['warning'], row)), {})
+                    past = next((n for k, n in history.items()
+                                 if k.startswith(LOW_PREFIX) and same_period(n['warning'], row)), {})
+                    if measured <= past.get('restored', 0):
+                        continue  # Nor can it bring the shortage back.
+                    old = past.get('warning', {}) | {
+                        'dismissed': bool(past.get('banner_dismissed')) and 'restored' not in past}
                 row_id = old.get('id') or hashlib.sha256(json.dumps([identity, window.get('kind'),
                     model_key(row), float(reset)], separators=(',', ':')).encode()).hexdigest()[:24]
                 # Keep the period's anchor reset; jitter must not walk into another period.
@@ -208,7 +223,7 @@ def project(gateway, watched, history, now):
     order = {account_id(a): i for i, (a, _) in enumerate(accounts)}
     rows = sorted(low.values(), key=lambda r: (order.get(r['account_id'], len(order)),
                   0 if r['kind'] == 'five_hour' else 1 if r['kind'] == 'seven_day' else 2, r['limit']))
-    return dict(low=rows, out=out, recovered=ready[0] if was_out and not out and authoritative and ready else None)
+    return dict(low=rows, restored=restored, out=out, recovered=ready[0] if was_out and not out and authoritative and ready else None)
 
 
 def duration(reset, now):

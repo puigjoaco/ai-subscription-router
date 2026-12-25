@@ -181,8 +181,10 @@ inference, service restart, configuration change or deployment was performed.
 Claude allowance warnings use `gateway.claude_warnings`, projected server-side
 from the same validated usage windows and routing identities. An enabled account
 with any limit below 10% contributes one amber row per limit and reset period.
-The row survives stale, missing, failed, or newer positive readings until its
-reset, routing is turned off, or its account is removed. The red alert replaces
+The row survives stale, missing, failed or older readings, and small rises, until its
+reset, routing is turned off, or its account is removed. Within a period allowance only
+falls, so a reading taken after the last low one with at least 20% left means the
+provider restored it early, and ends the row. The red alert replaces
 amber when every routing-enabled account is blocked by a primary limit or
 account unavailability; model limits alone never trigger it. Unknown observations
 cannot start an all-out episode or end an existing one. A retained countdown says
@@ -199,14 +201,16 @@ and auth index, limit/model and reset period. Resets within five minutes of the
 original reset belong to the same period; the oldest saved ID and reset remain
 the anchor. Legacy duplicate records collapse on the next write, preserving any
 banner dismissal and consumed notification state. Old IDs remain dismissal aliases.
-Crossing from low to zero cannot rearm a dismissed banner or a notification.
+Crossing from low to zero cannot rearm a dismissed banner or a notification. Running
+low again after an early restore does both, but only from a reading taken after it.
 Dismissal persistence failures roll back memory and return HTTP 503 for the UI
 to show “Warning not dismissed. Try again.” The device proxy permits the exact
 POST dismissal route with its existing same-origin protections and strict JSON
 validation; it is UI state available from the phone. All-out episode IDs and their notice
 keys are episode-owned rather than reset-derived, so reset jitter never rearms them.
 
-Claude low notices are normal urgency and occur once per period. All-out notices
+Claude low notices are normal urgency and occur once per period, or again after an early
+restore. All-out notices
 are critical, occur once per episode, and suppress low notices first observed in
 the same check. Fresh recovery adds one normal “Claude ready again · you can
 switch back” notice. New Claude notices include the desktop’s local clock time

@@ -229,7 +229,8 @@ def install_files(claude_watch_only=False, account_access_only=False, t3_usage_o
             continue
         name = 'personal-codex-router-' + suffix
         files.append((ROOT / 'scripts' / name, USER_UNIT_DIR / name, 0o644))
-    files.append((ROOT / 'scripts/router-preview.py', Path('/usr/local/bin/router-preview'), 0o755))
+    files += [(ROOT / 'scripts' / (name + '.py'), Path('/usr/local/bin') / name, 0o755)
+              for name in ('router-preview', 'router-quota')]
     if claude_watch_only:
         files = [(source, dest, mode) for source, dest, mode in files
                  if dest.is_relative_to(DEST / 'dashboard') or dest in (

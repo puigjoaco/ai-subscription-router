@@ -303,13 +303,52 @@ class ClaudeWarningsTests(unittest.TestCase):
                 self.assertEqual(self.update()['low'], [])
                 self.assertEqual(self.items('claude_low'), [])
 
-    def test_stale_failed_invalid_or_newer_positive_readings_never_clear_low(self):
+    def test_early_restore_clears_low_and_a_second_shortage_notifies_again(self):
+        def read(value, seconds, **changes):
+            remaining(self.gateway, value)
+            window(self.gateway).update({'measured_at': usage.stamp(NOW + seconds), **changes})
+            self.now = NOW + seconds
+            self.gateway['checked_at'] = usage.stamp(self.now)
+            self.gateway['claude_accounts'][0]['_gateway_usage']['checked_at'] = usage.stamp(self.now)
+            return self.update()['low']
+
+        row = read(0, 0)[0]
+        self.store.dismiss_claude([row['id']], self.gateway, self.now)
+        first = self.items('claude_low')[0]['id']
+        self.assertEqual(len(read(12, 60)), 1)  # Rounding between readings is not a restore.
+        # Rows saved before this rule carry no reading time; the notice's own time is enough.
+        self.store.rows[warnings.LOW_PREFIX + row['id']]['warning'].pop('measured_at')
+        older = copy.deepcopy(self.gateway)
+        older['claude_warnings'] = dict(low=[row], out=None, recovered=None)
+        self.assertEqual(read(100, 120), [])
+        self.assertEqual(self.items('claude_low'), [])
+        # A snapshot taken before the restore can be applied after it.
+        self.store.update(older, self.now)
+        self.assertEqual((self.project()['low'], self.items('claude_low')), ([], []))
+        self.store = operations.NoticeStore(self.path, self.directory)
+        self.assertEqual(read(15, 180), [])
+        self.assertEqual(read(0, 200, measured_at=usage.stamp(NOW + 90)), [])  # Measured before the restore.
+        again = read(4, 240)[0]
+        self.assertEqual((again['id'], again['dismissed'], again['remaining']), (row['id'], False, 4))
+        second = self.items('claude_low')
+        self.assertEqual(len(second), 1)
+        self.assertNotEqual(second[0]['id'], first)
+        self.assertIn('4% left', second[0]['message'])
+        self.assertEqual([r['id'] for r in read(3, 300)], [row['id']])
+        self.assertEqual(self.items('claude_low')[0]['id'], second[0]['id'])
+        # A reading taken after the notice but before the last low one is old news.
+        self.assertEqual(len(read(90, 330, measured_at=usage.stamp(NOW + 270))), 1)
+        # A reset that also moves the deadline ends the old period too.
+        self.assertEqual(read(100, 360, resets_at=NOW + 18360), [])
+
+    def test_stale_failed_invalid_or_older_positive_readings_never_clear_low(self):
         remaining(self.gateway, 8)
         row = self.update()['low'][0]
         for change in ('positive', 'invalid', 'failed', 'missing', 'offline'):
             with self.subTest(change=change):
                 if change == 'positive':
                     remaining(self.gateway, 80)
+                    window(self.gateway)['measured_at'] = usage.stamp(NOW - 60)
                 elif change == 'invalid':
                     window(self.gateway)['invalid_reset'] = True
                 elif change == 'failed':

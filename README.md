@@ -136,7 +136,7 @@ Installation files and private state:
 | `/etc/cliproxyapi/config.yaml`, `dashboard-management-key`, `static/management.html` | Existing gateway config gains the hashed management secret; activation creates the private key (0640) and pinned panel. |
 | `~/.config/personal-codex-router/management-key` | Desktop user's private management-key copy (0600). |
 | `/var/lib/cliproxyapi/auth/` | Provider credentials created by account sign-in; never commit or share them. |
-| `/opt/personal-codex-router/`, `/etc/systemd/system/personal-codex-router-*`, `~/.config/systemd/user/personal-codex-router-*`, `/usr/local/bin/router-preview` | Installed helpers, dashboard and units. |
+| `/opt/personal-codex-router/`, `/etc/systemd/system/personal-codex-router-*`, `~/.config/systemd/user/personal-codex-router-*`, `/usr/local/bin/router-preview`, `/usr/local/bin/router-quota` | Installed helpers, dashboard and units. |
 | `/var/lib/personal-codex-router/`, `/var/lib/personal-codex-router-routing/`, `/var/lib/personal-codex-router-ops/`, `/var/lib/personal-codex-router-watch/` | Usage SQLite/spool, controls, routing choices, health and watch snapshots created as services run. |
 | `~/.local/state/personal-codex-router/`, `/run/personal-codex-router-move-request/` | Private Claude operation state/socket and temporary conversation-move requests. |
 | `/var/lib/cliproxyapi-dashboard-backups/`, `/var/lib/personal-codex-router-backups/`, `docs/activation.json` | Activation/deployment backups and activation manifest. Backups contain secrets; keep them private and off the repo. |
@@ -170,6 +170,8 @@ Unknown allowance is shown as unavailable. Refresh failures preserve and label t
 ## Everyday access
 
 Open `http://127.0.0.1:8320/` on the gateway machine. The dashboard relies on the local/private connection for access and needs no management-key login; raw management routes and upstream tokens are not forwarded to its browser. For other computers, use SSH forwarding or the optional [private preview](docs/private-previews.md). A `.localhost` address always refers to the device opening it.
+
+From a terminal or an agent, `router-quota` prints the allowance left, its reset and the status of every account, one line per limit and without emails; `--json` prints the same rows for scripts. Before the next install, run it from the checkout: `python3 scripts/router-quota.py`. An account at 0% that says `on credits` still serves requests, unless it is also cooling down.
 
 Advanced management is the separate pinned Management Center at `http://127.0.0.1:8317/management.html`. Its key is stored at `~/.config/personal-codex-router/management-key`; it is different from a gateway client key. Automatic panel updates are disabled.
 

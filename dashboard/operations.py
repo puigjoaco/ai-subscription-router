@@ -876,6 +876,8 @@ class NoticeStore:
             old = next((n for k, n in self.rows.items() if k.startswith(claude_warnings.LOW_PREFIX)
                         and claude_warnings.same_period(n['warning'], warning)), None)
             if old:
+                if 'restored' in old and (usage_adapters.epoch(warning.get('measured_at')) or 0) <= old['restored']:
+                    continue  # This snapshot is older than the restore already saved.
                 warning.update(id=old['warning']['id'], resets_at=old['warning']['resets_at'])
             current_low[warning['id']] = warning
         state['low'] = list(current_low.values())
@@ -888,10 +890,15 @@ class NoticeStore:
                 row['active'] = now - row['created_at'] < 86400
             if key.startswith(claude_warnings.LOW_PREFIX):
                 row['active'] = key in current
+                if row['warning']['id'] in state.get('restored', {}):
+                    row['restored'] = state['restored'][row['warning']['id']]
         for key, warning in current.items():
             row = self.rows.get(key)
-            if row is None:
-                row = dict(id=warning['id'], created_at=now, dismissed=False,
+            if row is None or 'restored' in row:
+                # Running low again after an early restore is a new episode, so it needs a new delivery ID.
+                identity = (warning['id'] if row is None else
+                            hashlib.sha256((key + ':' + str(now)).encode()).hexdigest()[:24])
+                row = dict(id=identity, created_at=now, dismissed=False,
                            **claude_warnings.low_notice(warning, now))
                 self.rows[key] = row
                 # Consume a coincident low notice permanently for this period.

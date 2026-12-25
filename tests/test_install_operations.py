@@ -402,7 +402,8 @@ class InstallOperationsTests(unittest.TestCase):
                         self.assertIn(installer.DEST / name, destinations)
         self.assertTrue(all(source.is_file() for source in sources))
         self.assertEqual(len(files), len(destinations))
-        self.assertIn(Path('/usr/local/bin/router-preview'), destinations)
+        for name in ('router-preview', 'router-quota'):
+            self.assertIn(Path('/usr/local/bin') / name, destinations)
 
     def test_dashboard_discovery_includes_new_assets_and_excludes_caches(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
