@@ -462,10 +462,13 @@ def validate(state, version):
     """Run the gates this version has not passed yet, recording each pass for the dashboard; True when it has them all."""
     validated = {v: names for v, names in state.get('validated', {}).items() if (OPT / v).exists()}
     validated[version] = [name for name in GATES if name in validated.get(version, []) or gate(name, version)]
-    if validated != state.get('validated'):
-        state['validated'] = validated
+    passed = len(validated[version]) == len(GATES)
+    # A later pass withdraws the notice of the earlier miss.
+    events = [e for e in state.get('events', []) if not (passed and e.get('outcome') == 'not_validated' and e.get('to') == version)]
+    if (validated, events) != (state.get('validated'), state.get('events', [])):
+        state.update(validated=validated, events=events)
         save_state(state)
-    return len(validated[version]) == len(GATES)
+    return passed
 
 
 # ---- State ----

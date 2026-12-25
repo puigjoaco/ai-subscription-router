@@ -424,7 +424,7 @@ class AddAccountsTests(unittest.TestCase):
     def test_replacement_and_ambiguous_inventory(self):
         original = self.gateway.row()
         handle = self.start()
-        original['updated_at'] = 'after'
+        original['modtime'] = 'after'
         self.gateway.status = 'ok'
         self.assertTrue(self.adds.status(handle)['account']['replaced'])
         handle = self.start()
@@ -433,6 +433,24 @@ class AddAccountsTests(unittest.TestCase):
         result = self.adds.status(handle)
         self.assertEqual(result['state'], 'ok')
         self.assertNotIn('account', result)
+
+    def test_traffic_on_other_accounts_does_not_hide_which_one_signed_in(self):
+        rows = [self.gateway.row(), self.gateway.row('second.json', index='second')]
+        for row in rows:
+            row.update(modtime='before', updated_at='before')
+        for renewed, expected in ((False, 'second.json'), (True, None)):  # A renewal of the other one is still ambiguous.
+            with self.subTest(renewed=renewed):
+                self.gateway.status = 'wait'
+                handle = self.start()
+                for row in rows:
+                    row['updated_at'] = f'request {renewed}'
+                rows[1]['modtime'] = f'sign-in {renewed}'
+                if renewed:
+                    rows[0]['modtime'] = 'renewal'
+                self.gateway.status = 'ok'
+                self.changed.reset_mock()
+                self.assertEqual((self.adds.status(handle).get('account') or {}).get('key'), expected)
+                self.assertEqual((self.changed.call_args.args[0] or {}).get('name'), expected)
 
     def test_all_browser_callbacks_validated_and_forwarded_as_data(self):
         for provider in ('claude', 'codex'):

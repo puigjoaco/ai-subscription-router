@@ -81,6 +81,7 @@ MOVE_THROTTLE = {'created_at': None}
 MOVE_MIN_SECONDS = MOVE_TTL_READ + MOVE_RESULT_WAIT + MOVE_RELOAD_WAIT + MOVE_TTL_READ
 BILLING = Path('/var/lib/personal-codex-router/billing.json')
 LAYOUT = Path('/var/lib/personal-codex-router/layout.json')
+SIGN_INS = Path('/var/lib/personal-codex-router/claude-sign-ins.json')
 LAYOUT_WRITE_LOCK = threading.Lock()
 LAYOUT_WARNING_LOCK = threading.Lock()
 LAYOUT_WARNING_LOGGED = False
@@ -398,6 +399,15 @@ def billing_records():
         records = data.get('accounts', {}) if isinstance(data, dict) else {}
         return records if isinstance(records, dict) else {}
     except (OSError, ValueError):
+        return {}
+
+
+def claude_sign_ins():
+    """When each Claude account last signed in from this dashboard, by credential file."""
+    try:
+        data = json.loads(SIGN_INS.read_text())
+        return {name: at for name, at in data.items() if usage_adapters.number(at)}
+    except (OSError, ValueError, AttributeError):
         return {}
 
 
@@ -1024,6 +1034,10 @@ class GatewayState:
             self.usage_cache.signed_in(signed_in)
             if signed_in.get('type') == 'claude':
                 self.profiles.cache.signed_in(signed_in)
+                try:
+                    fast_mode.write_json(SIGN_INS, {**claude_sign_ins(), signed_in['name']: time.time()}, 0o600)
+                except OSError:
+                    logging.warning('Could not save the date of a Claude sign-in')
         # Invalidate the normal refresh throttle; the existing fetch owns publication.
         with self.lock:
             self.last_attempt = 0
@@ -1633,10 +1647,13 @@ class GatewayState:
         with self.lock:
             result = {**copy.deepcopy(self.data), 'refreshing': self.running}
             ends = self.sign_in_ends
+        signed_in = claude_sign_ins()
         # Applied here because several reads publish these rows. Until its end the account still serves.
         for row in result.get('inventory', []):
             if row.get('auth_index') in ends:
                 row['sign_in_until'] = ends[row['auth_index']]
+            if row.get('name') in signed_in:
+                row['signed_in_at'] = signed_in[row['name']]
         for account in result.get('claude_accounts', []):
             if ends.get(account.get('auth_index'), math.inf) <= time.time():
                 account['auth_state'] = 'sign_in_required'

@@ -111,6 +111,11 @@ class BackupTests(unittest.TestCase):
                 patch.object(Path, 'glob', return_value=[]):
             self.assertNotIn(backup.USAGE_SPOOL, backup.sources())
 
+    def test_claude_sign_in_dates_are_backed_up(self):
+        with patch.object(Path, 'exists', return_value=True), patch.object(Path, 'is_symlink', return_value=False), \
+                patch.object(Path, 'glob', return_value=[]):
+            self.assertIn(Path('/var/lib/personal-codex-router/claude-sign-ins.json'), backup.sources())
+
     def test_credit_spending_controls_are_optional_private_backup_source(self):
         controls = Path('/var/lib/personal-codex-router/credit-spending-controls.json')
         for present, symlinked in ((True, False), (False, False), (True, True)):

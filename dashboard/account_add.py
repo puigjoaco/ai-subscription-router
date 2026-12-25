@@ -66,8 +66,8 @@ def catalog(version):
 
 
 def fingerprint(row):
-    # Ignore request counters, cooldowns and quota reads, which change without sign-in.
-    fields = ('name', 'auth_index', 'email', 'label', 'type', 'updated_at', 'modified_at',
+    # Ignore request counters, cooldowns, quota reads and updated_at, which change without sign-in.
+    fields = ('name', 'auth_index', 'email', 'label', 'type', 'modified_at',
               'modtime', 'size', 'last_refresh', 'last_refresh_at', 'id_token')
     return hashlib.sha256(json.dumps({k: row.get(k) for k in fields}, sort_keys=True).encode()).hexdigest()
 

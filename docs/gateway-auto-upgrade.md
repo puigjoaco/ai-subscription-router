@@ -37,6 +37,7 @@ happens at the next boot. The root oneshot
      plugin needs ABI 1). An unreadable ABI is logged and retried next run without a notice.
 6. Runs the [isolated gates](#isolated-gates) on the new version. If it does not pass them all, it is
    not switched to: it stays staged, one notice per version says so, and the next run checks it again.
+   Passing later withdraws that notice.
    The running version gets the same check at the start of every run while its record is incomplete,
    even if GitHub cannot be reached.
 7. Waits for idle until 07:30 at the latest (`--until`; at most `--wait-minutes`, default 180).

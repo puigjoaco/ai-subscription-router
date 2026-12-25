@@ -617,6 +617,11 @@ def release_version(value):
     return tuple(map(int, match.groups())) if match else None
 
 
+# Claude stops renewing a sign-in after a time it does not announce. On two computers: 28.5 and 29.2 days still
+# worked, 28.7 and 29.4 did not.
+CLAUDE_SIGN_IN = 28 * 86400
+
+
 def candidates(gateway, now, usage=None, release=None, upgrade=None):
     result = {}
     # Outcomes of scripts/upgrade-gateway.py (upgraded, rolled back, needs a manual upgrade) for a week.
@@ -635,13 +640,18 @@ def candidates(gateway, now, usage=None, release=None, upgrade=None):
         result['gateway:release:' + latest] = dict(email='Gateway', kind='gateway_release', urgency='normal',
             message=f'Gateway {latest} is available (running {current.removeprefix("v")})')
     for row in gateway.get('inventory', []):
+        provider = NAMES.get(row.get('type'), row.get('type'))
         if until := row.get('sign_in_until'):
-            provider = NAMES.get(row.get('type'), row.get('type'))
             # The end date tells this refusal from a later one on the same account.
             result[f'reauth:{row.get("name")}:{until:.0f}'] = dict(
                 email=row.get('email') or provider, kind='sign_in', urgency='critical',
                 message=f'{provider} needs a new sign-in · ' + (
                     f'works until {claude_warnings.clock(until, now)}' if until > now else 'it stopped working'))
+        # Past that margin the date is wrong: the account signed in again somewhere else.
+        elif row.get('signed_in_at') and abs(now - (end := row['signed_in_at'] + CLAUDE_SIGN_IN)) <= 3 * 86400:
+            result[f'signin-age:{row.get("name")}:{row["signed_in_at"]:.0f}'] = dict(
+                email=row.get('email') or provider, kind='sign_in', urgency='normal',
+                message=f'{provider} sign-in ends around {dt.datetime.fromtimestamp(end):%b %-d} · sign in again before then')
     if usage and usage['status'] != 'healthy':
         result['usage:collection'] = {'email': 'Usage collection', 'kind': 'usage_collection',
                                       'message': ' '.join(usage['issues']) or 'Usage collection health is unknown.'}

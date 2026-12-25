@@ -342,12 +342,14 @@ class UpgradeDecisionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(upgrade, 'OPT', Path(directory)), \
                 patch.object(upgrade, 'save_state') as save, patch.object(upgrade, 'gate') as gate:
             (Path(directory) / '8.1.37').mkdir()
-            state = {'validated': {'8.1.20': ['signin', 'moves']}}
+            missed, other = dict(outcome='not_validated', to='8.1.37'), dict(outcome='not_validated', to='8.1.36')
+            state = {'validated': {'8.1.20': ['signin', 'moves']}, 'events': [other, missed]}
             gate.side_effect = lambda name, version: name == 'signin'
             self.assertFalse(upgrade.validate(state, '8.1.37'))
-            self.assertEqual(state['validated'], {'8.1.37': ['signin']})
+            self.assertEqual((state['validated'], state['events']), ({'8.1.37': ['signin']}, [other, missed]))
             gate.side_effect = lambda name, version: True
             self.assertTrue(upgrade.validate(state, '8.1.37'))
+            self.assertEqual(state['events'], [other])  # The notice of the earlier miss goes away.
             self.assertEqual([c.args[0] for c in gate.call_args_list], ['signin', 'moves', 'moves'])
             self.assertTrue(upgrade.validate(state, '8.1.37'))
             self.assertEqual((gate.call_count, save.call_count), (3, 2))

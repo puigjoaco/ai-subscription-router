@@ -475,6 +475,31 @@ class OperationsTests(unittest.TestCase):
         later, = update(90000, self.now + 99000)
         self.assertNotEqual(later['id'], first['id'])
 
+    def test_a_claude_sign_in_about_to_end_is_announced_once_days_before(self):
+        self.account['billing'] = {}
+        row, day = dict(name='claude-a.json', type='claude', email='a@example.test', auth_index='c', signed_in_at=self.now), 86400
+        self.gateway['inventory'] = [row, dict(row, name='claude-b.json', auth_index='d', signed_in_at=self.now + 20 * day)]
+        store = ops.NoticeStore(self.path / 'notices.json', self.path)
+
+        def update(days, **changes):
+            row.update(changes)
+            self.gateway['checked_at'] = ops.usage_adapters.stamp(self.now + days * day)
+            store.update(self.gateway, self.now + days * day)
+            return store.view()['items']
+
+        self.assertEqual(update(24.9), [])
+        first, = update(25)
+        self.assertEqual((first['email'], first['kind'], first['urgency']), ('a@example.test', 'sign_in', 'normal'))
+        self.assertRegex(first['message'], r'^Claude sign-in ends around [A-Z][a-z]{2} \d{1,2} · sign in again before then$')
+        store = ops.NoticeStore(store.path, self.path)
+        self.assertEqual([n['id'] for n in update(28.4)], [first['id']])
+        self.assertEqual(update(31.1), [])  # Never refused, so that date no longer holds.
+        refused, = update(28.6, sign_in_until=self.now + 29 * day)  # The refusal itself takes its place.
+        self.assertEqual((refused['urgency'], refused['id'] == first['id']), ('critical', False))
+        del row['sign_in_until']
+        self.assertEqual(update(29, signed_in_at=self.now + 28.9 * day), [])  # Signed in again.
+        self.assertEqual([n['email'] for n in update(45)], ['a@example.test'])  # The other account's turn.
+
     def test_signin_is_deduplicated_across_retries_restart_dismissal_and_outages(self):
         self.account['billing'] = {}
         self.account['auth_state'] = 'sign_in_required'

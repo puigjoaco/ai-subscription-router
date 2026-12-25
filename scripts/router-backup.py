@@ -120,6 +120,7 @@ def sources():
     # The policy is regenerated from controls; plugin status is process liveness.
     optional = desktop_sources + [Path('/var/lib/personal-codex-router/fast-mode-controls.json'), USAGE_SPOOL, Path('/var/lib/personal-codex-router/billing.json'),
                 Path('/var/lib/personal-codex-router/notifications.json'),
+                Path('/var/lib/personal-codex-router/claude-sign-ins.json'),
                 Path('/var/lib/personal-codex-router-ops/desktop-delivery.json'),
                 Path('/var/lib/personal-codex-router-routing/baseline.json'),
                 Path('/etc/personal-codex-router'), Path('/etc/tailscale/host-guard.nft'),

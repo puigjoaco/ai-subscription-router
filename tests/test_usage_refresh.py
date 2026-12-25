@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import stat
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -414,6 +415,8 @@ class RefreshHTTPTests(unittest.TestCase):
             wall_clock=lambda: NOW + self.elapsed, jitter=lambda: 0)
         self.state.data.update(inventory=providers.inventory_view(self.rows), online=True)
         self.response = dict(status_code=200, body=claude_body())
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
         self.calls = []
         self.profile_calls = []
         def call(path, body=None, **kwargs):
@@ -430,7 +433,8 @@ class RefreshHTTPTests(unittest.TestCase):
                     return dict(status_code=200, body=dict(config=dict(monthlyLimit=100, used=10)))
                 return copy.deepcopy(self.response)
             raise AssertionError('Unexpected mocked gateway route')
-        for obj, name, value in ((server, 'api', call), (server, 'watch_accounts', lambda: []),
+        for obj, name, value in ((server, 'api', call), (server, 'SIGN_INS', Path(state.name) / 'sign-ins.json'),
+                                  (server, 'watch_accounts', lambda: []),
                                   (server, 'billing_records', lambda: {}),
                                   (server, 'preference_status', lambda *a, **kw: {}),
                                   (server.routing_policy, 'routing_linked', lambda: False),
@@ -495,6 +499,24 @@ class RefreshHTTPTests(unittest.TestCase):
         self.assertEqual(reads(self.state.after_reset, 200), 0)
         self.assertEqual(reads(signins.changed, 200), 1)
         self.assertEqual(self.state.usage_cache.cached(row)['status'], 'ok')
+
+    def test_a_claude_sign_in_keeps_its_date_for_the_notice(self):
+        claude, codex = self.rows[1], self.rows[0]
+        dates = lambda: {r['name']: r['signed_in_at'] for r in self.state.snapshot()['inventory'] if 'signed_in_at' in r}
+        self.assertEqual(dates(), {})
+        with patch.object(self.state, 'refresh'):
+            for at, row in ((NOW, claude), (NOW + 60, codex), (NOW + 120, claude)):
+                with patch.object(server.time, 'time', return_value=at):
+                    self.state.accounts_changed(row)
+            self.assertEqual(dates(), {claude['name']: NOW + 120})
+            self.assertEqual(stat.S_IMODE(server.SIGN_INS.stat().st_mode), 0o600)
+            for broken in ('{', '[1]', '{"' + claude['name'] + '": "soon"}'):
+                server.SIGN_INS.write_text(broken)
+                self.assertEqual(dates(), {})
+            # A sign-in still counts when its date cannot be saved.
+            with patch.object(server.fast_mode, 'write_json', side_effect=OSError()), self.assertLogs(level='WARNING'):
+                self.state.accounts_changed(claude)
+            self.assertEqual(self.state.refresh.call_count, 4)
 
     def test_adding_a_claude_account_again_clears_its_profile_backoff_too(self):
         row, cache, call = self.rows[1], self.state.profiles.cache, Mock(return_value=dict(status_code=401))
