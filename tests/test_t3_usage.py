@@ -398,7 +398,7 @@ class CacheIntegrationTests(unittest.TestCase):
                     'plan_type': 'pro', 'rate_limit': {'primary_window': {'used_percent': 37, 'reset_at': NOW + 2000}}})}))
             app.account_access.AccountAccess().project(file, account)
             state = object.__new__(app.GatewayState)
-            state.lock, state.running = threading.Lock(), False
+            state.lock, state.running, state.sign_in_ends = threading.Lock(), False, {}
             state.notices = app.NoticeStore(root / 'notices.json', root)
             state.models_cache = app.providers.ModelsCache()
             state.profiles = app.subscriptions.Profiles(wall_clock=lambda: NOW)

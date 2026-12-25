@@ -1003,6 +1003,7 @@ class GatewayState:
                 rows, provider, key, call, self.usage_cache, self.credit_spending))
         self.running = False
         self.last_attempt = 0
+        self.sign_in_ends = {}
         self.account_updates = {}
         self.data = {'online': None, 'checked_at': None, 'accounts': [], 'routing': {}, 'error': None,
                      'move_available': False}
@@ -1464,6 +1465,19 @@ class GatewayState:
             with self.lock:
                 self.running = False
 
+    def read_sign_in_ends(self):
+        """When each sign-in the provider refused to renew stops working, by account.
+
+        The gateway learns of a refusal hours before the current token ends."""
+        try:
+            ends = {row['auth_index']: end for row in api('/v8/management/credentials')['files']
+                    if row.get('requires_sign_in') is True
+                    and (end := usage_adapters.epoch(row.get('access_token_expires_at')))}
+        except Exception:
+            return  # Keep the last answer; a gateway without this list never gives one.
+        with self.lock:
+            self.sign_in_ends = ends
+
     def _fetch_locked(self):
         try:
             with self.lock:
@@ -1471,6 +1485,7 @@ class GatewayState:
             # Date the priority read before quota polling can delay publication.
             priority_checked_at = utcnow()
             all_files = routing_policy.inventory_snapshot(api)
+            self.read_sign_in_ends()
             claude_accounts = claude_routing_projection(all_files, priority_checked_at)
             files = [f for f in all_files if f.get('type') == 'codex']
             self.credit_spending.prune(files)
@@ -1605,6 +1620,14 @@ class GatewayState:
     def snapshot(self):
         with self.lock:
             result = {**copy.deepcopy(self.data), 'refreshing': self.running}
+            ends = self.sign_in_ends
+        # Applied here because several reads publish these rows. Until its end the account still serves.
+        for row in result.get('inventory', []):
+            if row.get('auth_index') in ends:
+                row['sign_in_until'] = ends[row['auth_index']]
+        for account in result.get('claude_accounts', []):
+            if ends.get(account.get('auth_index'), math.inf) <= time.time():
+                account['auth_state'] = 'sign_in_required'
         result['account_models'] = self.models_cache.view(result.get('inventory', []))
         codex_catalog.attach_access(result['accounts'])
         result['pool'] = pool_status(result)

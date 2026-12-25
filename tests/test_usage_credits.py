@@ -123,7 +123,7 @@ class UsageCreditsTests(unittest.TestCase):
     def test_public_snapshot_and_overview_projection_keep_credits_out_of_hub_and_notices(self):
         account = self.fetch()
         state = object.__new__(server.GatewayState)
-        state.lock, state.running = threading.Lock(), False
+        state.lock, state.running, state.sign_in_ends = threading.Lock(), False, {}
         state.data = dict(online=True, checked_at=usage.stamp(NOW), accounts=[account], claude_accounts=[])
         state.models_cache = server.providers.ModelsCache()
         state.profiles = Mock()

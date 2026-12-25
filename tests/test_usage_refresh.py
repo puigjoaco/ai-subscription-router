@@ -312,6 +312,42 @@ class GatewayBudgetTests(unittest.TestCase):
 
 
 class RefreshHTTPTests(unittest.TestCase):
+    def test_a_refused_renewal_survives_other_reads_and_signs_out_when_its_token_ends(self):
+        claude = next(row for row in self.rows if row['type'] == 'claude')
+        refused = dict(files=[dict(auth_index=claude['auth_index'], requires_sign_in=True, access_token_expires_at=usage.stamp(NOW + 3600)),
+                              dict(auth_index='codex', requires_sign_in=False, access_token_expires_at=usage.stamp(NOW + 60)),
+                              dict(auth_index='unknown', requires_sign_in=True)])
+        renewed = dict(files=[dict(refused['files'][0], requires_sign_in=False)])
+        listing, api = [refused], server.api
+
+        def call(path, *args, **kwargs):
+            if path != '/v8/management/credentials':
+                return api(path, *args, **kwargs)
+            if isinstance(listing[0], Exception):
+                raise listing[0]
+            return listing[0]
+
+        def published(seconds):
+            with patch.object(server.time, 'time', return_value=NOW + seconds):
+                view = self.state.snapshot()
+            return ({row['auth_index']: row['sign_in_until'] for row in view['inventory'] if 'sign_in_until' in row},
+                    view['claude_accounts'][0].get('auth_state'))
+
+        due = {claude['auth_index']: NOW + 3600}
+        with patch.object(server, 'api', call), patch.object(server.routing_policy, 'reconcile'):
+            self.state._fetch()
+            self.assertEqual(published(0), (due, None))
+            self.state.refresh_usage('claude', claude['name'])  # Publishes the accounts by itself.
+            self.assertEqual(published(0), (due, None))
+            for failure in (OSError(), dict(files=None), dict()):
+                listing[0] = failure
+                self.state._fetch()
+                self.assertTrue(self.state.data['online'])
+                self.assertEqual(published(3600), (due, 'sign_in_required'))
+            listing[0] = renewed
+            self.state._fetch()
+            self.assertEqual(published(3600), ({}, None))
+
     def setUp(self):
         self.elapsed = 0
         self.state = server.GatewayState(Mock(), Mock(), Mock())

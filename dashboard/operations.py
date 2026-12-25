@@ -12,6 +12,7 @@ import time
 import tempfile
 from zoneinfo import ZoneInfo
 
+from account_add import NAMES
 import usage_adapters
 import claude_warnings
 
@@ -610,6 +611,14 @@ def candidates(gateway, now, usage=None, release=None, upgrade=None):
         latest = latest.removeprefix('v')
         result['gateway:release:' + latest] = dict(email='Gateway', kind='gateway_release', urgency='normal',
             message=f'Gateway {latest} is available (running {current.removeprefix("v")})')
+    for row in gateway.get('inventory', []):
+        if until := row.get('sign_in_until'):
+            provider = NAMES.get(row.get('type'), row.get('type'))
+            # The end date tells this refusal from a later one on the same account.
+            result[f'reauth:{row.get("name")}:{until:.0f}'] = dict(
+                email=row.get('email') or provider, kind='sign_in', urgency='critical',
+                message=f'{provider} needs a new sign-in · ' + (
+                    f'works until {claude_warnings.clock(until, now)}' if until > now else 'it stopped working'))
     if usage and usage['status'] != 'healthy':
         result['usage:collection'] = {'email': 'Usage collection', 'kind': 'usage_collection',
                                       'message': ' '.join(usage['issues']) or 'Usage collection health is unknown.'}

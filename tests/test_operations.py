@@ -446,6 +446,32 @@ class OperationsTests(unittest.TestCase):
             self.assertEqual(account['auth_state'], 'sign_in_required')
             self.assertNotIn('SECRET', json.dumps(account))
 
+    def test_a_refused_renewal_is_announced_once_while_the_account_still_works(self):
+        self.account['billing'] = {}
+        row = dict(name='claude-a.json', type='claude', email='a@example.test', auth_index='c')
+        self.gateway['inventory'] = [row, dict(row, name='claude-b.json', auth_index='d')]
+        store = ops.NoticeStore(self.path / 'notices.json', self.path)
+
+        def update(seconds, until=None):
+            row.pop('sign_in_until', None)
+            if until is not None:
+                row['sign_in_until'] = until
+            store.update(self.gateway, self.now + seconds)
+            return store.view()['items']
+
+        self.assertEqual(update(0), [])
+        first, = update(10, self.now + 3600)
+        self.assertEqual((first['email'], first['kind'], first['urgency']), ('a@example.test', 'sign_in', 'critical'))
+        self.assertRegex(first['message'], r'^Claude needs a new sign-in · works until .*\d:\d\d [AP]M$')
+        self.assertEqual(update(20), [])  # A restarted dashboard has not read the list yet.
+        store = ops.NoticeStore(store.path, self.path)
+        self.assertEqual(update(30, self.now + 3600)[0]['id'], first['id'])
+        ended, = update(3700, self.now + 3600)
+        self.assertEqual((ended['id'], ended['message']), (first['id'], 'Claude needs a new sign-in · it stopped working'))
+        self.assertEqual(update(3800), [])  # Signed in again.
+        later, = update(90000, self.now + 99000)
+        self.assertNotEqual(later['id'], first['id'])
+
     def test_signin_is_deduplicated_across_retries_restart_dismissal_and_outages(self):
         self.account['billing'] = {}
         self.account['auth_state'] = 'sign_in_required'
