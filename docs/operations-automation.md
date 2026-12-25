@@ -161,13 +161,14 @@ Run all checks once with:
 ```
 
 The runner uses unittest discovery for every Python test, then every
-`tests/*.cjs` file, in sorted order. `test_billing_dates.cjs` runs in both
+`tests/*.cjs` and `tests/test_*.mjs` file, in sorted order. `test_billing_dates.cjs` runs in both
 `America/Fortaleza` and `America/New_York`. It also syntax-checks the dashboard
 JavaScript and preview proxy. It continues after failures, timeouts and missing
 commands, prints one result per check and a final pass/fail count, and exits
 nonzero if anything failed. Python discovery is limited to 30 minutes and each
 Node command to two minutes. Timed-out checks and their inherited child processes
-are killed as a dedicated process group. There is no CI dependency.
+are killed as a dedicated process group. GitHub runs the same command on every pull
+request and push to `main`; `.github/workflows/ci.yml` names what it leaves out.
 
 `personal-codex-router-nightly-tests.timer` is a desktop user's systemd **user**
 timer. It runs at 02:00 local time with up to 15 minutes of jitter. Its installed

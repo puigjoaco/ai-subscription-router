@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def checks(root=ROOT):
     yield 'Python unittest discovery', [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-q'], {}, 1800
-    for path in sorted((root / 'tests').glob('*.cjs')):
+    for path in sorted([*(root / 'tests').glob('*.cjs'), *(root / 'tests').glob('test_*.mjs')]):
         if path.name == 'test_billing_dates.cjs':
             for zone in ('America/Fortaleza', 'America/New_York'):
                 yield path.name + ' TZ=' + zone, ['node', str(path)], {'TZ': zone}, 120

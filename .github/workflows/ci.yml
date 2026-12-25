@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Public repository: GitHub's own runners only, never self-hosted ones.
+# Not run here, each started by hand: tests/*_isolated.py and tests/gateway_replace_integration.py need a
+# gateway binary, except the WebSocket preflight below; tests/sandbox_*.py need the installed services;
+# tests/claude_warnings_browser.mjs, tests/signin_browser_checks.js and scripts/perf need a browser.
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Install the Python packages the tests use
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends python3-yaml python3-bcrypt python3-pyqt6 python3-websockets
+      - name: Python and Node tests
+        run: python3 scripts/run-tests.py
+      - name: WebSocket preflight tests
+        run: python3 tests/codex_websockets_isolated.py --check-only
+
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: plugins/fast-mode-policy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: plugins/fast-mode-policy/go.mod
+          cache: false
+      - name: Go tests
+        run: go test -v .

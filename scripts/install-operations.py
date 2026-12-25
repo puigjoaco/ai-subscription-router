@@ -462,7 +462,8 @@ def user_command(user, *args):
 
 def configure_nightly_tests(user, apply=False):
     heavy = Path(user.pw_dir) / '.local/bin/heavy'
-    available = heavy.is_file() and os.access(heavy, os.X_OK)
+    # access() comes first: before Python 3.14, is_file() raises when the home directory is unreadable.
+    available = os.access(heavy, os.X_OK) and heavy.is_file()
     if available:
         print(f'Enable nightly source tests through {heavy}; retain 14 logs and notify only on failure.')
     else:
