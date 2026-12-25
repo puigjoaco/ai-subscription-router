@@ -180,10 +180,10 @@ other-setting: true
             self.assertEqual(path.read_bytes(), candidate)
 
     def test_installer_preflight_resolves_real_library_path(self):
-        cfg = yaml.safe_load(installer.configuration_candidate(CONFIG))
         seen = []
-        with patch.object(installer, 'installer_access', side_effect=lambda path, **_: seen.append(path)):
-            installer.installer_preflight(cfg)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(installer, 'installer_access', side_effect=lambda path, **_: seen.append(path)):
+            installer.installer_preflight(self.runtime_fixture(directory)[2])
         self.assertIn(installer.PLUGIN_DIR / 'linux/amd64' / f'fast-mode-policy-v{installer.VERSION}.so', seen)
 
     def runtime_fixture(self, directory):
@@ -642,6 +642,7 @@ class SandboxPreflightTests(unittest.TestCase):
             return self.gateway if unit == 'cliproxyapi' else self.dashboard
         with patch.object(installer, 'unit_sandbox', side_effect=facts), \
                 patch.object(installer, 'service_identity', return_value=(1001, {1001})), \
+                patch.object(Path, 'is_dir', return_value=True), \
                 patch.object(installer, 'filesystem_access') as access, \
                 patch.object(installer, 'installer_access') as install:
             installer.preflight(config, 999)
@@ -666,6 +667,7 @@ class SandboxPreflightTests(unittest.TestCase):
         config['plugins']['configs']['fast-mode-policy']['status_path'] = '/var/lib/personal-codex-router/fast-mode-plugin-status.json'
         with patch.object(installer, 'unit_sandbox', side_effect=[self.gateway,self.dashboard]), \
                 patch.object(installer, 'service_identity', return_value=(1001,{1001})), \
+                patch.object(Path, 'is_dir', return_value=True), \
                 patch.object(installer, 'filesystem_access'), \
                 patch.object(installer, 'installer_access'):
             installer.preflight(config, 999)
@@ -678,7 +680,8 @@ class SandboxPreflightTests(unittest.TestCase):
             policy.chmod(0o640)
             before = policy.stat()
             config = yaml.safe_load(installer.configuration_candidate(CONFIG))
-            config['plugins']['configs']['fast-mode-policy']['policy_path'] = str(policy)
+            config['plugins']['configs']['fast-mode-policy'].update(
+                policy_path=str(policy), status_path=str(Path(directory) / 'status.json'))
             facts = {**self.gateway, 'PrivateTmp': 'no', 'ProtectSystem': 'no'}
             identity = (os.getuid(), set(os.getgroups()) | {os.getgid()}, os.getgid())
             access = installer.filesystem_access
