@@ -3,9 +3,11 @@ from contextlib import ExitStack, redirect_stdout
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -692,6 +694,21 @@ class InstallOperationsTests(unittest.TestCase):
                     self.assertEqual(parsed['oauth']['request-scoped-errors'].pop('codex'), rules)
                     expected['oauth'].setdefault('request-scoped-errors', {})
                     self.assertEqual(parsed, expected)
+
+    def test_other_service_users_can_open_every_installed_folder(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(installer, 'DEST', Path(directory) / 'router'), \
+                patch.object(installer.os, 'chown'):
+            dest = installer.DEST / 'tests/fixtures/config.yaml'
+            outside = Path(directory) / 'private/unit'
+            self.addCleanup(os.umask, os.umask(0o077))
+            installer.install_file(ROOT / 'tests/fixtures/config-v8-nested.yaml', outside)
+            for private in (False, True):  # A new folder, then one that an earlier install left closed.
+                if private:
+                    dest.parent.parent.chmod(0o700)
+                installer.install_file(ROOT / 'tests/fixtures/config-v8-nested.yaml', dest)
+                self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (installer.DEST, dest.parent.parent, dest.parent, dest)],
+                                 [0o755, 0o755, 0o755, 0o644])
+            self.assertEqual(stat.S_IMODE(outside.parent.stat().st_mode), 0o700)
 
     def test_full_install_ships_the_gates_the_upgrader_runs(self):
         upgrader = (ROOT / 'scripts/upgrade-gateway.py').read_text()

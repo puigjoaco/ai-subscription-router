@@ -365,6 +365,10 @@ def overview():
 
 def install_file(source, dest, mode=0o644, uid=0, gid=0):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    for folder in dest.parents:
+        if not folder.is_relative_to(DEST):
+            break
+        folder.chmod(0o755)  # Other service users read these, and the backup step leaves a private umask.
     tmp = dest.with_name(dest.name + '.installing')
     shutil.copyfile(source, tmp)
     if source.suffix == '.service':
