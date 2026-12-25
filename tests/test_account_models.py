@@ -130,6 +130,16 @@ class ModelsTests(unittest.TestCase):
             snapshot = state.snapshot()
         self.assertEqual(providers.groups(snapshot, [])[0]['accounts'][0]['models'], self.view())
 
+    def test_key_manager_reads_the_live_inventory_with_cached_model_lists(self):
+        state = server.GatewayState(Mock(), Mock(), Mock())
+        self.addCleanup(state.signins.close)
+        state.models_cache = self.cache
+        self.cache.fetch(self.rows[0], self.call)
+        files = [*self.rows, dict(name='just-added.json', type='codex', auth_index='b')]
+        with patch.object(server, 'api', return_value={'files': files}):
+            lists = state.api_keys.oauth_models(server.RequestDeadline())
+        self.assertEqual(lists, [('kimi', self.view()), ('codex', None)])
+
     def test_slow_models_do_not_block_inventory_publication_or_disconnect(self):
         state = server.GatewayState(Mock(), Mock(), Mock())
         self.addCleanup(state.signins.close)
@@ -169,7 +179,7 @@ class ModelsTests(unittest.TestCase):
                 # Exercise the disconnect lock and identity checks with an isolated config fixture.
                 group = api_keys.validate('claude-api-key', {'api_key': 'synthetic-fixture-key'})
                 row = next(api_keys.entries('claude-api-key', [group]))
-                manager = api_keys.APIKeyManager(state.lifecycle_lock, Mock(), Mock())
+                manager = api_keys.APIKeyManager(state.lifecycle_lock, Mock(), Mock(), oauth_models=Mock())
                 with patch.object(manager, '_read', return_value=api_keys.ConfigResponse([group], 'etag')), \
                         patch.object(manager, '_write'):
                     from request_deadline import RequestDeadline
@@ -229,7 +239,7 @@ class ModelsTests(unittest.TestCase):
                 release.wait(3)
                 return api_keys.ConfigResponse({'models': [{'id': 'fixture-model', 'private': 'discard'}]})
             raise AssertionError('Unexpected route')
-        state.api_keys = api_keys.APIKeyManager(state.lifecycle_lock, Mock(), native_call)
+        state.api_keys = api_keys.APIKeyManager(state.lifecycle_lock, Mock(), native_call, oauth_models=Mock())
         fetch = cache._fetch
         def complete(*args):
             try:

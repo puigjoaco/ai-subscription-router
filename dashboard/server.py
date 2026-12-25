@@ -996,7 +996,7 @@ class GatewayState:
         self.api_key_models_cache = providers.ModelsCache(load=api_keys.model_definitions)
         self.signins = signin.SigninManager(lambda *a, **kw: api(*a, **kw), self.lifecycle_lock, self.signin_changed)
         self.adds = account_add.AddManager(lambda *a, **kw: api(*a, **kw), self.lifecycle_lock, self.accounts_changed)
-        self.api_keys = api_keys.APIKeyManager(self.lifecycle_lock, self.accounts_changed)
+        self.api_keys = api_keys.APIKeyManager(self.lifecycle_lock, self.accounts_changed, oauth_models=self.oauth_models)
         self.account_mutations = account_mutations.AccountMutations(
             lambda *a, **kw: api(*a, **kw), self.lifecycle_lock, self.accounts_changed,
             lambda rows, provider, key, call: self.other_ready_accounts(
@@ -1009,6 +1009,12 @@ class GatewayState:
                      'move_available': False}
         self.resets.after_reset = self.after_reset
         self.resets.is_paused = self.credit_spending.marked
+
+    def oauth_models(self, deadline):
+        """Provider and cached model list of every account signed in now; None until first read."""
+        files = routing_policy.inventory_snapshot(deadline.wrap(api))
+        models = self.models_cache.view(files)
+        return [(f.get('type'), models.get(f.get('name'))) for f in files]
 
     def accounts_changed(self, signed_in=None):
         if signed_in:
@@ -2313,6 +2319,7 @@ def accepts_gzip(value):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'PersonalRouter'
+    timeout = 30  # Seconds for each socket read or write; processing a request doesn't count.
 
     def read_body(self, size, deadline=None):
         deadline = deadline or RequestDeadline()
@@ -2359,7 +2366,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     def allowed(self, api_request=False):
@@ -2548,6 +2555,8 @@ class Handler(BaseHTTPRequestHandler):
         body = {'error': error.code, 'message': error.message}
         if isinstance(error, api_keys.InvalidField):
             body = {'error': error.code, 'field': error.field}
+            if error.detail:
+                body['message'] = error.detail
         return self.send(error.status, json.dumps(body).encode())
 
     def account_change(self, deadline):
@@ -2948,6 +2957,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send(202 if accepted else 200, json.dumps({'refreshing': accepted or self.server.state.snapshot()['refreshing']}).encode())
 
 
+MAX_CONNECTIONS = 64
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """Closes each connection past MAX_CONNECTIONS without starting a thread for it."""
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()  # No thread started to release it.
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8320)
@@ -2996,7 +3030,7 @@ def main():
                     logging.warning('Could not record a quota notice sample')
             time.sleep(10)
     threading.Thread(target=reset_poll, daemon=True).start()
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    server = BoundedHTTPServer(('127.0.0.1', args.port), Handler)
     server.state = state
     try:
         server.serve_forever()

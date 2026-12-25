@@ -11,8 +11,9 @@ to validate this work.
 require a printable ASCII `api_key` of 8–4096 characters. A shorter key is
 rejected because a last-four label could expose its entire value. `base_url`
 must be HTTPS, with no credentials, query, fragment, whitespace, or backslash.
-Omitted native-provider URLs use the provider's standard API endpoint; Codex
-and xAI require an explicit effective base URL in upstream config.
+Native providers accept only their standard API endpoint, omitted or explicit,
+and store its canonical form; Codex and xAI require an explicit effective base
+URL in upstream config.
 
 OpenAI-compatible accounts additionally require a unique lowercase `name`
 matching `[a-z0-9-]{1,40}`, an explicit `base_url`, and 1–200 `models`. A model
@@ -23,6 +24,12 @@ trimmed, empty entries dropped and IDs deduplicated before applying the same
 Aliases default to the model ID and must be unique within the entry. Upstream
 v8 receives `models: [{name, alias}]` and `keys: [{api-key}]`; its v0 projection
 calls the latter `api-key-entries`.
+Every alias must also be free among signed-in accounts and every key family in
+the gateway config. The comparison ignores case, a trailing parenthesized
+reasoning level and anything before the last slash, so `openai/gpt-x` is taken
+while an account serves `gpt-x`. A taken alias is an invalid `models` field with
+a `message` naming it; HTTP 503 `models_unknown` means a signed-in account's
+model list has not loaded yet. Accounts already configured are not checked.
 
 Success is HTTP 200 `{key, provider, label}`. Native labels contain only the
 last four key characters, prefixed by `API key ••••`; compatible labels use

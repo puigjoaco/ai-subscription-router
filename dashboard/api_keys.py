@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from account_add import AccountError, confirmation_text, gateway_compat
+from fast_mode import normalize_model
 from request_deadline import RequestDeadline
 
 CONFIG_PATH = Path('/etc/cliproxyapi/config.yaml')
@@ -35,9 +36,9 @@ PREFIX = '/v8/management/config'
 
 
 class InvalidField(AccountError):
-    def __init__(self, field):
-        self.field = field
-        super().__init__('invalid_field', 'Check the account field.', 400)
+    def __init__(self, field, detail=None):
+        self.field, self.detail = field, detail
+        super().__init__('invalid_field', detail or 'Check the account field.', 400)
 
 
 class ConfigResponse:
@@ -92,11 +93,11 @@ def catalog(version):
     for provider, name in NAMES.items():
         compat = provider == 'openai-compatibility'
         fields = ([dict(id='name', label='Name', required=True, secret=False)] if compat else [])
-        fields += [dict(id='api_key', label='API key', required=True, secret=True),
-                   dict(id='base_url', label='Base URL', required=compat, secret=False,
-                        placeholder='https://api.example.com/v1' if compat else DEFAULT_BASES[provider])]
+        fields.append(dict(id='api_key', label='API key', required=True, secret=True))
         if compat:
-            fields.append(dict(id='models', label='Models', required=True, secret=False))
+            fields += [dict(id='base_url', label='Base URL', required=True, secret=False,
+                            placeholder='https://api.example.com/v1'),
+                       dict(id='models', label='Models', required=True, secret=False)]
         result.append(dict(id=provider, name=name, kind='api_key', fields=fields))
     return result
 
@@ -143,8 +144,11 @@ def validate(provider, fields):
     if len(secret) < 8:
         raise InvalidField('api_key')
     base = fields.get('base_url')
-    if base in (None, '') and not compat:
-        base = DEFAULT_BASES[provider]
+    if not compat:
+        default = DEFAULT_BASES[provider]
+        if base not in (None, '', default, default + '/'):
+            raise InvalidField('base_url')
+        base = default
     _text(base, 'base_url', 2048)
     try:
         url = urlsplit(base)
@@ -260,8 +264,9 @@ def backup_config(etag, config_path=None, backup_dir=None):
 
 
 class APIKeyManager:
-    def __init__(self, lifecycle_lock, changed, call=None, config_path=None, backup_dir=None):
-        self.lock, self.changed = lifecycle_lock, changed
+    def __init__(self, lifecycle_lock, changed, call=None, config_path=None, backup_dir=None, *, oauth_models):
+        # oauth_models(deadline) returns (provider, model list or None while unknown) per signed-in account.
+        self.lock, self.changed, self.oauth_models = lifecycle_lock, changed, oauth_models
         self.call = call or management_request
         self.config_path, self.backup_dir = config_path, backup_dir
 
@@ -324,19 +329,42 @@ class APIKeyManager:
             pass
         return result
 
+    def _served(self, deadline):
+        """Every model that connected accounts serve, by normalized name."""
+        call, lists = deadline.wrap(self.call), []
+        for provider, models in self.oauth_models(deadline):
+            if models is None:
+                raise AccountError('models_unknown', "A connected account's models haven't loaded yet. Try again in a few minutes.", 503)
+            lists.append((provider, [m['id'] for m in models['items']]))
+        # The config itself: overview() leaves out some families and servers without a key.
+        for family, groups in (call(PREFIX).value.get('api-keys') or {}).items():
+            for group in groups or []:
+                for key in [{}] if family == 'openai-compatibility' else group.get('keys') or []:
+                    models = group.get('models') if key.get('models') is None else key['models']
+                    lists.append((family, [m.get('alias') or m.get('name', '') for m in models or []]))
+        # A paused account lists no models until it resumes, and a native key may omit its list.
+        channels = {'gemini' if p == 'interactions' else p for p, names in lists if not names} - {'openai-compatibility'}
+        lists += [(channel, [m['id'] for m in model_definitions(channel, call)]) for channel in channels]
+        return {normalize_model(name) for _, names in lists for name in names}
+
     def add(self, provider, fields, deadline=None):
-        group = validate(provider, fields)
+        group, deadline = validate(provider, fields), deadline or RequestDeadline()
         public = next(entries(provider, [group]))
 
         def transform(groups):
             rows = list(entries(provider, groups))
             if any(r['item']['api-key'].strip() == group['keys'][0]['api-key'] for r in rows):
                 raise AccountError('duplicate', 'This API key is already connected.', 409)
-            if provider == 'openai-compatibility' and any(g.get('name', '').casefold() == group['name'] for g in groups):
-                raise InvalidField('name')
+            if provider == 'openai-compatibility':
+                if any(g.get('name', '').casefold() == group['name'] for g in groups):
+                    raise InvalidField('name')
+                served = self._served(deadline)
+                taken = [m['alias'] for m in group['models'] if normalize_model(m['alias']) in served]
+                if taken:
+                    raise InvalidField('models', 'A connected account already serves this model: ' + ', '.join(taken[:5]) + '.')
             groups.append(copy.deepcopy(group))
             return {k: public[k] for k in ('key', 'provider', 'label')}
-        return self._mutate(provider, transform, deadline or RequestDeadline())
+        return self._mutate(provider, transform, deadline)
 
     def remove(self, key, auth_index=None, confirm_text=None, deadline=None):
         """Disconnect seam: caller checks confirmed:true, then invokes this method."""

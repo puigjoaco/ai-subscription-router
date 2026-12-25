@@ -431,7 +431,7 @@ class ForecastOverviewTests(unittest.TestCase):
                     patch.object(server.subscriptions, 'CodexBilling') as billing, \
                     patch.object(server.account_access, 'CreditSpending') as credits, \
                     patch.object(server.threading, 'Thread') as thread, \
-                    patch.object(server, 'ThreadingHTTPServer'), \
+                    patch.object(server, 'BoundedHTTPServer'), \
                     patch.object(server, 'watch_accounts', return_value=watched), \
                     patch.object(operations.time, 'time', return_value=NOW):
                 server.main()

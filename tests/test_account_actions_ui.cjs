@@ -614,6 +614,9 @@ const expires=minutes=>new FakeDate(clock+minutes*60000).toISOString();
   assert.equal(calls.at(-1).body.fields.models,'gpt-4o, claude-sonnet\nllama');
   assert.match(html(),/This key is already connected\./);assert.equal(field('api_key').value,'');
   assert.equal(field('models').textContent,'gpt-4o, claude-sonnet\nllama');assert.equal(document.activeElement,field('api_key'));
+  // A model name already in use is explained on its field.
+  fill('api_key','sk-or-secret-1');reply(400,{error:'invalid_field',field:'models',message:'A connected account already serves this model: gpt-4o.'});await click(submit());
+  assert.equal(button('#key-field-models-error').textContent,'A connected account already serves this model: gpt-4o.');
   // Success waits for the new inventory, names the account and closes by itself; Escape waits for the answer.
   fill('api_key','sk-or-secret-2');
   onLoad=()=>{c.fixture.providers.push({id:'openai-compatibility',name:'OpenRouter',routable:false,accounts:[{key:'compat-openrouter',kind:'api_key',provider:'openai-compatibility',label:'openrouter',availability:ready,status:'active',active:true}]});};

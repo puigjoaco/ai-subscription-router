@@ -53,6 +53,8 @@ class Gateway:
                 body = json.loads(self.rfile.read(size)) if size else None
                 outer.calls.append((self.command, self.path, body))
                 if self.path.startswith('/v0/management/model-definitions/'):
+                    if self.path.rsplit('/', 1)[-1] not in ('claude', 'codex', 'gemini', 'vertex', 'xai', 'meta'):
+                        return self.reply(400, {'error': 'unknown channel'})
                     return self.reply(200, {'channel': self.path.rsplit('/', 1)[-1],
                                             'models': [{'id': 'fixture-model', 'private': 'not public'}]})
                 if self.path == api_keys.PREFIX:
@@ -96,8 +98,8 @@ class Gateway:
                 if self.path == api_keys.PREFIX:
                     body = copy.deepcopy(body)
                     for channel, groups in body['api-keys'].items():
-                        for i, group in enumerate(groups):
-                            for j, key in enumerate(group['keys']):
+                        for i, group in enumerate(groups or []):
+                            for j, key in enumerate(group.get('keys') or []):
                                 key['auth_index'] = f'{channel}-{i}-{j}'
                 raw = json.dumps(body).encode()
                 self.send_response(status)
@@ -147,8 +149,10 @@ class APIKeyTests(unittest.TestCase):
         self.gateway = Gateway(self.root, self.backups)
         self.addCleanup(self.gateway.close)
         self.changed = Mock()
+        self.oauth = []
         self.manager = api_keys.APIKeyManager(threading.RLock(), self.changed, self.gateway.call,
-                                             self.gateway.config_path, self.backups)
+                                             self.gateway.config_path, self.backups,
+                                             oauth_models=lambda deadline: self.oauth)
         self.secret = secrets.token_urlsafe(32)
 
     def fields(self, provider='claude-api-key'):
@@ -204,6 +208,86 @@ class APIKeyTests(unittest.TestCase):
                 self.assertEqual(caught.exception.field, field)
                 self.assertNotIn(self.secret, str(caught.exception))
         self.assertEqual(self.gateway.calls, [])
+
+    def test_native_providers_take_only_their_standard_address(self):
+        for provider, default in api_keys.DEFAULT_BASES.items():
+            for given in (None, '', default, default + '/'):
+                with self.subTest(provider=provider, given=given):
+                    group = api_keys.validate(provider, dict(self.fields(), base_url=given))
+                    self.assertEqual(group['base-url'], default)
+            for given in ('https://example.invalid/v1', default + '.example.invalid', default + '/other',
+                          default + '?x=1', default.replace('https', 'http'), 3, [default]):
+                with self.subTest(provider=provider, given=given), self.assertRaises(api_keys.InvalidField) as caught:
+                    self.manager.add(provider, dict(self.fields(), base_url=given))
+                self.assertEqual(caught.exception.field, 'base_url')
+        self.assertEqual(self.gateway.calls, [])
+        forms = {row['id']: [field['id'] for field in row['fields']] for row in api_keys.catalog('8.0.47')}
+        self.assertEqual(forms.pop('openai-compatibility'), ['name', 'api_key', 'base_url', 'models'])
+        self.assertEqual(forms, {provider: ['api_key'] for provider in api_keys.DEFAULT_BASES})
+
+    def configure(self, **families):
+        self.gateway.config['api-keys'] = {family.replace('_', '-'): [
+            {'base-url': 'https://example.invalid/v1', 'keys': [{'api-key': secrets.token_urlsafe(32)}], **group}]
+            for family, group in families.items()}
+        self.gateway.persist()
+
+    def test_compatible_model_names_must_be_free_across_connected_accounts(self):
+        def signed_in(*items):
+            return [('codex', dict(count=len(items), items=list(items)))]
+        # The fixture gateway defines fixture-model for every provider without a list of its own.
+        models = [{'name': 'upstream', 'alias': 'Fixture-Model(low)'}]
+        def keys(own):
+            return [{'api-key': secrets.token_urlsafe(32), 'models': own}]
+        for source, oauth, families in (
+                ('signed in', signed_in({'id': 'pro1/Fixture-Model', 'display_name': 'Label'}), {}),
+                ('signed in and paused', signed_in(), {}),
+                ('native key with a prefix', [], {'meta': {'prefix': 'pro1'}}),
+                ('native key with its group\'s list', [], {'claude': dict(models=models, keys=keys(None))}),
+                ('native key with its own list', [], {'claude': dict(models=[{'name': 'other'}], keys=keys(models))}),
+                ('compatible key', [], {'openai_compatibility': dict(name='older', models=models)}),
+                ('compatible server without a key', [], {'openai_compatibility': dict(name='older', models=models, keys=[])})):
+            self.oauth, self.gateway.puts = oauth, 0
+            self.configure(**families)
+            fields = self.fields('openai-compatibility')
+            for name in ('fixture-model', 'FIXTURE-model(high)', 'team/fixture-model', 'a/b/Fixture-Model(8192)'):
+                for model in (name, {'id': 'other', 'alias': name}):
+                    with self.subTest(source, model=model), self.assertRaises(api_keys.InvalidField) as caught:
+                        self.manager.add('openai-compatibility', dict(fields, models=['free', model]))
+                    self.assertEqual((caught.exception.field, caught.exception.detail),
+                                     ('models', f'A connected account already serves this model: {name}.'))
+            self.assertEqual(self.gateway.puts, 0)
+            with self.subTest(source):
+                self.manager.add('openai-compatibility', dict(fields, models=[
+                    'free', 'Label', 'upstream', 'fixture-model/other', {'id': 'fixture-model', 'alias': 'renamed'}]))
+
+    def test_definitions_are_read_once_per_provider_in_use(self):
+        self.oauth = [('codex', dict(count=0, items=[]))] * 2
+        self.configure(codex={}, gemini={}, interactions={}, openai_compatibility={'name': 'older'})
+        self.gateway.config['api-keys'].update(claude=[{'keys': []}], vertex=[{}], meta=None)  # No keys, so not in use.
+        self.gateway.persist()
+        self.add('openai-compatibility')
+        read = [path.rpartition('/')[2] for _, path, _ in self.gateway.calls if '/model-definitions/' in path]
+        self.assertEqual(sorted(read), ['codex', 'gemini'])
+
+    def test_model_names_are_checked_again_after_a_config_conflict(self):
+        self.gateway.conflicts = 1
+        self.manager.oauth_models = Mock(side_effect=[[], [('codex', dict(count=1, items=[{'id': 'model-a'}]))]])
+        with self.assertRaises(api_keys.InvalidField):
+            self.add('openai-compatibility')
+        self.assertEqual((self.gateway.puts, self.gateway.config['api-keys']), (1, {}))
+
+    def test_configured_accounts_keep_any_address_and_repeated_models(self):
+        self.oauth = [('codex', dict(count=1, items=[{'id': 'shared'}]))]
+        self.configure(claude={}, openai_compatibility={'name': 'older', 'models': [{'name': 'shared', 'alias': 'shared'}]})
+        before = copy.deepcopy(self.gateway.config['api-keys'])
+        rows = self.manager.overview()
+        self.assertEqual([(row['base_url'], row['active']) for row in rows], [('example.invalid', True)] * 2)
+        self.add('claude-api-key')
+        self.add('openai-compatibility')
+        for family, groups in before.items():
+            self.assertEqual(self.gateway.config['api-keys'][family][:-1], groups)
+        for row in rows:
+            self.assertTrue(self.manager.remove(row['key'], row['auth_index'], row['confirm_text'])['disconnected'])
 
     def test_models_text_normalization_and_limits(self):
         fields = self.fields('openai-compatibility')
@@ -420,7 +504,7 @@ class APIKeyTests(unittest.TestCase):
 
     def test_compatible_group_keeps_provider_name_and_each_account_label(self):
         for name in ('first', 'second'):
-            fields = dict(self.fields('openai-compatibility'), name=name, api_key=self.secret + name)
+            fields = dict(self.fields('openai-compatibility'), name=name, api_key=self.secret + name, models=[name])
             self.manager.add('openai-compatibility', fields)
         rows = self.manager.overview()
         usage = {'providers': {f'openai-compatible-{row["label"]}': {'today_accounts': [
@@ -539,6 +623,22 @@ class APIKeyHTTPTests(unittest.TestCase):
                                          {'X-Router-Transport': 'tailscale'}, path='/api/accounts/disconnect')
         self.assertEqual(status, 200)
         self.assertTrue(result['disconnected'])
+
+    def test_http_model_names_in_use_or_unknown_are_explained(self):
+        data = {'provider': 'openai-compatibility', 'fields': self.fields('openai-compatibility')}
+        known = ('codex', dict(count=1, items=[{'id': 'model-a'}]))
+        self.oauth = [known]
+        self.assertEqual(self.request(data)[:2], (400, {'error': 'invalid_field', 'field': 'models',
+                         'message': 'A connected account already serves this model: model-a.'}))
+        data['fields']['models'] = 'free'
+        self.oauth = [known, ('claude', None)]
+        status, result, _ = self.request(data)
+        self.assertEqual((status, result['error']), (503, 'models_unknown'))
+        self.assertIn('Try again', result['message'])
+        self.assertEqual(self.gateway.puts, 0)
+        self.add()  # Native keys don't name their models.
+        self.oauth = [known]
+        self.assertEqual(self.request(data)[0], 200)
 
     def test_http_upstream_readback_failure_never_relays_body(self):
         self.gateway.fail_readback = True
