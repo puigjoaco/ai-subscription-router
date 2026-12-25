@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -192,21 +193,30 @@ class UpgradeDecisionTests(unittest.TestCase):
         config.__str__ = Mock(return_value='/etc/cliproxyapi/config.yaml')
         config.read_bytes.return_value = data
         config.stat.return_value = SimpleNamespace(st_mode=0o660, st_uid=0, st_gid=1234)
-        document = {'server': {'server-id': 'server', 'kv-store': {'disabled': True}}}
-        for failing, writable in ((None, True), ('codex', True), ('claude', True), (None, False)):
-            with self.subTest(failing=failing, writable=writable), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        rule = {'status': 502, 'match': ['server_is_overloaded'], 'action': 'stop'}
+        document = {'server': {'server-id': 'server', 'kv-store': {'disabled': True}},
+                    'routing': {'retry': {'request-retry': 5}},
+                    'oauth': {'request-scoped-errors': {'codex': [rule], 'claude': []}}}
+        # In memory: other names, defaults for what the file leaves out or empty, and a field a later version added.
+        memory = {'kv-store': {'disabled': True}, 'request-retry': 5, 'max-retry-interval': 30, 'claude': {'model-level-cooling': False},
+                  'oauth-request-scoped-errors': {'codex': [dict(rule, scope='model')]}}
+        for failing, writable, unloaded in ((None, True, {}), ('codex', True, {}), ('claude', True, {}), (None, False, {}),
+                (None, True, {'request-retry': 3}), (None, True, {'oauth-request-scoped-errors': None}),
+                (None, True, {'oauth-request-scoped-errors': {'codex': [dict(rule, action='continue')]}})):
+            with self.subTest(failing=failing, writable=writable, unloaded=unloaded), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 before = {'config_sha256': hashlib.sha256(data).hexdigest(), 'models': set(),
                           'inference': {p: p != failing for p in upgrade.SMOKE_MODELS}}
                 for name, value in dict(CONFIG=config, AUTH=Path(directory), main_pid=Mock(return_value=123),
                         running_version=Mock(return_value='8.1.12'), wait_for=Mock(), load_yaml=Mock(return_value=document),
-                        call=Mock(return_value=({'X-CPA-VERSION': '8.1.12', 'X-CPA-SERVER-ID': 'server'}, document)),
+                        call=Mock(return_value=({'X-CPA-VERSION': '8.1.12', 'X-CPA-SERVER-ID': 'server'}, {**memory, **unloaded})),
                         systemctl_show=Mock(return_value=str(config) if writable else ''),
                         inference=Mock()).items():
                     stack.enter_context(patch.object(upgrade, name, value))
                 stack.enter_context(patch.object(upgrade.pwd, 'getpwnam', return_value=SimpleNamespace(pw_gid=1234)))
-                if not writable:
-                    with self.assertRaisesRegex(upgrade.StepError, 'not writable'):
+                if unloaded or not writable:
+                    with self.assertRaisesRegex(upgrade.StepError, 'not loaded from the config' if unloaded else 'not writable'):
                         upgrade.smoke('8.1.12', before, Mock())
+                    upgrade.call.assert_called_once_with('/v0/management/config', management=True)
                     upgrade.inference.assert_not_called()
                     continue
                 upgrade.smoke('8.1.12', before, Mock())
@@ -229,7 +239,7 @@ class UpgradeDecisionTests(unittest.TestCase):
 
     def test_upgrade_deferrals_and_switch_exceptions(self):
         for case in ('baseline codex unavailable', 'baseline claude unavailable', 'unknown ABI', 'past second deadline',
-                     'config changed', 'smoke failure', 'SIGTERM', 'success'):
+                     'config changed', 'smoke failure', 'SIGTERM', 'success', 'gate failure', 'current unvalidated'):
             with self.subTest(case), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 root = Path(directory)
                 opt, dropins, config = root / 'opt', root / 'dropins', root / 'config.yaml'
@@ -260,7 +270,8 @@ class UpgradeDecisionTests(unittest.TestCase):
                         install=Mock(return_value=opt / '8.1.21/cli-proxy-api'), check_version_output=Mock(),
                         watcher=Mock(), wait_idle=wait, baseline=Mock(return_value=before), backup=backup,
                         restart=Mock(), smoke=Mock(side_effect=smoke), notify=notify, prune=prune,
-                        tested_by_dashboard=Mock(return_value=True)).items():
+                        save_state=Mock(), gate=Mock(side_effect=lambda name, version: name == 'signin' or version != {
+                            'gate failure': '8.1.21', 'current unvalidated': '8.1.12'}.get(case))).items():
                     stack.enter_context(patch.object(upgrade, name, value))
                 deadline = dt.datetime.now().astimezone() + dt.timedelta(minutes=5)
                 deadlines = stack.enter_context(patch.object(upgrade, 'switch_deadline',
@@ -271,11 +282,22 @@ class UpgradeDecisionTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(upgrade.upgrade(args), 0)
                 active = upgrade.current_version(upgrade.read_dropins())
-                self.assertEqual(active, '8.1.21' if case == 'success' else '8.1.12')
+                self.assertEqual(active, '8.1.21' if case in ('success', 'current unvalidated') else '8.1.12')
+                self.assertEqual(state['validated'], {
+                    '8.1.12': ['signin'] if case == 'current unvalidated' else ['signin', 'moves'],
+                    **({} if case == 'unknown ABI' else {'8.1.21': ['signin'] if case == 'gate failure' else ['signin', 'moves']})})
                 if case in ('smoke failure', 'SIGTERM'):
                     self.assertEqual(state['rejected'], ['8.1.21'])
                     self.assertEqual([c.args[0] for c in upgrade.smoke.call_args_list], ['8.1.21', '8.1.12'])
                     self.assertEqual(notify.call_args.args[1], 'rolled_back')
+                elif case == 'gate failure':
+                    self.assertEqual(notify.call_args.args[1:4], ('not_validated', '8.1.12', '8.1.21'))
+                    self.assertNotIn('rejected', state)  # the next run checks it again
+                    wait.assert_not_called()
+                    upgrade.restart.assert_not_called()
+                elif case == 'current unvalidated':
+                    self.assertEqual([c.args[1:4] for c in notify.call_args_list],
+                                     [('not_validated', '8.1.12', '8.1.12'), ('upgraded', '8.1.12', '8.1.21')])
                 elif case == 'success':
                     prune.assert_called_once()
                     self.assertEqual([c.args[2] for c in deadlines.call_args_list], ['07:30', '07:30'])
@@ -284,6 +306,51 @@ class UpgradeDecisionTests(unittest.TestCase):
                     notify.assert_not_called()
                     upgrade.restart.assert_not_called()
                     self.assertEqual(wait.call_count, {'unknown ABI': 0, 'config changed': 2}.get(case, 1))
+
+    def test_running_version_is_validated_without_github(self):
+        state, args = {}, SimpleNamespace(dry_run=False)
+        fakes = dict(load_state=Mock(return_value=state), save_state=Mock(), read_dropins=Mock(return_value=LIVE),
+                     base_selector=Mock(return_value=None), running_version=Mock(return_value='8.1.12'),
+                     fetch=Mock(side_effect=OSError('no network')), gate=Mock(return_value=True))
+        with patch.multiple(upgrade, **fakes), self.assertRaisesRegex(OSError, 'no network'):
+            upgrade.upgrade(args)
+        self.assertEqual(state['validated'], {'8.1.12': ['signin', 'moves']})
+
+    def test_only_a_gates_own_success_line_counts(self):
+        done = lambda code, stdout, stderr='': SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+        for name, outcome, expected in (
+                ('passed', done(0, '{"ok": true}\nGATE PASSED 8.1.37\n'), True),
+                ('failed', done(1, 'FAIL pin\n', 'AssertionError: pin\n'), False),
+                ('failed after its line', done(1, 'GATE PASSED 8.1.37\n'), False),
+                ('skipped', done(0, 'SKIP: loopback port 18417 is in use\n'), False),
+                ('another build answered', done(0, 'GATE PASSED 8.1.36\n'), False),
+                ('timed out', subprocess.TimeoutExpired('systemd-run', 660), False),
+                ('no systemd-run', FileNotFoundError(), False)):
+            for gate in upgrade.GATES:
+                with self.subTest(name, gate=gate), redirect_stdout(io.StringIO()), \
+                        patch.object(upgrade, 'run', Mock(side_effect=[outcome])) as run:
+                    self.assertIs(upgrade.gate(gate, '8.1.37'), expected)
+                    command = run.call_args.args
+                    self.assertEqual(command[-1], '/opt/cliproxyapi/8.1.37/cli-proxy-api')
+                    # Unprivileged, off the host's loopback, away from its credentials, and bounded in time.
+                    for setting in ('DynamicUser=yes', 'PrivateNetwork=yes', 'PrivateTmp=yes', 'ProtectHome=yes', 'HOME=/tmp', 'RuntimeMaxSec=600',
+                                    'InaccessiblePaths=-/etc/cliproxyapi -/var/lib/cliproxyapi'):
+                        self.assertIn(setting, command)
+                    self.assertEqual(run.call_args.kwargs, dict(timeout=660, check=False))
+
+    def test_validation_keeps_passes_retries_misses_and_forgets_pruned_versions(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(upgrade, 'OPT', Path(directory)), \
+                patch.object(upgrade, 'save_state') as save, patch.object(upgrade, 'gate') as gate:
+            (Path(directory) / '8.1.37').mkdir()
+            state = {'validated': {'8.1.20': ['signin', 'moves']}}
+            gate.side_effect = lambda name, version: name == 'signin'
+            self.assertFalse(upgrade.validate(state, '8.1.37'))
+            self.assertEqual(state['validated'], {'8.1.37': ['signin']})
+            gate.side_effect = lambda name, version: True
+            self.assertTrue(upgrade.validate(state, '8.1.37'))
+            self.assertEqual([c.args[0] for c in gate.call_args_list], ['signin', 'moves', 'moves'])
+            self.assertTrue(upgrade.validate(state, '8.1.37'))
+            self.assertEqual((gate.call_count, save.call_count), (3, 2))
 
     def test_watcher_configures_desktop_socket(self):
         user = SimpleNamespace(pw_name='operator', pw_uid=1234, pw_gid=1234, pw_dir='/home/operator')
@@ -343,8 +410,13 @@ class UpgradeDecisionTests(unittest.TestCase):
         self.assertFalse(upgrade.record_event(state, 'manual_needed', '8.1.12', '8.1.21', 'manual', 2))
         self.assertTrue(upgrade.record_event(state, 'upgraded', '8.1.12', '8.1.21', 'done', 3))
         self.assertTrue(upgrade.record_event(state, 'upgraded', '8.1.12', '8.1.21', 'done', 4))
-        self.assertEqual([e['outcome'] for e in state['events']], ['manual_needed', 'upgraded', 'upgraded'])
-        self.assertEqual(len({e['id'] for e in state['events']}), 3)
+        # One notice per version that fails the gates, whichever version was running.
+        self.assertTrue(upgrade.record_event(state, 'not_validated', '8.1.21', '8.1.22', 'gates', 5))
+        self.assertFalse(upgrade.record_event(state, 'not_validated', '8.1.20', '8.1.22', 'gates', 6))
+        self.assertTrue(upgrade.record_event(state, 'not_validated', '8.1.21', '8.1.23', 'gates', 7))
+        self.assertEqual([e['outcome'] for e in state['events']],
+                         ['manual_needed', 'upgraded', 'upgraded', 'not_validated', 'not_validated'])
+        self.assertEqual(len({e['id'] for e in state['events']}), 5)
 
 
 if __name__ == '__main__':

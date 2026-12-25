@@ -314,7 +314,39 @@ oauth:
   instead of failing. Keep this value below `max-retry-interval`. It applies to
   every provider, Codex included.
 
-An overload cannot be produced on demand, so these were checked against the
+#### Codex overloads (2026-12-25)
+
+OpenAI's `server_is_overloaded` needs its own rules. The error carries a retry
+hint of about five minutes, and the gateway honours that hint over the 15-second
+cooldown: one refusal took the model out of routing on that account for minutes,
+and with no other usable account every other Codex conversation got an instant
+`503` with the same wait.
+
+```yaml
+oauth:
+    request-scoped-errors:
+        codex:
+            - status: 502
+              match:
+                - server_is_overloaded
+              action: stop
+            - status: 503
+              match:
+                - server_is_overloaded
+              action: stop
+```
+
+The refused turn still gets OpenAI's error and hint. The other conversations go
+on, and none loses its account or its prompt cache. A full install adds these
+rules to a live config that has no `codex` entry there: an in-place edit, hot-reloaded,
+confirmed against the configuration the gateway holds in memory and undone if it
+is not confirmed. Existing Codex rules are never changed.
+`tests/gateway_overload_isolated.py` checks both the behaviour and that install
+step on an exact binary; `--without-rule` shows the block.
+
+#### How the Claude rules were checked
+
+A Claude overload cannot be produced on demand, so these were checked against the
 8.0.47 source with fake upstreams instead of live (15 cases, all passing):
 
 - With the rules, a `502` overload in a stream and a `529` before one leave the

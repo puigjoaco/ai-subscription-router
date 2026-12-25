@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Upgrade CLIProxyAPI to the newest verified stable release, side by side.
 
-Stage the release under /opt/cliproxyapi/<version>, refuse risky releases, wait until the
-gateway is idle, switch drop-ins, smoke-test, and roll back automatically on failure.
+Stage the release under /opt/cliproxyapi/<version>, refuse risky releases and any that fail the
+isolated sign-in and move gates, wait until the gateway is idle, switch drop-ins, smoke-test, and
+roll back automatically on failure.
 Results become dashboard notices through gateway-upgrade.json. Runs as root; never prints secrets.
 """
 import argparse
@@ -39,7 +40,6 @@ AUTH = Path('/var/lib/cliproxyapi/auth')
 PLUGIN_STATUS = Path('/var/lib/cliproxyapi/fast-mode-plugin-status.json')
 STATE = Path('/var/lib/personal-codex-router/gateway-upgrade.json')
 BACKUPS = Path('/var/lib/cliproxyapi-upgrade-backups')
-SIGNIN = Path('/opt/personal-codex-router/dashboard/signin.py')
 LOCK = Path('/run/lock/personal-codex-router-gateway-upgrade.lock')
 GATEWAY = 'http://127.0.0.1:8317'
 DASHBOARD_HEALTH = 'http://127.0.0.1:8320/api/health'
@@ -47,11 +47,23 @@ KEEP_VERSIONS = 3  # the current version plus two previous ones
 KEEP_BACKUPS = 3
 QUIET_SECONDS = 120
 POLL_SECONDS = 5
+# Isolated gates behind the dashboard's sign-in and conversation moves. Each prints its success line only
+# after really running, so a skip, a timeout or a broken harness never counts as a pass.
+GATES = {'signin': ('gateway_replace_integration.py', '--assume-tested'), 'moves': ('gateway_upgrade_isolated.py', '--gate')}
+GATE_SECONDS = 600
+# A throwaway user with its own network and /tmp: no gateway, port, credential or home of this host is in reach.
+SANDBOX = ('systemd-run', '--quiet', '--wait', '--pipe', '--collect', '-p', 'DynamicUser=yes', '-p', 'PrivateNetwork=yes',
+           '-p', 'PrivateTmp=yes', '-p', 'ProtectHome=yes', '-p', 'InaccessiblePaths=-/etc/cliproxyapi -/var/lib/cliproxyapi',
+           '-p', f'RuntimeMaxSec={GATE_SECONDS}', '-E', 'HOME=/tmp')
 SMOKE_MODELS = {'codex': 'gpt-6.2-astra', 'claude': 'claude-haiku-5-5'}
-# Effective settings that must match the config file on the new process (read via the v8 config).
-SETTINGS = ('server.kv-store.disabled', 'routing.retry.request-retry', 'routing.retry.max-retry-interval',
-            'routing.cooldown.transient-error-cooldown-seconds', 'upstream.claude.model-level-cooling',
-            'oauth.request-scoped-errors.claude')
+# Settings the new process must have loaded: path in the config file -> path in the config it holds in memory.
+# The v8 endpoint cannot tell: it reads the file back.
+SETTINGS = {'server.kv-store.disabled': 'kv-store.disabled', 'routing.retry.request-retry': 'request-retry',
+            'routing.retry.max-retry-interval': 'max-retry-interval',
+            'routing.cooldown.transient-error-cooldown-seconds': 'transient-error-cooldown-seconds',
+            'upstream.claude.model-level-cooling': 'claude.model-level-cooling',
+            'oauth.request-scoped-errors.claude': 'oauth-request-scoped-errors.claude',
+            'oauth.request-scoped-errors.codex': 'oauth-request-scoped-errors.codex'}
 # 8.0.x strict config PATCH rejects server.server-id, which 8.1 writes; see the 8.1.12 upgrade record.
 MIN_ROLLBACK = (8, 1, 0)
 VERSION = r'\d{1,9}\.\d{1,9}\.\d{1,9}'
@@ -238,6 +250,8 @@ def record_event(state, outcome, frm, to, message, now, urgency='normal'):
     if outcome in ('manual_needed', 'failed') and any(
             e.get('outcome') == outcome and e.get('from') == frm and e.get('to') == to for e in events):
         return False
+    if outcome == 'not_validated' and any(e.get('outcome') == outcome and e.get('to') == to for e in events):
+        return False
     identity = hashlib.sha256(f'{outcome}:{frm}:{to}:{now}'.encode()).hexdigest()[:24]
     events.append(dict(id=identity, at=now, outcome=outcome, urgency=urgency, message=message, **{'from': frm, 'to': to}))
     state['events'] = events[-20:]
@@ -264,6 +278,21 @@ def dig(data, path):
     for part in path.split('.'):
         data = data[part] if isinstance(data, dict) and part in data else None
     return data
+
+
+def holds(loaded, wanted):
+    """Whether memory has everything the file defines; a later version may report fields of its own."""
+    if isinstance(wanted, dict):
+        return isinstance(loaded, dict) and all(holds(loaded.get(key), value) for key, value in wanted.items())
+    if isinstance(wanted, list):
+        return isinstance(loaded, list) and len(loaded) == len(wanted) and all(map(holds, loaded, wanted))
+    return loaded == wanted
+
+
+def not_loaded(config, loaded):
+    """SETTINGS the file defines and memory lacks. One the file leaves out or empty has its default there."""
+    return [path for path, key in SETTINGS.items()
+            if dig(config, path) not in (None, [], {}) and not holds(dig(loaded, key), dig(config, path))]
 
 
 def run(*command, timeout=120, check=True):
@@ -415,9 +444,28 @@ def wait_idle(deadline, module):
     return False
 
 
-def tested_by_dashboard(version):
-    match = re.search(r'^TESTED_GATEWAYS = \(([^)]*)\)', SIGNIN.read_text(), re.M) if SIGNIN.exists() else None
-    return bool(match) and repr(version) in match.group(1)
+def gate(name, version):
+    """Whether one isolated gate ran and passed on an installed version."""
+    script, option = GATES[name]
+    try:
+        result = run(*SANDBOX, '/usr/bin/python3', str(HERE / 'tests' / script), option,
+                     '--binary', str(OPT / version / 'cli-proxy-api'), timeout=GATE_SECONDS + 60, check=False)
+        passed = result.returncode == 0 and f'GATE PASSED {version}' in result.stdout.splitlines()
+        detail = ' | '.join((result.stdout + result.stderr).splitlines()[-3:])[-600:]
+    except (OSError, subprocess.SubprocessError) as error:
+        passed, detail = False, describe(error)
+    log(f'Isolated {name} gate on {version}: ' + ('passed' if passed else 'NOT passed: ' + detail))
+    return passed
+
+
+def validate(state, version):
+    """Run the gates this version has not passed yet, recording each pass for the dashboard; True when it has them all."""
+    validated = {v: names for v, names in state.get('validated', {}).items() if (OPT / v).exists()}
+    validated[version] = [name for name in GATES if name in validated.get(version, []) or gate(name, version)]
+    if validated != state.get('validated'):
+        state['validated'] = validated
+        save_state(state)
+    return len(validated[version]) == len(GATES)
 
 
 # ---- State ----
@@ -611,7 +659,7 @@ def smoke(version, before, module):
     pid = main_pid()
     if running_version() != version:
         raise StepError(f'running binary is not {version}')
-    headers, effective = call('/v8/management/config', management=True)
+    headers, loaded = call('/v0/management/config', management=True)
     config = load_yaml()
     if headers.get('X-CPA-VERSION') != version:
         raise StepError('management reports another version')
@@ -624,9 +672,8 @@ def smoke(version, before, module):
         raise StepError('server.server-id missing or not in use')
     if dig(config, 'server.kv-store.disabled') is not True or (AUTH / 'kv.db').exists():
         raise StepError('local KV is not disabled')
-    changed = [path for path in SETTINGS if dig(effective, path) != dig(config, path)]
-    if changed:
-        raise StepError('effective settings differ from config: ' + ', '.join(changed))
+    if missing := not_loaded(config, loaded):
+        raise StepError('settings not loaded from the config: ' + ', '.join(missing))
     if str(CONFIG) not in systemctl_show('ReadWritePaths').split():
         raise StepError('config.yaml is not writable in the gateway unit')
     wait_for(lambda: before['models'] <= models(), 30, 'models listed before the switch are missing')
@@ -700,6 +747,9 @@ def upgrade(args):
     current = current_version(dropins, base)
     if running_version() not in (None, current):
         raise StepError('the running binary does not match the active drop-in')
+    if not args.dry_run and not validate(state, current):
+        notify(state, 'not_validated', current, current, f'Gateway {current} did not pass the isolated sign-in and move '
+               'checks; dashboard sign-in or conversation moves may stay off')
     releases = json.loads(fetch(REPO, 2_000_000, 'application/vnd.github+json'))
     new, release = choose_release(releases, current, time.time(), args.min_age_hours * 3600,
                                   state.get('rejected', []), args.version)
@@ -738,6 +788,10 @@ def upgrade(args):
         log(f'Plugin ABI could not be read; {new} stays staged for the next run')
         return 0
     log('Pre-check passed')
+    if not validate(state, new):
+        notify(state, 'not_validated', current, new, f'Gateway {new} did not pass the isolated sign-in and move checks; '
+               f'staying on {current} and checking again on the next run')
+        return 0
     if args.stage_only:
         return 0
     deadline = switch_deadline(dt.datetime.now().astimezone(), args.wait_minutes, args.until)
@@ -774,8 +828,7 @@ def upgrade(args):
             raise
         log(f'Smoke test failed: {describe(error)}; rolling back to {current}')
         return 0 if roll_back(new, before, module, state, describe(error), saved=saved, base=base) else 1
-    note = '' if tested_by_dashboard(new) else ' · dashboard sign-in and moves stay off until it is validated'
-    notify(state, 'upgraded', current, new, f'Gateway upgraded to {new} (from {current}); smoke test passed{note}')
+    notify(state, 'upgraded', current, new, f'Gateway upgraded to {new} (from {current}); smoke test passed')
     try:
         prune(new, state.get('rejected', []), base)
     except Exception as error:

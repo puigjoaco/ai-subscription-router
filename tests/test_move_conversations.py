@@ -458,6 +458,23 @@ class MoveProtocolTests(MoveFixture):
                 self.assertLessEqual(self.clock(), deadline.ends_at + 0.05)
                 self.assertEqual(list(self.request_dir.iterdir()), [])
 
+    def test_the_upgraders_record_enables_sign_in_and_moves_separately(self):
+        signin, build = dashboard.signin, dashboard.signin.ManagementResponse({}, '9.9.9')
+        def enabled():
+            return signin.SigninManager.tested(build), dashboard.move_tested(build)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(signin, 'UPGRADE_STATE', Path(directory) / 'gateway-upgrade.json'):
+            self.assertEqual(enabled(), (False, False))
+            for record, expected in (
+                    ('{"validated": {"9.9.9": ["signin", "moves"]}}', (True, True)),
+                    ('{"validated": {"9.9.9": ["signin"]}}', (True, False)),
+                    ('{"validated": {"9.9.9": ["moves"]}}', (False, True)),
+                    ('{"validated": {"9.9.8": ["signin", "moves"]}}', (False, False)),
+                    ('{"version": 1}', (False, False)), ('[]', (False, False)), ('{', (False, False))):
+                with self.subTest(record):
+                    signin.UPGRADE_STATE.write_text(record)
+                    self.assertEqual(enabled(), expected)
+
     def test_untested_gateway_is_unavailable_and_writes_nothing(self):
         for version in ('8.0.7', None, '8.0.30-dirty', '8.0.43-dirty', '8.0.47-dirty', '8.0.79-dirty', '8.1.12-dirty', '8.1.21-dirty', '8.1.23-dirty', '8.1.22', '8.1.11', ''):
             with self.subTest(version=version):
@@ -469,7 +486,8 @@ class MoveProtocolTests(MoveFixture):
         self.assertEqual((self.seen_requests, list(self.request_dir.iterdir())), ([], []))
         self.assertEqual(self.gateway_ttl, '1h')
         # Moves have their own list: sign-in's, verified without touching affinity, never enables or disables them.
-        self.assertEqual(dashboard.MOVE_TESTED_GATEWAYS, ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21', '8.1.23'))
+        self.assertEqual(dashboard.MOVE_TESTED_GATEWAYS, ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21', '8.1.23',
+                                                          '8.1.35', '8.1.36', '8.1.37'))
         self.gateway_version = '9.9.9'
         with patch.object(dashboard.signin, 'TESTED_GATEWAYS', ('9.9.9',)):
             self.assertEqual(self.move()['code'], 'unavailable')
@@ -481,7 +499,7 @@ class MoveProtocolTests(MoveFixture):
         self.assertEqual(self.move()['outcome'], 'moved')
 
     def test_each_validated_build_can_move(self):
-        for version in ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21', '8.1.23'):
+        for version in dashboard.MOVE_TESTED_GATEWAYS:
             with self.subTest(version=version):
                 self.gateway_version = version
                 self.assertEqual(self.move()['outcome'], 'moved')

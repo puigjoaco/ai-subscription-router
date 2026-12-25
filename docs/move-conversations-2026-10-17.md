@@ -306,7 +306,7 @@ or its units change.
 The dashboard offers a move only when the request directory exists,
 `/opt/personal-codex-router/move-conversations.py` is installed, and the
 gateway’s build, from the `X-CPA-VERSION` header on its config response, is
-in `MOVE_TESTED_GATEWAYS` in `dashboard/server.py`. Its background refresh
+[accepted for moves](#gateway-upgrades). Its background refresh
 checks these; it doesn’t query systemd. It turns moves off only on positive
 evidence, missing paths or a config read that names an untested build; a
 failed config read keeps the previous answer, so a brief gateway hiccup doesn’t
@@ -355,8 +355,9 @@ layout no longer shifts. It offers the same choices and sends the same requests.
 
 ## Gateway upgrades
 
-Moves are disabled on any gateway version not in `MOVE_TESTED_GATEWAYS`
-(`dashboard/server.py`), 8.0.30, 8.0.43, 8.0.47, 8.0.79, 8.1.12, 8.1.21 and 8.1.23 in this checkout, because on another build the
+Moves are disabled on any gateway version that neither passed the automatic upgrader's
+[isolated move gate](gateway-auto-upgrade.md#isolated-gates) nor is in `MOVE_TESTED_GATEWAYS`
+(`dashboard/server.py`), 8.0.30, 8.0.43, 8.0.47, 8.0.79, 8.1.12, 8.1.21, 8.1.23, 8.1.35, 8.1.36 and 8.1.37 in this checkout, because on another build the
 TTL readback could report `moved` even if the gateway didn’t release its pins.
 Legacy 8.0.7 is unverified for moves and would disable them. 8.1.21 has been live since
 the [automatic upgrade](gateway-auto-upgrade.md) on 2026-12-11, with 8.1.12 as its rollback target. The
@@ -364,8 +365,8 @@ list is separate from sign-in’s `TESTED_GATEWAYS` in `dashboard/signin.py`:
 sign-in’s check verifies credential persistence and never touches affinity, so
 adding a version there must not enable moves.
 
-Before adding a version, verify that on that build a TTL change replaces the
-selector and so releases every pin:
+The upgrader runs step 2 on every new version. Before adding one to the list by hand, verify
+that on that build a TTL change replaces the selector and so releases every pin:
 
 1. Re-check the upstream source: the normalized routing state in
    `service_config.go` and the inode watch behavior in

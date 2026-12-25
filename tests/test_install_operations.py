@@ -500,6 +500,7 @@ class InstallOperationsTests(unittest.TestCase):
                 stack.enter_context(context)
             model_watcher = stack.enter_context(patch.object(installer, 'install_model_watcher'))
             calls.attach_mock(model_watcher, 'model_watcher')
+            overload = stack.enter_context(patch.object(installer, 'ensure_codex_overload_rule', return_value='ok'))
             self.assertEqual(installer.main(), 0)
             removal = next(i for i, call in enumerate(command.call_args_list)
                            if call.args == ('rm', '-f', str(old_release_timer)))
@@ -509,6 +510,7 @@ class InstallOperationsTests(unittest.TestCase):
             watcher_index = next(i for i, call in enumerate(calls.mock_calls) if call[0] == 'model_watcher')
             self.assertGreater(watcher_index, max(i for i, call in enumerate(calls.mock_calls)
                                                   if call[0] == 'install_file'))
+            overload.assert_called_once_with()
             self.plugin_step.assert_called_once_with(apply=True, skip=False, gateway_pid='123')
             self.assertEqual(install_file.call_count, len(files))
             self.mock_provider_user.assert_called_once_with()
@@ -626,6 +628,79 @@ class InstallOperationsTests(unittest.TestCase):
                 if edited:
                     self.assertEqual(yaml.safe_load(path.read_bytes())['models'], installer.MODEL_SOURCES)
                 self.assertEqual(run.called, validity[0] is False)
+
+    def test_codex_overload_rule_is_added_once_confirmed_and_otherwise_undone(self):
+        rules = yaml.safe_load((ROOT / 'config/gateway.example.yaml').read_text())['oauth']['request-scoped-errors']['codex']
+        self.assertEqual({(r['status'], *r['match'], r['action']) for r in rules},
+                         {(502, 'server_is_overloaded', 'stop'), (503, 'server_is_overloaded', 'stop')})
+        head = b'config-version: 8\n# keep: comments\noauth:\n  auth-dir: "/x"  # and this one\n'
+        claude = head + b'  request-scoped-errors:\n    claude:\n    - {status: 404, match: [not_found_error], action: continue}\nrouting: {}\n'
+        other = head + b'  request-scoped-errors:\n    codex: [{status: 500, match: [mine], action: continue}]\n'
+        already = head + b'  request-scoped-errors: {codex: %s}\n' % json.dumps(rules).encode()
+        # name, config, what the gateway holds after the edit (None: unreadable), message, file edited
+        for name, raw, held, message, edited in (
+                ('beside the Claude rules', claude, rules, 'added', True),
+                ('no error rules yet', head, rules, 'added', True),
+                ('already there', already, rules, 'already has a codex entry', False),
+                ('someone else\'s Codex rule', other, rules, 'already has a codex entry', False),
+                ('empty entry', head + b'  request-scoped-errors:\n    codex:\n', rules, 'already has a codex entry', False),
+                ('empty list', head + b'  request-scoped-errors: {codex: []}\n', rules, 'already has a codex entry', False),
+                ('not writable', claude, 'read-only', 'left unchanged (PermissionError)', False),
+                ('legacy layout', b'port: 8317\n', rules, 'left unchanged', False),
+                ('no oauth block', b'config-version: 8\nserver: {port: 1}\n', rules, 'left unchanged', False),
+                ('flow mapping', b'config-version: 8\noauth: {auth-dir: /x}\n', rules, 'left unchanged', False),
+                ('broken YAML with a secret', b'config-version: 8\noauth: [sk-secret\n', rules, 'left unchanged', False),
+                ('gateway cannot be read', claude, None, 'left unchanged', False),
+                ('never applied', claude, [], 'previous config was restored', False),
+                ('disk full halfway', claude, 'full', 'previous config was restored', False),
+                ('changed meanwhile', claude, 'edit', 'could not be put back', True)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'config.yaml'
+                path.write_bytes(raw)
+                path.chmod(0o660)
+                before = path.stat()
+                def running():
+                    if held is None:
+                        raise OSError('synthetic')
+                    if held == 'edit' and path.read_bytes() != raw:
+                        path.write_bytes(raw + b'# saved elsewhere\n')
+                    return {}, {'oauth-request-scoped-errors': {'codex': held}} if path.read_bytes() != raw else {}
+                import gateway_config
+                write = gateway_config.write_same_inode
+                def cut_short(target, candidate, original):
+                    if held == 'read-only':
+                        raise PermissionError(13, 'Permission denied')
+                    if original != raw:
+                        return write(target, candidate, original)
+                    write(target, candidate[:len(original)], original)  # the grown tail is lost
+                    raise OSError(28, 'No space left on device')
+                with patch.object(installer, 'GATEWAY_CONFIG', path), patch.object(installer, 'running_config', running), \
+                        patch.object(gateway_config, 'write_same_inode', cut_short if held in ('full', 'read-only') else write), \
+                        patch.object(installer.time, 'sleep'):
+                    result = installer.ensure_codex_overload_rule()
+                self.assertIn(message, result)
+                self.assertNotIn('secret', result)
+                after = path.stat()
+                self.assertEqual((after.st_ino, after.st_mode), (before.st_ino, before.st_mode))
+                self.assertEqual(path.read_bytes() == raw, not edited)
+                if message == 'added':
+                    # One new line; everything else byte for byte, and the rest of the config means the same.
+                    extra = [line for line in path.read_bytes().splitlines(True) if line not in raw.splitlines(True)]
+                    self.assertEqual(path.read_bytes().replace(b''.join(extra), b''), raw)
+                    self.assertEqual(len(extra), 1)
+                    parsed, expected = yaml.safe_load(path.read_bytes()), yaml.safe_load(raw)
+                    self.assertEqual(parsed['oauth']['request-scoped-errors'].pop('codex'), rules)
+                    expected['oauth'].setdefault('request-scoped-errors', {})
+                    self.assertEqual(parsed, expected)
+
+    def test_full_install_ships_the_gates_the_upgrader_runs(self):
+        upgrader = (ROOT / 'scripts/upgrade-gateway.py').read_text()
+        shipped = {str(dest.relative_to(installer.DEST / 'tests')): source for source, dest, _ in installer.install_files()
+                   if dest.is_relative_to(installer.DEST / 'tests')}
+        self.assertEqual(set(shipped), set(installer.GATE_FILES))
+        self.assertTrue(all(source.is_file() for source in shipped.values()))
+        for name in installer.GATE_FILES[:2]:
+            self.assertIn(f"'{name}'", upgrader)
 
     def test_move_readiness_requires_active_path_unit_and_request_directory(self):
         with tempfile.TemporaryDirectory() as directory:

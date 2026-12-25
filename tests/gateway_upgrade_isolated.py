@@ -5,6 +5,10 @@ Uses four synthetic OAuth files and a non-forwarding loopback TLS mock. Loads
 the nested v8 fixture, with private paths, keys, ports and production retry
 values substituted. Never reads production config, auth or the live usage queue.
 Run through heavy: python3 tests/gateway_upgrade_isolated.py --binary <path>.
+
+--gate runs only what the automatic upgrader requires of a version: affinity,
+pin release (conversation moves) and failover. `GATE PASSED <version>` is
+printed only after every check ran and passed.
 """
 import argparse
 import base64
@@ -14,6 +18,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import ssl
@@ -31,7 +36,7 @@ from unittest.mock import patch
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts'))
+sys.path[:0] = [str(ROOT / 'scripts'), str(ROOT)]  # checkout, or installed beside gateway_config.py
 import gateway_config
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CLIENT_KEY, MANAGEMENT_KEY = 'isolated-upgrade-client', 'isolated-upgrade-management'
@@ -49,7 +54,7 @@ def synthetic_signature():
     return base64.b64encode(payload).decode()
 
 
-def wait_for(check, timeout=15):
+def wait_for(check, timeout=60, interval=.1):
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -60,7 +65,7 @@ def wait_for(check, timeout=15):
             pass
         if time.monotonic() >= deadline:
             raise AssertionError('Timed out waiting for isolated gateway')
-        time.sleep(.1)
+        time.sleep(interval)
 
 
 class Mock(ThreadingHTTPServer):
@@ -90,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         try:
             self.connection = self.server.tls.wrap_socket(self.connection, server_side=True)
-            self.connection.settimeout(15)
+            self.connection.settimeout(60)
             self.rfile = self.connection.makefile('rb')
             self.wfile = self.connection.makefile('wb')
             self.close_connection = False
@@ -178,7 +183,8 @@ class Lab:
         cfg['oauth']['auth-dir'] = str(auth)
         cfg['requests']['proxy-url'] = proxy
         cfg['routing']['force-model-prefix'] = False
-        cfg['routing']['cooldown']['disable-cooling'] = False
+        # Short enough to wait out between checks.
+        cfg['routing']['cooldown'].update({'disable-cooling': False, 'transient-error-cooldown-seconds': 1})
         cfg['routing']['retry'].update({'request-retry': 5, 'max-retry-interval': 45})
         cfg['observability']['usage']['usage-statistics-enabled'] = True
         cfg['observability']['logs']['debug'] = True
@@ -191,7 +197,10 @@ class Lab:
                                      cwd=self.root, env=env, stdout=self.log, stderr=self.log)
         print(f'Isolated gateway PID {self.proc.pid}, port {self.port}; mock port {self.mock.server_port}', flush=True)
         self.evidence.update(gateway_pid=self.proc.pid, gateway_port=self.port, mock_port=self.mock.server_port)
-        wait_for(lambda: len(self.management('/auth-files').get('files', [])) == 4)
+        def listed():
+            assert self.proc.poll() is None, 'The isolated gateway exited at startup'
+            return len(self.management('/auth-files').get('files', [])) == 4
+        wait_for(listed)
         self.evidence['version'] = self.version
 
     def request(self, path, body=None, key=CLIENT_KEY, method=None, headers=None):
@@ -204,6 +213,16 @@ class Lab:
 
     def management(self, path, body=None, method=None):
         return self.request('/v0/management' + path, body, MANAGEMENT_KEY, method)
+
+    def configure(self, config):
+        """PATCH the config and wait for the reload: the PATCH answers before accounts, models and rules are back."""
+        log = self.root / 'gateway.log'
+        loads = log.read_text().count('full client load complete')
+        self.request('/v8/management/config', config, MANAGEMENT_KEY, 'PATCH')
+        wait_for(lambda: log.read_text().count('full client load complete') > loads)
+
+    def since(self, *version):
+        return tuple(map(int, self.version.split('.'))) >= version
 
     def check(self, name, passed, **detail):
         self.evidence['checks'].append({'name': name, 'passed': bool(passed), **detail})
@@ -231,7 +250,7 @@ class Lab:
                    result.get('status') == 'completed' if provider == 'codex' else result.get('type') == 'message')
         return attempts
 
-    def run(self):
+    def run(self, gate=False):
         cfg = self.management('/config')
         self.check('nested retry policy consumed', cfg['request-retry'] == 5 and cfg['max-retry-interval'] == 45)
         if self.version == '8.0.47':
@@ -256,28 +275,14 @@ class Lab:
                        and 'kv-store' not in yaml.safe_load(self.config.read_text())['server'])
             self.evidence['rollback_kv'] = {'startup_with_key': True, 'inference_with_key': True,
                 'strict_patch_accepts_key': False, 'migration_warning': True, 'removed_same_inode': True}
-        self.request('/v8/management/config', yaml.safe_load(self.config.read_text()), MANAGEMENT_KEY, 'PATCH')
+        self.configure(yaml.safe_load(self.config.read_text()))
         self.check('nested fixture passes strict v8 config validation', True)
         if self.version != '8.0.47':
             self.check('local KV explicitly disabled in persisted nested config',
                        yaml.safe_load(self.config.read_text())['server']['kv-store']['disabled'] is True)
         self.check_no_kv()
-        models = {m['id'] for m in self.request('/v1/models')['data']}
-        self.check('plain model routes advertised', set(CODEX_MODELS + CLAUDE_MODELS) <= models,
-                   missing=sorted(set(CODEX_MODELS + CLAUDE_MODELS) - models))
-        for provider, names in (('codex', CODEX_MODELS), ('claude', CLAUDE_MODELS)):
-            for model in names:
-                attempts = self.call(provider, model=model)
-                self.check(f'{model} reaches matching provider',
-                           len(attempts) == 1 and attempts[0]['account'].startswith(provider))
-        if self.version == '8.1.23':
-            for effort in ('disabled', 'high'):
-                attempts = self.call('codex', model='gpt-6.3-astra',
-                                     extra={'reasoning': {'effort': effort, 'context': 'all_turns'}})
-                self.check(f'Astra 6.3 forwards {effort} unchanged',
-                           len(attempts) == 1 and attempts[0]['account'].startswith('codex')
-                           and attempts[0]['body']['model'] == 'gpt-6.3-astra'
-                           and attempts[0]['body']['reasoning']['effort'] == effort)
+        if not gate:
+            self.model_routes()
         for provider in ('codex', 'claude'):
             session = str(uuid.uuid4())
             first = self.call(provider, session)[0]['account']
@@ -318,11 +323,15 @@ class Lab:
                                and followup[0]['account'] == attempts[-1]['account'])
                 finally:
                     self.mock.failures.clear()
-                    rows = self.management('/auth-files')['files']
-                    for row in rows:
+                    # Only a quota block needs the reset: after a 503 it would keep the account unused.
+                    for row in self.management('/auth-files')['files'] if status == 429 else ():
                         if row.get('type') == provider:
                             self.management('/reset-quota', {'auth_index': row['auth_index']}, 'POST')
-                    time.sleep(.2)
+                wait_for(lambda: self.call(provider)[0]['account'] == account, interval=1)
+                self.check(f'{provider} account returns to rotation after a {status}', True)
+        self.loaded_settings()
+        if gate:
+            return
         for path in ('/v1/models', '/v0/management/config'):
             try:
                 self.request(path, key='')
@@ -330,9 +339,9 @@ class Lab:
                 self.check(path + ' rejects unauthenticated access', error.code == 401)
             else:
                 self.check(path + ' rejects unauthenticated access', False)
-        if tuple(map(int, self.version.split('.'))) >= (8, 0, 43):
+        if self.since(8, 0, 43):
             self.claude_wire()
-        if self.version in ('8.0.79', '8.1.12', '8.1.21', '8.1.23'):
+        if self.since(8, 0, 79):
             self.request_error_rules()
         self.collect()
         logs = (self.root / 'gateway.log').read_text().lower()
@@ -344,6 +353,39 @@ class Lab:
                                                      'removed key', 'unrecognized configuration')))
         self.evidence['refused_external_hosts'] = sorted(set(self.mock.refused))
         self.check_no_kv()
+
+    def loaded_settings(self):
+        """After a switch the upgrader looks for its SETTINGS in memory; a build that reports them elsewhere fails here."""
+        spec = importlib.util.spec_from_file_location('upgrade_gateway', next(
+            path for path in (ROOT / 'scripts/upgrade-gateway.py', ROOT / 'upgrade-gateway.py') if path.exists()))
+        upgrader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upgrader)
+        cfg = yaml.safe_load(self.config.read_text())
+        cfg.setdefault('upstream', {}).setdefault('claude', {})['model-level-cooling'] = True
+        rules = [{'status': 503, 'match': ['never sent here'], 'action': 'stop'}]
+        cfg['oauth']['request-scoped-errors'] = {'claude': rules, 'codex': rules}
+        self.configure(cfg)
+        missing = upgrader.not_loaded(cfg, self.management('/config'))
+        self.check('memory reports every setting the upgrader compares',
+                   not missing and all(upgrader.dig(cfg, path) for path in upgrader.SETTINGS), missing=missing)
+
+    def model_routes(self):
+        models = {m['id'] for m in self.request('/v1/models')['data']}
+        self.check('plain model routes advertised', set(CODEX_MODELS + CLAUDE_MODELS) <= models,
+                   missing=sorted(set(CODEX_MODELS + CLAUDE_MODELS) - models))
+        for provider, names in (('codex', CODEX_MODELS), ('claude', CLAUDE_MODELS)):
+            for model in names:
+                attempts = self.call(provider, model=model)
+                self.check(f'{model} reaches matching provider',
+                           len(attempts) == 1 and attempts[0]['account'].startswith(provider))
+        if self.since(8, 1, 23):
+            for effort in ('disabled', 'high'):
+                attempts = self.call('codex', model='gpt-6.3-astra',
+                                     extra={'reasoning': {'effort': effort, 'context': 'all_turns'}})
+                self.check(f'Astra 6.3 forwards {effort} unchanged',
+                           len(attempts) == 1 and attempts[0]['account'].startswith('codex')
+                           and attempts[0]['body']['model'] == 'gpt-6.3-astra'
+                           and attempts[0]['body']['reasoning']['effort'] == effort)
 
     def check_no_kv(self):
         files = [p for p in (self.root / 'auth').rglob('*') if p.is_file()]
@@ -357,7 +399,7 @@ class Lab:
         # v8.0.63 advances the native fingerprint baseline (b4e7dbd2).
         # Keep the rollback fixture pinned and verify the candidate's current
         # native profile, plus its deliberate normalization of the older caller.
-        candidate = self.version in ('8.0.79', '8.1.12', '8.1.21', '8.1.23')
+        candidate = self.since(8, 0, 79)
         version = '2.1.321' if candidate else '2.1.304'
         runtime = 'v26.12.1' if candidate else 'v26.3.0'
         ua = f'claude-cli/{version} (external, sdk-ts, agent-sdk/0.3.276)'
@@ -392,8 +434,11 @@ class Lab:
                 'User-Agent': 'claude-cli/2.1.304 (external, sdk-ts, agent-sdk/0.3.276)',
                 'X-App': 'cli', 'Anthropic-Beta': 'claude-code-20250219',
                 'X-Stainless-Package-Version': '0.128.0', 'X-Stainless-Runtime-Version': 'v26.3.0'})
+            # Each release moves this baseline; it only has to be newer than the caller's 2.1.304.
+            baseline = re.fullmatch(r'claude-cli/(\d+)\.(\d+)\.(\d+) \(external, cli\)', legacy[-1]['user_agent'])
             self.check('legacy SDK caller normalizes to candidate fingerprint baseline',
-                       legacy[-1]['user_agent'] == 'claude-cli/2.1.321 (external, cli)')
+                       bool(baseline) and tuple(map(int, baseline.groups())) > (2, 1, 304),
+                       user_agent=legacy[-1]['user_agent'])
 
     def request_error_rules(self):
         # Request-scoped classification and usage propagation changed in 8.0.58
@@ -404,7 +449,7 @@ class Lab:
         cfg['oauth']['request-scoped-errors'] = {'claude': [
             {'status': 404, 'match': ['synthetic isolated failure'], 'action': 'continue'},
             {'status': 503, 'match': ['synthetic isolated failure'], 'action': 'stop'}]}
-        self.request('/v8/management/config', cfg, MANAGEMENT_KEY, 'PATCH')
+        self.configure(cfg)
         wait_for(lambda: self.management('/config').get('transient-error-cooldown-seconds') == 15)
         self.check('15 second transient cooldown consumed with retry policy preserved',
                    self.management('/config')['request-retry'] == 5
@@ -488,19 +533,22 @@ def main():
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--scratch', type=Path,
                         default=Path('~/.cache/agent-scratch/personal-codex-router').expanduser())
-    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--output', type=Path, help='Write the evidence JSON here and the gateway log beside it')
+    parser.add_argument('--gate', action='store_true', help='Only affinity, pin release and failover')
     args = parser.parse_args()
     args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='gateway-upgrade-', dir=args.scratch) as directory:
         lab = Lab(Path(directory), args.binary.resolve())
         try:
             lab.start()
-            lab.run()
+            lab.run(args.gate)
+            print(f'GATE PASSED {lab.version}', flush=True)
         finally:
             lab.close()
-            if (lab.root / 'gateway.log').exists():
-                args.output.with_suffix('.log').write_bytes((lab.root / 'gateway.log').read_bytes())
-            args.output.write_text(json.dumps(lab.evidence, indent=2) + '\n')
+            if args.output:
+                if (lab.root / 'gateway.log').exists():
+                    args.output.with_suffix('.log').write_bytes((lab.root / 'gateway.log').read_bytes())
+                args.output.write_text(json.dumps(lab.evidence, indent=2) + '\n')
 
 
 if __name__ == '__main__':

@@ -541,6 +541,8 @@ class UsageCache:
             entry = self.entries.get((file.get('type'), file.get('auth_index')))
             if entry is not None and entry['binding'] == observation_binding(file):
                 entry['view'].pop('auth_state', None)
+                # Nor may it inherit that credential's backoff; the provider's Retry-After still holds.
+                entry.update(failures=0, scheduled_retry_due=0)
         self.due_now(file)
 
     def event_due(self, file):

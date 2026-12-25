@@ -35,32 +35,38 @@ happens at the next boot. The root oneshot
      (matched by struct tag or by v8 path in each binary);
    - a change in the native plugin ABI (`sdk/pluginabi/types.go` at both tags; the fast-mode
      plugin needs ABI 1). An unreadable ABI is logged and retried next run without a notice.
-6. Waits for idle until 07:30 at the latest (`--until`; at most `--wait-minutes`, default 180).
+6. Runs the [isolated gates](#isolated-gates) on the new version. If it does not pass them all, it is
+   not switched to: it stays staged, one notice per version says so, and the next run checks it again.
+   The running version gets the same check at the start of every run while its record is incomplete,
+   even if GitHub cannot be reached.
+7. Waits for idle until 07:30 at the latest (`--until`; at most `--wait-minutes`, default 180).
    Idle means the gateway's `GET /v8/management/observability/requests/in-flight` reports
    0 for 120 s in a row, and no thread loaded in the Codex daemon is running. A stopped
    daemon counts as idle, and any error counts as busy. Open sockets are not used, because
    every running Claude Code process keeps several keep-alive connections open even when
-   idle. A run that starts after 07:30, such as a missed run at boot, only stages and
-   pre-checks; the switch waits for the next night.
-7. Runs the same tiny Codex and Claude inference probes used after the switch. If either
+   idle. A run that starts after 07:30, such as a missed run at boot, only stages, pre-checks
+   and validates; the switch waits for the next night.
+8. Runs the same tiny Codex and Claude inference probes used after the switch. If either
    fails, it logs the baseline failure and leaves the release staged without rejecting it.
    Otherwise, it runs the regular `personal-codex-router-backup.service`, then copies config,
    auth and drop-ins (with `sha256.json` and the effective unit) to
    `/var/lib/cliproxyapi-upgrade-backups/auto-cutover-<version>-<UTC>/`. It keeps the
    last three of these. If requests resumed during the backup, it waits up to 10 more
    minutes for idle, still capped by 07:30, and otherwise stops.
-8. Switches. It drains the usage queue, renames `zz-gateway-<old>.conf` to
+9. Switches. It drains the usage queue, renames `zz-gateway-<old>.conf` to
    `zz-gateway-<old>.conf.rollback-<new>` and the staged file to `zz-gateway-<new>.conf`,
    then runs `daemon-reload` and restarts `cliproxyapi`. When the base unit selected the old
    version, only the staged file is renamed; the base unit stays available for rollback.
-9. Smoke-tests the new process:
+10. Smoke-tests the new process:
    - Management answers within 60 s.
    - The binary and `X-CPA-VERSION` match the new version.
    - The `config.yaml` SHA-256, owner and mode are unchanged.
    - `server.server-id` is in use and local KV stays disabled.
    - The effective unit's `ReadWritePaths` grants write access to `config.yaml`.
-   - The effective v8 config matches the file for retry 5/45, transient cooldown 15, Claude
-     model-level cooling and the Claude `request-scoped-errors` rules.
+   - The process holds in memory what the file defines for local KV, retry 5/45, transient
+     cooldown 15, Claude model-level cooling and the Claude and Codex `request-scoped-errors`
+     rules. It reads `/v0/management/config`; the v8 endpoint only returns the file. A setting
+     the file leaves out or empty is not compared.
    - `/v1/models` still lists every Codex and Claude model it listed before (including
      gpt-6.3-astra today).
    - One tiny real request succeeds on `gpt-6.2-astra` and one on `claude-haiku-5-5`
@@ -68,15 +74,34 @@ happens at the next boot. The root oneshot
    - The new PID refreshes the fast-mode plugin status file.
    - The overlay catalog refresh reports both overlay paths.
    - The dashboard's `/api/health` reports a healthy gateway.
-10. On success, it prunes old versions and posts one "Gateway upgraded" notice. If the new
-   version isn't in the dashboard's sign-in allowlist yet, the notice says that sign-in
-   and conversation moves stay off.
+11. On success, it prunes old versions and posts one "Gateway upgraded" notice.
 
 Results go to `/var/lib/personal-codex-router/gateway-upgrade.json`. The dashboard turns
 each event into an inbox notice (`kind: gateway_upgrade`) for a week, and `router-ops.py`
 delivers it to the desktop once. Rollbacks are critical, everything else is normal.
 A refusal or a download failure is posted once per version pair. Never going idle posts
 nothing: the version stays staged, the "available" notice stays, and the next night tries again.
+
+## Isolated gates
+
+Dashboard sign-in and conversation moves work only on versions where they were verified. The
+upgrader runs those checks itself, so a new version no longer turns them off:
+
+- `signin`: `tests/gateway_replace_integration.py --assume-tested`, about 50 s. Replaced Codex
+  credentials survive concurrent refreshes and a restart.
+- `moves`: `tests/gateway_upgrade_isolated.py --gate`, about 30 s. A session keeps its account, a
+  TTL change releases the pin, a `429` or `503` fails over, and the refused account comes back into
+  rotation, for Codex and Claude. The process reports from memory every setting that step 10 compares.
+
+Both use the exact installed binary with synthetic credentials and mock providers. Each runs in a
+transient systemd unit with a throwaway user, its own network and `/tmp`, no access to the homes or
+the gateway's credentials, and a ten-minute limit, so it cannot reach the live gateway. Only the
+gate's own `GATE PASSED <version>` line with exit status 0 counts: a skip, a timeout or a broken
+harness leaves the version unvalidated.
+
+Passes are recorded per version under `validated` in `gateway-upgrade.json`. The dashboard accepts a
+version for sign-in or moves if its built-in list (`TESTED_GATEWAYS`, `MOVE_TESTED_GATEWAYS`) or that
+record has it. The lists cover versions validated by hand, such as 8.1.35, 8.1.36 and 8.1.37.
 
 ## What it changes on its own
 
@@ -122,14 +147,15 @@ rejects the `server.server-id` key; for that, follow the 8.1.12 runbook's rollba
 
 - `upgrade-gateway.py --dry-run [--version X --min-age-hours 0]`: downloads and verifies
   into scratch, runs the pre-check, and prints the switch and prune plan. It changes nothing.
-- `--stage-only`: installs and stages, then stops before waiting.
+- `--stage-only`: installs, stages and runs the isolated gates, then stops before waiting. With no
+  newer release it only validates the running version.
 - `--version X`: upgrades only to that exact stable version.
 - Watch a run: `journalctl -fu personal-codex-router-gateway-upgrade.service`. One-off runs
   started with `systemd-run --unit=<name> --no-block …` log under `<name>.service`; stop one
   before it switches with `sudo -n systemctl stop <name>.service`.
-- After a version change, run the isolated gates (`tests/gateway_replace_integration.py`,
-  `tests/gateway_upgrade_isolated.py`) before adding it to the dashboard's
-  `TESTED_GATEWAYS` / `MOVE_TESTED_GATEWAYS`.
+- To check a build by hand, run both gates from a checkout. Without `--gate`, the second one also
+  covers model routes, the Claude wire profile, the request-error rules and usage collection.
+  `tests/gateway_overload_isolated.py` checks the [Codex overload rules](claude-routing.md#codex-overloads-2026-12-25).
 
 ## First run: 8.1.12 → 8.1.21 (2026-12-11)
 

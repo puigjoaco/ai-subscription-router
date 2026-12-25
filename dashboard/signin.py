@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+from pathlib import Path
 import re
 import secrets
 import threading
@@ -34,7 +35,9 @@ REDIRECT = 'https://auth.openai.com/deviceauth/callback'
 AUTH = 'https://api.openai.com/auth'
 # Gateway builds whose Codex persistence was validated with
 # tests/gateway_replace_integration.py. Extend only after re-running it.
-TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21', '8.1.23')
+TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21', '8.1.23', '8.1.35', '8.1.36', '8.1.37')
+# Later builds: the automatic upgrader runs the same isolated gates and records which ones each version passed.
+UPGRADE_STATE = Path('/var/lib/personal-codex-router/gateway-upgrade.json')
 # The gateway's own /api-call timeout (defaultAPICallTimeout, api_tools.go:24), plus margin.
 ECHO_LINGER_SECONDS = 65
 # Completion's sync, verify and enable after the save; expiry ends as saved_unconfirmed.
@@ -149,6 +152,14 @@ def gateway_version(config):
     """The X-CPA-VERSION build for the journal, only if it looks like a version."""
     version = getattr(config, 'version', None)
     return version if isinstance(version, str) and re.fullmatch(r'[0-9A-Za-z.+_-]{1,40}', version) else None
+
+
+def gate_passed(version, gate):
+    """Whether scripts/upgrade-gateway.py recorded that this build passed one isolated gate."""
+    try:
+        return gate in json.loads(UPGRADE_STATE.read_text())['validated'][version]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def credential_identity(saved):
@@ -481,7 +492,8 @@ class SigninManager:
 
     @staticmethod
     def tested(config):
-        return getattr(config, 'version', None) in TESTED_GATEWAYS
+        version = getattr(config, 'version', None)
+        return version in TESTED_GATEWAYS or gate_passed(version, 'signin')
 
     def save(self, session, tokens):
         """Write the new tokens to disk under the gateway's credential lock. Raises before writing."""

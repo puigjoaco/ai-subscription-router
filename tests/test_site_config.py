@@ -300,6 +300,10 @@ class HostInstallerTests(unittest.TestCase):
                                          SimpleNamespace(gr_gid=987 if name == installer.PROVIDER_STATUS_USER else os.getgid())),
                             patch.object(installer.os, 'getgrouplist', return_value=[987]),
                             patch.object(installer, 'command', command),
+                            # As root on an installed host, these three would reach the live gateway.
+                            patch.object(installer, 'ensure_model_catalog_config', return_value='ok'),
+                            patch.object(installer, 'ensure_codex_overload_rule', return_value='ok'),
+                            patch.object(installer, 'fast_mode_step', return_value=0),
                             patch.object(sys, 'argv', ['install-operations.py', '--apply']), redirect_stdout(io.StringIO())):
                 stack.enter_context(context)
             overview = stack.enter_context(patch.object(installer, 'overview'))

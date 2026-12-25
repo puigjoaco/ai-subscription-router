@@ -62,6 +62,31 @@ class GatewayBudgetTests(unittest.TestCase):
                 self.elapsed = due
             self.assertEqual(failed.call_count, 11)
 
+    def test_a_new_sign_in_does_not_inherit_the_old_credentials_backoff(self):
+        def cache_after(row, response, reads):
+            cache = usage.UsageCache(clock=lambda: self.elapsed, wall_clock=lambda: NOW + self.elapsed,
+                                     jitter=lambda: 0, daily_jitter=lambda: 0)
+            for _ in range(reads):  # signed out: every read of the old credential fails
+                self.elapsed = max(self.elapsed, cache.entries.get((provider, row['auth_index']), {}).get('due', 0))
+                cache.fetch(row, Mock(return_value=response))
+            self.elapsed += 60
+            cache.signed_in(row)
+            return cache
+        for provider, body in (('claude', claude_body(reset=NOW + 900000)), ('codex', codex_body(20, reset=NOW + 900000))):
+            with self.subTest(provider):
+                row, good = account(provider), Mock(return_value=dict(status_code=200, body=body))
+                cache = cache_after(row, dict(status_code=401), 7)
+                cache.fetch(row, Mock(return_value=dict(status_code=503)))  # the new credential's first read fails
+                self.assertEqual(cache.fetch(row, good)['status'], 'error')
+                self.elapsed += 300
+                self.assertEqual(cache.fetch(row, good)['status'], 'ok')
+                # A local hour after a 429 is dropped; the provider's own Retry-After is not.
+                self.assertEqual(cache_after(row, dict(status_code=429), 1).fetch(row, good)['status'], 'ok')
+                cache = cache_after(row, dict(status_code=429, header={'Retry-After': ['600']}), 1)
+                self.assertEqual(cache.fetch(row, good)['status'], 'error')
+                self.elapsed += 600
+                self.assertEqual(cache.fetch(row, good)['status'], 'ok')
+
     def test_latest_exhausted_primary_reset_without_hourly_cap(self):
         for body, delay in ((claude_body(100), 660),
                             (claude_body(100, reset=NOW + 10), 70),
@@ -429,6 +454,43 @@ class RefreshHTTPTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 3)
         self.state.codex_billing.refresh.assert_called_once()
         self.assertEqual(self.overview()['kimi']['usage_refresh'], dict(supported=False, available_at=None))
+
+    def test_codex_card_sign_in_drops_the_backoff_a_redeemed_reset_keeps(self):
+        row, signins = self.rows[0], self.state.signins
+        def reads(refresh, status):
+            self.response, before = dict(status_code=status), len(self.calls)
+            refresh(row['auth_index'])
+            return len(self.calls) - before
+        self.assertEqual(reads(self.state.after_reset, 429), 1)
+        self.elapsed += 60
+        # A redeemed reset and a routing switch keep the same credential, so they wait.
+        self.assertEqual(reads(self.state.after_reset, 200), 0)
+        self.assertEqual(reads(self.state.signin_changed, 200), 0)
+        self.assertEqual(reads(signins.changed, 429), 1)  # the sign-in's own callback
+        signins.outcomes[row['auth_index']] = {'kind': 'signed_in', 'at': signins.clock(),
+                                               'identity': server.account_access.identity(row)}
+        self.elapsed += 60
+        # A reset redeemed minutes after that sign-in must not drop the new wait.
+        self.assertEqual(reads(self.state.after_reset, 200), 0)
+        self.assertEqual(reads(signins.changed, 200), 1)
+        self.assertEqual(self.state.usage_cache.cached(row)['status'], 'ok')
+
+    def test_adding_a_claude_account_again_clears_its_profile_backoff_too(self):
+        row, cache, call = self.rows[1], self.state.profiles.cache, Mock(return_value=dict(status_code=401))
+        def read():
+            before = call.call_count
+            self.state.profiles.fetch(row, call, self.state.usage_cache)
+            return call.call_count - before
+        for _ in range(7):
+            self.elapsed = max(self.elapsed, cache.entries.get(('claude', row['auth_index']), {}).get('due', 0))
+            self.assertEqual(read(), 1)
+        self.elapsed += 300
+        self.assertEqual(read(), 0)
+        with patch.object(self.state, 'refresh'):
+            self.state.accounts_changed(row)
+        self.assertEqual(read(), 1)  # at once, and again five minutes after one failure
+        self.elapsed += 300
+        self.assertEqual(read(), 1)
 
     def test_antigravity_refresh_waits_for_the_user_collector_and_never_calls_the_gateway(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server, 'CLAUDE_USAGE', Path(folder)/'claude.json'), \

@@ -5,6 +5,7 @@ import base64
 import concurrent.futures
 import copy
 import datetime as dt
+import functools
 import gzip
 import importlib.util
 import json
@@ -63,7 +64,7 @@ DB = Path('/var/lib/personal-codex-router/usage.sqlite3')
 PREFERENCE = Path('/var/lib/personal-codex-router-routing/status.json')
 # Builds where a TTL change was verified to replace the selector and release every pin; separate from
 # sign-in's TESTED_GATEWAYS, whose check never touches affinity. See docs/move-conversations-2026-10-17.md.
-MOVE_TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21', '8.1.23')
+MOVE_TESTED_GATEWAYS = ('8.0.30', '8.0.43', '8.0.47', '8.0.79', '8.1.12', '8.1.21', '8.1.23', '8.1.35', '8.1.36', '8.1.37')
 MOVE_REQUEST_DIR = Path('/run/personal-codex-router-move-request')
 MOVE_RESULT = Path('/run/personal-codex-router-move/result.json')
 MOVE_HELPER = Path('/opt/personal-codex-router/move-conversations.py')
@@ -639,7 +640,8 @@ def move_available(request_dir=None, helper=None):
 
 def move_tested(config):
     """Whether the gateway build that served this config is one where a TTL change was verified to drop pins."""
-    return getattr(config, 'version', None) in MOVE_TESTED_GATEWAYS
+    version = getattr(config, 'version', None)
+    return version in MOVE_TESTED_GATEWAYS or signin.gate_passed(version, 'moves')
 
 
 def _duration(value):
@@ -994,7 +996,8 @@ class GatewayState:
         self.codex_billing = codex_billing if codex_billing is not None else subscriptions.CodexBilling()
         self.models_cache = providers.ModelsCache()
         self.api_key_models_cache = providers.ModelsCache(load=api_keys.model_definitions)
-        self.signins = signin.SigninManager(lambda *a, **kw: api(*a, **kw), self.lifecycle_lock, self.signin_changed)
+        self.signins = signin.SigninManager(lambda *a, **kw: api(*a, **kw), self.lifecycle_lock,
+                                             functools.partial(self.signin_changed, signed_in=True))
         self.adds = account_add.AddManager(lambda *a, **kw: api(*a, **kw), self.lifecycle_lock, self.accounts_changed)
         self.api_keys = api_keys.APIKeyManager(self.lifecycle_lock, self.accounts_changed, oauth_models=self.oauth_models)
         self.account_mutations = account_mutations.AccountMutations(
@@ -1019,6 +1022,8 @@ class GatewayState:
     def accounts_changed(self, signed_in=None):
         if signed_in:
             self.usage_cache.signed_in(signed_in)
+            if signed_in.get('type') == 'claude':
+                self.profiles.cache.signed_in(signed_in)
         # Invalidate the normal refresh throttle; the existing fetch owns publication.
         with self.lock:
             self.last_attempt = 0
@@ -1161,11 +1166,11 @@ class GatewayState:
         return any(not r.get('disabled') and not r.get('unavailable') and r.get('status') == 'active'
                    for r in others)
 
-    def after_reset(self, account_id):
+    def after_reset(self, account_id, signed_in=False):
         with self.lifecycle_lock:
-            return self._after_reset(account_id)
+            return self._after_reset(account_id, signed_in)
 
-    def _after_reset(self, account_id):
+    def _after_reset(self, account_id, signed_in):
         steps = {'quota_refresh': 'failed', 'routing_reconcile': 'failed'}
         try:
             priority_checked_at = utcnow()
@@ -1175,7 +1180,8 @@ class GatewayState:
             if len(files) != 1:
                 raise ValueError('Account identity unavailable')
             files = self.access.reconcile(files, api, prune=False)
-            self.usage_cache.due_now(files[0])
+            # A sign-in replaced the credential earlier reads failed with; a redeemed reset keeps their backoff.
+            (self.usage_cache.signed_in if signed_in else self.usage_cache.due_now)(files[0])
             account = fetch_account(files[0], self.resets, cache=self.usage_cache, credit_spending=self.credit_spending)
             self.access.project(files[0], account)
             account['priority_checked_at'] = priority_checked_at
@@ -1194,8 +1200,8 @@ class GatewayState:
             pass
         return steps
 
-    def signin_changed(self, account_id):
-        self.after_reset(account_id)
+    def signin_changed(self, account_id, signed_in=False):
+        self.after_reset(account_id, signed_in)
         try:
             self.notices.update(self.snapshot())
         except Exception:

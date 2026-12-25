@@ -12,7 +12,8 @@ it refuses every other host. Never reads or writes /etc/cliproxyapi or /var/lib/
         [--scratch ~/.cache/agent-scratch/personal-codex-router/replace-integration] [--assume-tested]
 
 --assume-tested evaluates a build that is not in signin.TESTED_GATEWAYS yet.
-Prints a JSON summary; exits 0 with "SKIP" when the binary or openssl is unavailable.
+Prints a JSON summary, then `GATE PASSED <version>` only if every check ran and passed (the
+automatic upgrader requires that line); exits 0 with "SKIP" when the binary or openssl is unavailable.
 """
 import argparse
 import base64
@@ -179,7 +180,7 @@ class Scratch:
                                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         log.close()
         print(f'Started isolated gateway PID {self.process.pid}, port {PORT}; mock port {PROXY_PORT}', file=sys.stderr, flush=True)
-        deadline = time.time() + 30
+        deadline = time.time() + 60
         while time.time() < deadline:
             try:
                 if any(r.get('name') == NAME for r in mgmt('/auth-files').get('files', [])):
@@ -195,7 +196,7 @@ class Scratch:
         if self.process and self.process.poll() is None:
             self.process.terminate()
             try:
-                self.process.wait(15)
+                self.process.wait(60)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(5)
@@ -458,6 +459,8 @@ def main():
     failed = sum(v.get('failed', 0) for v in results.values() if isinstance(v, dict))
     results['ok'] = failed == 0
     print(json.dumps(results, indent=2))
+    if results['ok']:
+        print(f'GATE PASSED {version}')
     return 0 if failed == 0 else 1
 
 

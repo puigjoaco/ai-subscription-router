@@ -51,6 +51,8 @@ SCRIPTS = ('site_config.py', 'collect-usage.py', 'collect-request-outcomes.py', 
            'router-ops.py', 'router-preview.py', 'router-preview.mjs', 'renew-preview-cert.py', 'retain-usage.py',
            'check-gateway-release.py', 'upgrade-gateway.py', 'run-tests.py', 'nightly-tests.py', 'publish-public-copy.py',
            'watch-model-access.py')
+# The automatic upgrader runs these isolated gates on every gateway version before switching to it.
+GATE_FILES = ('gateway_replace_integration.py', 'gateway_upgrade_isolated.py', 'fixtures/config-v8-nested.yaml')
 CACHES = {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 PREVIEW_BIND = None
 PREVIEW_TLS_HOSTNAME = None
@@ -122,14 +124,19 @@ def fast_mode_step(*, apply=False, skip=False, gateway_pid=None):
         return FAST_MODE_FAILURE
 
 
+def running_config():
+    """(headers, configuration) the gateway holds in memory; its v8 endpoint would only echo the file."""
+    key = Path('/etc/cliproxyapi/dashboard-management-key').read_text().strip()
+    request = Request('http://127.0.0.1:8317/v0/management/config',
+                      headers={'Authorization': 'Bearer ' + key, 'Connection': 'close'})
+    with urlopen(request, timeout=10) as response:
+        return response.headers, json.load(response)
+
+
 def gateway_version():
     """The running gateway's X-CPA-VERSION header (text, tuple), or (None, None)."""
     try:
-        key = Path('/etc/cliproxyapi/dashboard-management-key').read_text().strip()
-        request = Request('http://127.0.0.1:8317/v0/management/config',
-                          headers={'Authorization': 'Bearer ' + key, 'Connection': 'close'})
-        with urlopen(request, timeout=10) as response:
-            text = response.headers.get('X-CPA-VERSION') or ''
+        text = running_config()[0].get('X-CPA-VERSION') or ''
     except (OSError, ValueError):
         return None, None
     match = re.fullmatch(r'v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})', text)
@@ -174,6 +181,70 @@ def ensure_model_catalog_config():
     return 'added models.catalog and models.codex-catalog to the gateway config (hot reload, no restart)'
 
 
+def codex_overload_edit(original, rules):
+    """The config with oauth.request-scoped-errors.codex added, every other byte kept; None when a codex entry exists."""
+    import gateway_config
+    yaml, child, text = gateway_config.yaml, gateway_config._mapping_child, original.decode()
+    expected = yaml.safe_load(text)
+    if gateway_config.layout(expected) != 'v8':
+        raise ValueError('not the nested v8 layout')
+    oauth = child(yaml.compose(text), 'oauth')
+    errors = child(oauth, 'request-scoped-errors')
+    if errors is not None and child(errors, 'codex') is not None:
+        return None
+    node, key, value = (oauth, 'request-scoped-errors', {'codex': rules}) if errors is None else (errors, 'codex', rules)
+    if node.flow_style or not node.value:
+        raise ValueError('expected a block mapping')
+    expected['oauth'].setdefault('request-scoped-errors', {})['codex'] = rules
+    first = node.value[0][0].start_mark
+    start = first.index - first.column
+    text = text[:start] + ' ' * first.column + f'{key}: {json.dumps(value)}\n' + text[start:]
+    if yaml.safe_load(text) != expected:
+        raise ValueError('unexpected configuration change')
+    return text.encode()
+
+
+def ensure_codex_overload_rule():
+    """Keep one OpenAI overload from blocking an account for every conversation; same inode, hot reload, confirmed."""
+    import gateway_config
+    rules = gateway_config.yaml.safe_load((ROOT / 'config/gateway.example.yaml').read_text())[
+        'oauth']['request-scoped-errors']['codex']
+    by_hand = ('; rerun this install, or add oauth.request-scoped-errors.codex from '
+               'config/gateway.example.yaml by hand')
+
+    def confirmed():
+        return (running_config()[1].get('oauth-request-scoped-errors') or {}).get('codex') == rules
+
+    try:
+        confirmed()  # A gateway that cannot be read could not confirm the change either.
+        original = GATEWAY_CONFIG.read_bytes()
+        candidate = codex_overload_edit(original, rules)
+        if candidate is None:
+            return 'the gateway config already has a codex entry in oauth.request-scoped-errors; left unchanged'
+        written = candidate
+        try:
+            gateway_config.write_same_inode(GATEWAY_CONFIG, candidate, original)
+        except OSError:
+            written = GATEWAY_CONFIG.read_bytes()  # cut short, as by a full disk
+            if written == original:
+                raise
+    except (OSError, ValueError, gateway_config.yaml.YAMLError) as error:
+        # YAML error text can quote the config; print only our own messages.
+        return f'gateway config left unchanged ({error if type(error) is ValueError else type(error).__name__}){by_hand}'
+    for _ in range(20 if written == candidate else 0):
+        try:
+            if confirmed():
+                return 'added to the gateway config (hot reload, no restart)'
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    try:
+        gateway_config.write_same_inode(GATEWAY_CONFIG, original, written)
+    except (OSError, ValueError):
+        return 'NOT confirmed, and the previous gateway config could not be put back; check /etc/cliproxyapi/config.yaml'
+    return 'NOT confirmed by the gateway, so its previous config was restored' + by_hand
+
+
 def install_model_watcher():
     MODEL_CATALOG.mkdir(mode=0o2750, exist_ok=True)
     os.chown(MODEL_CATALOG, 0, grp.getgrnam('cliproxyapi').gr_gid)
@@ -216,6 +287,7 @@ def install_files(claude_watch_only=False, account_access_only=False, t3_usage_o
                     (ROOT / 'scripts/personal-codex-router-dashboard.service',
                      Path('/etc/systemd/system/personal-codex-router-dashboard.service'), 0o644)]
     files = [(ROOT / 'scripts' / name, DEST / name, 0o755) for name in SCRIPTS]
+    files += [(ROOT / 'tests' / name, DEST / 'tests' / name, 0o644) for name in GATE_FILES]
     dashboard = ROOT / 'dashboard'
     for source in sorted(dashboard.rglob('*')):
         relative = source.relative_to(dashboard)
@@ -646,6 +718,8 @@ def main():
         print(f'Enable personal-codex-router-model-access.timer (new Codex models, every five minutes); create '
               f'{MODEL_CATALOG} (root:cliproxyapi, 2750); retire hand-made codex-router-model-access units; '
               'add the gateway models: catalog section if missing (CLIProxyAPI 8.0.45+, hot reload, no restart).')
+        print('Add the Codex overload rule to the gateway config if Codex has none (hot reload, no restart; '
+              'restored if the gateway does not confirm it).')
         configure_nightly_tests(site_config.desktop(SITE_SETTINGS))
         print(f'Create dedicated system user {PROVIDER_STATUS_USER} (no home, no login).')
         print('The collector preserves /run/personal-codex-router-provider-status '
@@ -797,6 +871,7 @@ def main():
             'personal-codex-router-url.socket', 'personal-codex-router-backup.timer',
             'personal-codex-router-ops.timer', 'personal-codex-router-move.path')
     install_model_watcher()
+    print('Codex overload rule: ' + ensure_codex_overload_rule() + '.', flush=True)
     if SITE_SETTINGS['devices']:
         command('systemctl', 'start', 'personal-codex-router-preview-cert.service', timeout=190)
         command('systemctl', 'enable', '--now', 'personal-codex-router-preview-cert.timer')

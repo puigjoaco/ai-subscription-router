@@ -34,6 +34,14 @@ oauth:
       - status: 529
         match: [overloaded_error]
         action: stop
+    codex:
+      # OpenAI sends a five-minute retry hint with an overload; it must not block the account for every conversation.
+      - status: 502
+        match: [server_is_overloaded]
+        action: stop
+      - status: 503
+        match: [server_is_overloaded]
+        action: stop
 routing:
   strategy: round-robin
   # Keep healthy conversations on their assigned account.
