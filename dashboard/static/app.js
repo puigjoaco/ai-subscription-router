@@ -241,13 +241,13 @@ function usageRefreshButton(provider, a, name, attrs='') {
   const info=usageRefreshInfo(provider,a);if(!info)return '';
   const id=provider+':'+a.key, local=usageRefresh.get(id), now=Date.now(), until=usageRefreshUntil(info,local), busy=!!local?.busy;
   const title=busy ? 'Refreshing usage' : failed ? 'Connection lost' : until>now ?
-    `${local?.limited && local.until>=until ? 'Rate-limited · try again in' : 'Available in'} ${waitText(until-now)}` : 'Refresh usage';
+    `${local?.limited && local.until>=until ? 'Usage check limited · try again in' : 'Available in'} ${waitText(until-now)}` : 'Refresh usage';
   return `<button type="button" class="usage-refresh${busy ? ' refreshing' : ''}" id="${esc(`usage-refresh-${provider}-${a.key}`)}" data-usage-refresh="${esc(id)}" aria-label="Refresh usage · ${esc(name)}" title="${esc(title)}"${busy || failed || until>now ? ' aria-disabled="true"' : ''}${busy ? ' aria-busy="true"' : ''}${attrs ? ' '+attrs : ''}>${icon('refresh')}</button>`;
 }
 function usageRefreshNote(provider, a) {
   const local=usageRefresh.get(provider+':'+a?.key), now=Date.now();
   if(!(local?.noteUntil>now))return '';
-  return local.limited ? `<div class="fast-usage warn usage-refresh-note" role="status">Rate-limited · try again in ${esc(waitText(local.until-now))}</div>`
+  return local.limited ? `<div class="fast-usage warn usage-refresh-note" role="status">Usage check limited · try again in ${esc(waitText(local.until-now))}</div>`
     : `<div class="fast-usage error usage-refresh-note" role="status">Couldn't refresh usage. Try again.</div>`;
 }
 const isKeyAccount = a => a?.kind==='api_key';
@@ -823,7 +823,8 @@ function watchState(a) {
   }
   const updated = a.independent_windows===true ? (Number.isFinite(checked) ? relative(checked) : '')
     : (a.checked_at ? relative(a.checked_at) : '');
-  if (a.error === 'http_429') return {text: 'Rate-limited' + (updated ? ' · ' + updated.charAt(0).toLowerCase() + updated.slice(1) : ''), tone: 'warn'};
+  if (a.error === 'http_429') return {text: 'Usage check limited' + (updated ? ' · ' + updated.charAt(0).toLowerCase() + updated.slice(1) : ''), tone: 'warn',
+    title: 'Anthropic limited the usage checks, not the account'};
   // A reading ends at its reset and the next arrives within minutes; the server marks that gap, which is not a fault.
   if (a.just_reset === true) return {text: 'Just reset · updating', tone: 'ok'};
   if (a.status === 'stale' || (a.status === 'ok' && !Number.isFinite(checked)) ||
@@ -838,6 +839,7 @@ function claudeCardState(a,data) {
   const runtime=(data.gateway?.claude_accounts || []).find(r=>r.key===a.key && r.auth_index===a.auth_index);
   if(!failed && (a.auth_state==='sign_in_required' || runtime?.auth_state==='sign_in_required' ||
       ['expired_token','missing_token'].includes(a.status)))return {text:'Sign in required',tone:state.tone==='down'?'down':'warn'};
+  if(!failed && runtime?.waiting_for_network)return {text:'Waiting for the network',tone:'warn',title:'The sign-in renews as soon as Anthropic can be reached'};
   if(state.tone!=='ok')return state;
   // Routing off reads "Disabled", as on Codex and other cards.
   if(claudeRoutingState(a)===false)return {text:'Disabled',tone:'',title:'Disabled for routing · '+state.text};

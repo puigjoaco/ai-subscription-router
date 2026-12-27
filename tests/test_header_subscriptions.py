@@ -86,18 +86,34 @@ class HeaderTests(unittest.TestCase):
 
     def test_a_401_while_the_gateway_renews_an_expired_token_is_not_a_sign_out(self):
         # A laptop wakes with an expired token and no network; the gateway retries minutes later.
-        waking = dict(self.row, status='error', unavailable=True, status_message='token expired',
+        row, call = file('xai'), Mock(return_value=dict(status_code=200, body=dict(config=dict(monthlyLimit=100, used=10))))
+        waking = dict(row, status='error', unavailable=True, status_message='token expired',
                       last_refresh=usage.stamp(self.now - 40000))
         failed = self.cache.fetch(waking, Mock(return_value=dict(status_code=401)))
         self.assertEqual((failed['status'], failed['error']), ('error', 'usage_unavailable'))
         self.assertNotIn('auth_state', failed)
         self.now += 20
-        self.assertEqual(self.cache.fetch(waking, self.call)['status'], 'error')
-        self.call.assert_not_called()  # nothing was renewed: still backing off
+        self.assertEqual(self.cache.fetch(waking, call)['status'], 'error')
+        call.assert_not_called()  # nothing was renewed: still backing off
         self.now += 20
-        view = self.cache.fetch(dict(self.row, last_refresh=usage.stamp(self.now - 5)), self.call)
-        self.call.assert_called_once()  # the renewal makes a read due inside the backoff
+        view = self.cache.fetch(dict(row, last_refresh=usage.stamp(self.now - 5)), call)
+        call.assert_called_once()  # the renewal makes a read due inside the backoff
         self.assertEqual(view['status'], 'ok')
+
+    def test_an_expired_claude_token_reads_nothing_until_the_gateway_renews_it(self):
+        waking = dict(self.row, status='error', unavailable=True, status_message='token expired')
+        self.assertEqual(self.cache.fetch(waking, self.call)['windows'], [])
+        self.call.assert_not_called()
+        before = self.cache.fetch(self.row, self.call)
+        self.now += 1000
+        self.assertEqual(self.cache.fetch(waking, self.call), before)  # the last reading stands
+        with self.assertRaises(usage.RefreshError) as refused:
+            self.cache.fetch(waking, self.call, manual=True)
+        self.assertEqual((refused.exception.code, refused.exception.status), ('usage_unavailable', 503))
+        self.call.assert_called_once()
+        view = self.cache.fetch(self.row, self.call)  # renewed: one read is due at once
+        self.assertEqual((view['status'], view['checked_at']), ('ok', usage.stamp(self.now)))
+        self.assertEqual(self.call.call_count, 2)
 
     def test_a_401_with_a_rejected_sign_in_still_needs_sign_in(self):
         for message in ('unauthorized', 'unauthorized (refresh token invalid)', 'invalid grant (retrying)'):

@@ -778,6 +778,12 @@ class UsageCache:
                                                        due=0, inflight=False, failures=0))
             external = max(0, (epoch(provider_retry_at) or 0) - self.wall_clock())
             entry['provider_due'] = max(entry.get('provider_due', 0), self.clock() + external)
+            if file['type'] == 'claude' and renewal_pending(file):
+                # Anthropic refuses the expired token, and answers a second read with an hour's wait.
+                # A due read stays pending for the renewed one.
+                if manual:
+                    raise RefreshError('usage_unavailable', 503)
+                return copy.deepcopy(entry['view']) if entry['binding'] == binding else empty
             if manual:
                 if entry['inflight']:
                     raise RefreshError('busy', 409)
