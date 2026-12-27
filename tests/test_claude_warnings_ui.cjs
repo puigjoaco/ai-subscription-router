@@ -73,7 +73,7 @@ function harness(){
   delete h.data.gateway.claude_preference;
   assert.match(h.c.claudeCardState(a,h.data).title,/All Claude accounts are near their limits/);
   a.windows[0].remaining=0;state=h.c.claudeCardState(a,h.data);assert.match(state.text,/Out · back in/);
-  a.error='http_429';assert.match(h.c.claudeCardState(a,h.data).text,/Rate-limited/);
+  a.error='http_429';assert.match(h.c.claudeCardState(a,h.data).text,/Usage check limited/);
   h.run('failed=true');assert.equal(h.c.claudeCardState(a,h.data).text,'Status stale');h.run('failed=false');
   a.error=null;a.windows[0].resets_at=clock/1000-1;assert.match(h.c.claudeCardState(a,h.data).text,/Stale/);
   assert.match(h.c.limitRow('5-hour limit',{remaining:8},true),/class="low">8% remaining/);

@@ -836,7 +836,8 @@ def claude_routing_projection(files, checked_at):
                  routing_enabled=(f.get('disabled') is not True and f.get('status') != 'disabled')
                                  if f.get('email') in verified else None,
                  routing_draining=f.get('email') in draining,
-                 runtime_available=routing_policy.claude_runtime_available(f))
+                 runtime_available=routing_policy.claude_runtime_available(f),
+                 waiting_for_network=usage_adapters.renewal_pending(f))
             for f in files if f.get('type') == 'claude' and not api_keys.is_api_key_row(f)]
 
 
@@ -1017,6 +1018,7 @@ class GatewayState:
         self.running = False
         self.last_attempt = 0
         self.sign_in_ends = {}
+        self.renewals_answered = set()  # Sign-ins whose last failed renewal got an answer from the provider.
         self.account_updates = {}
         self.data = {'online': None, 'checked_at': None, 'accounts': [], 'routing': {}, 'error': None,
                      'move_available': False}
@@ -1055,7 +1057,7 @@ class GatewayState:
 
     def _refresh_usage(self, provider, key, deadline, after_reset):
         call = deadline.wrap(api)
-        files = routing_policy.inventory_snapshot(call)
+        files = (self.renewed_inventory if provider == 'claude' else routing_policy.inventory_snapshot)(call)
         matches = [f for f in files if f.get('type') == provider and f.get('name') == key]
         if len(matches) != 1:
             raise usage_adapters.RefreshError('unknown_account', 404)
@@ -1491,18 +1493,51 @@ class GatewayState:
             with self.lock:
                 self.running = False
 
-    def read_sign_in_ends(self):
-        """When each sign-in the provider refused to renew stops working, by account.
+    def read_sign_in_ends(self, call):
+        """When each sign-in the provider refused to renew stops working, by account. Returns every sign-in's row.
 
         The gateway learns of a refusal hours before the current token ends."""
         try:
-            ends = {row['auth_index']: end for row in api('/v8/management/credentials')['files']
+            rows = call('/v8/management/credentials')['files']
+            ends = {row['auth_index']: end for row in rows
                     if row.get('requires_sign_in') is True
                     and (end := usage_adapters.epoch(row.get('access_token_expires_at')))}
+            answered = {row['auth_index'] for row in rows if (row.get('refresh_error') or {}).get('http_status')}
         except Exception:
-            return  # Keep the last answer; a gateway without this list never gives one.
+            return []  # Keep the last answer; a gateway without this list never gives one.
         with self.lock:
-            self.sign_in_ends = ends
+            self.sign_in_ends, self.renewals_answered = ends, answered
+        return rows
+
+    def renewed_inventory(self, call):
+        """The gateway's accounts, after asking again for the Claude renewals that never reached Anthropic.
+
+        A laptop wakes before its network is back. The gateway's own renewal fails, and it then serves no
+        request with that account for five minutes. Once Anthropic has answered, the gateway's wait stands."""
+        def ended(row):
+            return row.get('type') == 'claude' and (
+                usage_adapters.epoch(row.get('access_token_expires_at')) or math.inf) <= time.time()
+
+        def renew(row):
+            try:
+                # The v8 reply leaves the new tokens out.
+                reply = call('/v8/management/credentials/refresh', {'name': row['name'], 'auth_index': row['auth_index']})
+                # A sign-in without a refresh token gets the same reply, still with its old date.
+                if not ended(dict(row, **reply['auth'])):
+                    self.usage_cache.due_now(row)  # The last reading is from before the computer slept.
+            except Exception:
+                return row['auth_index']  # Usually still offline; the next poll asks again.
+
+        rows = [row for row in self.read_sign_in_ends(call)
+                if ended(row) and row['auth_index'] not in self.renewals_answered]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            failed = set(pool.map(renew, rows)) - {None}
+        files = routing_policy.inventory_snapshot(call)
+        for file in files:
+            # The gateway does not say so while its own try is still hanging, nor for a turned-off account.
+            if file.get('auth_index') in failed and file.get('status') != 'active':
+                file['status_message'] = 'token expired'
+        return files
 
     def _fetch_locked(self):
         try:
@@ -1510,8 +1545,7 @@ class GatewayState:
                 updates = dict(self.account_updates)
             # Date the priority read before quota polling can delay publication.
             priority_checked_at = utcnow()
-            all_files = routing_policy.inventory_snapshot(api)
-            self.read_sign_in_ends()
+            all_files = self.renewed_inventory(api)
             claude_accounts = claude_routing_projection(all_files, priority_checked_at)
             files = [f for f in all_files if f.get('type') == 'codex']
             self.credit_spending.prune(files)
@@ -1646,7 +1680,7 @@ class GatewayState:
     def snapshot(self):
         with self.lock:
             result = {**copy.deepcopy(self.data), 'refreshing': self.running}
-            ends = self.sign_in_ends
+            ends, answered = self.sign_in_ends, self.renewals_answered
         signed_in = claude_sign_ins()
         # Applied here because several reads publish these rows. Until its end the account still serves.
         for row in result.get('inventory', []):
@@ -1657,6 +1691,8 @@ class GatewayState:
         for account in result.get('claude_accounts', []):
             if ends.get(account.get('auth_index'), math.inf) <= time.time():
                 account['auth_state'] = 'sign_in_required'
+            if account.get('auth_index') in answered:
+                account['waiting_for_network'] = False
         result['account_models'] = self.models_cache.view(result.get('inventory', []))
         codex_catalog.attach_access(result['accounts'])
         result['pool'] = pool_status(result)

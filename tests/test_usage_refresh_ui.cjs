@@ -153,12 +153,12 @@ function click(id,html=cards.xai()){
   click('xai:xai-0.json');await flush();
   respond(429,{error:'rate_limited',retry_at:iso(12*60)});await flush();
   assert.deepEqual(loads,[]);
-  assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Rate-limited · try again in 12 min" aria-disabled="true">$/);
-  assert.match(cards.xai(),/<div class="fast-usage warn usage-refresh-note" role="status">Rate-limited · try again in 12 min<\/div>/);
+  assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Usage check limited · try again in 12 min" aria-disabled="true">$/);
+  assert.match(cards.xai(),/<div class="fast-usage warn usage-refresh-note" role="status">Usage check limited · try again in 12 min<\/div>/);
   click('xai:xai-0.json');await flush();assert.equal(calls.length,1);
   await advance(10000);
   assert.doesNotMatch(cards.xai(),/fast-usage/);
-  assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Rate-limited · try again in 12 min" aria-disabled="true">$/);
+  assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Usage check limited · try again in 12 min" aria-disabled="true">$/);
   // A later server wait wins and reads as the account's availability.
   xai.usage_refresh={supported:true,available_at:iso(20*60)};
   assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Available in 20 min"/);
@@ -167,7 +167,7 @@ function click(id,html=cards.xai()){
   assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Refresh usage">$/);
   click('xai:xai-0.json');await flush();assert.equal(calls.length,2);
   respond(429,{error:'rate_limited'});await flush();
-  assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Rate-limited · try again in 1 min" aria-disabled="true">$/);
+  assert.match(button(cards.xai(),'xai-xai-0.json'),/title="Usage check limited · try again in 1 min" aria-disabled="true">$/);
 
   // Claude's combined availability can shorten an older local usage-only 429 wait.
   reset();

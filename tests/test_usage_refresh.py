@@ -395,6 +395,89 @@ class RefreshHTTPTests(unittest.TestCase):
             self.state._fetch()
             self.assertEqual(published(3600), ({}, None))
 
+    def test_a_claude_sign_in_that_expired_offline_is_renewed_as_soon_as_the_network_is_back(self):
+        codex, claude, api = self.rows[0], self.rows[1], server.api
+        renewals, network, during = [], [False], []
+        listed = dict(type='claude', name=claude['name'], auth_index=claude['auth_index'], requires_sign_in=False)
+        other = dict(type='codex', name=codex['name'], auth_index=codex['auth_index'], requires_sign_in=False,
+                     access_token_expires_at=usage.stamp(NOW - 60), refresh_error=dict(http_status=0))
+
+        def expire(http_status=0, **row):
+            listed.update(access_token_expires_at=usage.stamp(NOW - 60), refresh_error=dict(http_status=http_status))
+            claude.update(dict(status='error', status_message='token expired', unavailable=True), **row)
+
+        def call(path, body=None, **kwargs):
+            if path == '/config':  # The notices look every ten seconds, also before a poll has published its accounts.
+                during.append(outage())
+            if path == '/v8/management/credentials':
+                return dict(files=copy.deepcopy([listed, other]))
+            if path == '/v8/management/credentials/refresh':
+                renewals.append(body)
+                if not network[0]:
+                    raise HTTPError('http://127.0.0.1', 500, 'offline', {}, None)
+                listed.update(refresh_error=None, access_token_expires_at=usage.stamp(NOW + 28800))
+                claude.update(status_message='', **({} if claude['disabled'] else dict(status='active', unavailable=False)))
+                return dict(ok=True, auth=copy.deepcopy(listed))
+            return api(path, body, **kwargs)
+
+        def poll():
+            before = len(self.calls)
+            self.state._fetch()
+            account = self.state.snapshot()['claude_accounts'][0]
+            return (account['runtime_available'], account['waiting_for_network'],
+                    [c['auth_index'] for c in self.calls[before:]].count(claude['auth_index']))
+
+        outage = lambda: self.state.snapshot()['claude_warnings']['out'] is not None
+        with patch.object(server, 'api', call), patch.object(server.routing_policy, 'reconcile'), \
+                patch.object(server.time, 'time', side_effect=lambda: NOW + self.elapsed), \
+                patch.object(server, 'utcnow', side_effect=lambda: usage.stamp(NOW + self.elapsed)):
+            expire()
+            self.assertEqual((poll(), poll(), outage()), ((False, True, 0), (False, True, 0), False))
+            self.assertEqual(self.post('claude'), (503, {'error': 'usage_unavailable'}))
+            self.assertEqual(renewals, [dict(name=claude['name'], auth_index=claude['auth_index'])] * 3)
+            # The gateway's own try is still hanging, or the account is turned off: its message says something else.
+            for row in (dict(status_message=''), dict(status_message='overloaded_error'),
+                        dict(status='disabled', status_message='disabled via management API', disabled=True)):
+                expire(**row)
+                self.assertEqual((poll()[1:], self.post('claude')[0], outage()), ((True, 0), 503, False))
+            claude['disabled'] = False
+            expire()
+            renewals.clear()
+            self.assertEqual(self.profile_calls, [])
+            network[0] = True
+            self.assertEqual((self.post('codex')[0], outage()), (200, False))
+            self.assertEqual((poll(), len(renewals), outage()), ((True, False, 1), 1, False))
+            self.assertEqual(self.overview()['claude']['usage_checked_at'], usage.stamp(NOW))
+            self.assertEqual((poll(), len(renewals)), ((True, False, 0), 1))
+            # With the network up at the first poll, that poll also replaces the reading from before the sleep.
+            self.elapsed += 500
+            expire()
+            self.assertEqual((poll(), len(renewals)), ((True, False, 1), 2))
+            self.assertEqual(set(during), {False})
+            # An answer from the provider keeps the gateway's own wait, and the account is out meanwhile.
+            expire(http_status=503)
+            self.assertEqual((poll(), len(renewals), outage()), ((False, False, 0), 2, True))
+            # The gateway renews a turned-off account too, so its card can still be refreshed.
+            self.elapsed += 60
+            expire(status='disabled', status_message='disabled', disabled=True)
+            self.assertEqual((self.post('claude'), len(renewals)), ((200, {'ok': True}), 3))
+
+    def test_a_sign_in_that_cannot_be_renewed_is_not_taken_for_one_waiting_for_the_network(self):
+        claude, api, self.response = self.rows[1], server.api, dict(status_code=401)
+        # Without a refresh token the gateway answers "ok" and changes nothing.
+        listed = dict(type='claude', name=claude['name'], auth_index=claude['auth_index'], requires_sign_in=False,
+                      access_token_expires_at=usage.stamp(NOW - 60))
+        claude.update(status='error', unavailable=True)
+        replies = {'/v8/management/credentials': dict(files=[listed]),
+                   '/v8/management/credentials/refresh': dict(ok=True, auth=listed)}
+        with patch.object(server, 'api', lambda path, *a, **kw: copy.deepcopy(replies[path]) if path in replies else api(path, *a, **kw)), \
+                patch.object(server.routing_policy, 'reconcile'), patch.object(server.time, 'time', return_value=NOW):
+            for _ in range(3):
+                self.state._fetch()
+            account = self.state.snapshot()['claude_accounts'][0]
+        self.assertEqual((account['waiting_for_network'], account['_gateway_usage']['auth_state']), (False, 'sign_in_required'))
+        self.assertEqual([c['auth_index'] for c in self.calls].count(claude['auth_index']), 1)  # and it backs off
+
     def setUp(self):
         self.elapsed = 0
         self.state = server.GatewayState(Mock(), Mock(), Mock())

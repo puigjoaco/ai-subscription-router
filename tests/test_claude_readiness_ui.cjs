@@ -149,20 +149,31 @@ test('rate-limited watch and gateway cards retain last update and attempt detail
     h.data.providers=[{id:'claude',accounts:[a]}];
     h.render();
     const html=h.get('watch-grid').innerHTML;
-    assert.equal(h.c.watchState(a).text,'Rate-limited · updated 3h ago');
+    assert.equal(h.c.watchState(a).text,'Usage check limited · updated 3h ago');
     assert.equal(h.c.watchState(a).tone,'warn');
     // The last attempt waits in the state popover's details.
     assert.match(html,/class="account-state watch-state-warn"><button type="button" class="state-text" id="(state-claude-[^"]+)" data-state-tip aria-label="[^"]+" aria-describedby="\1-detail">/);
-    assert.match(html,/<span class="state-detail" id="state-claude-[^"]+-detail" hidden>Last attempt [^<]+ · http_429<\/span>/);
-    assert.match(html,/<span>Rate-limited · updated 3h ago<\/span>/);
+    assert.match(html,/<span class="state-detail" id="state-claude-[^"]+-detail" hidden>Anthropic limited the usage checks, not the account · Last attempt [^<]+ · http_429<\/span>/);
+    assert.match(html,/<span>Usage check limited · updated 3h ago<\/span>/);
     assert.doesNotMatch(html,/>Stale · updated/);
     a.checked_at=null;h.render();
-    assert.equal(h.c.watchState(a).text,'Rate-limited');
+    assert.equal(h.c.watchState(a).text,'Usage check limited');
     a.checked_at=new FakeDate(clock-60000).toISOString();
-    assert.equal(h.c.watchState(a).text,'Rate-limited · updated 1m ago');
+    assert.equal(h.c.watchState(a).text,'Usage check limited · updated 1m ago');
     a.error='network';a.checked_at=new FakeDate(clock-3*3600*1000).toISOString();
     assert.equal(h.c.watchState(a).text,'Unavailable');
   }
+});
+test('a card whose sign-in waits for the network says so, whatever its last reading',()=>{
+  const h=harness(),a=h.data.watch_accounts[0],runtime=h.data.gateway.claude_accounts[0];
+  Object.assign(a,{key:'claude-a.json',auth_index:'ca',runtime_available:false});runtime.key=a.key;
+  h.render();
+  assert.match(h.get('watch-grid').innerHTML,/<span>Unavailable<\/span>/);
+  for(const error of [null,'http_429']){
+    a.error=error;runtime.waiting_for_network=true;h.render();
+    assert.match(h.get('watch-grid').innerHTML,/<span>Waiting for the network<\/span>/);
+  }
+  h.run('failed=true');assert.equal(h.c.claudeCardState(a,h.data).text,'Status stale');
 });
 test('Recent account chips and chart identities survive unknown or disabled routing',()=>{
   const h=harness();

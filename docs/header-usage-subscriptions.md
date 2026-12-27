@@ -93,6 +93,21 @@ another window is still exhausted, the checks continue. They also run through
 the gateway while an active primary watch owns the account's ordinary reads,
 once its exhausted reading is 15 minutes old and unless it is waiting out a 429.
 
+A computer that slept past the end of a Claude access token (eight hours) wakes
+before its network is back. The gateway's renewal fails, and it then waits five
+minutes: until then it answers `503 auth_unavailable` to every request for that
+account. So each poll, and a manual refresh of a Claude card, first asks for the
+renewal again (`POST /v8/management/credentials/refresh`) while
+`/v8/management/credentials` shows an ended token and no answer from Anthropic
+(`refresh_error.http_status` is zero or absent). The account works again within
+about a minute of the network's return, and one profile and usage read is due.
+Once Anthropic has answered, the gateway's own wait stands.
+
+While the gateway reports `token expired`, or that renewal just failed, the
+dashboard reads nothing for that Claude account: Anthropic refuses the token,
+and answered a second read with a one-hour `Retry-After` (2026-12-27). The last
+reading stands, and a manual refresh returns 503.
+
 For Claude, a due event reads OAuth profile before usage. Profile and usage have
 separate endpoint budgets; a blocked or failed profile does not prevent an
 otherwise permitted usage read. A successful profile event marks usage due once,
@@ -205,7 +220,8 @@ falls, so a reading taken after the last low one with at least 20% left means th
 provider restored it early, and ends the row. The red alert replaces
 amber when every routing-enabled account is blocked by a primary limit or
 account unavailability; model limits alone never trigger it. Unknown observations
-cannot start an all-out episode or end an existing one. A retained countdown says
+cannot start an all-out episode or end an existing one; nor can an account whose ended
+token no renewal has reached Anthropic for (`waiting_for_network`). A retained countdown says
 “Reset due · checking” after zero, until fresh recovery is observed.
 
 `operations.NoticeStore` keeps warning history and banner dismissals in its

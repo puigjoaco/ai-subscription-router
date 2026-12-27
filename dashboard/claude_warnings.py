@@ -194,7 +194,8 @@ def project(gateway, watched, history, now):
                         + f' {left(secondary):g}% left') if secondary else None
                 blocked.append(dict(row, limit=label(limiting), resets_at=reset, note=note))
             elif unavailable:
-                blocked.append(dict(row, limit='Unavailable'))
+                if not account.get('waiting_for_network'):
+                    blocked.append(dict(row, limit='Unavailable'))
             elif (observed.get('status') == 'ok' and not observed.get('error')
                   and any(w.get('kind') == 'seven_day' for w in primary)
                   and all(w in valid and left(w) > 0 for w in primary)):

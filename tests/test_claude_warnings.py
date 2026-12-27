@@ -410,6 +410,15 @@ class ClaudeWarningsTests(unittest.TestCase):
         self.assertIsNone(self.update()['out'])
         self.assertEqual(self.items('claude_ready'), [])
 
+    def test_waiting_for_the_network_neither_starts_nor_ends_an_outage(self):
+        def waiting(first, second):
+            for account, value in zip(self.gateway['claude_accounts'], (first, second)):
+                account.update(runtime_available=False, waiting_for_network=value)
+            return self.update()['out'] is not None
+        self.assertEqual([waiting(True, True), waiting(True, False), waiting(False, False), waiting(True, True)],
+                         [False, False, True, True])
+        self.assertEqual(self.items('claude_ready'), [])
+
     def test_usage_cache_401_starts_all_out_until_successful_observation(self):
         account = self.gateway['claude_accounts'][0]
         file = dict(type='claude', name=account['key'], auth_index=account['auth_index'],
