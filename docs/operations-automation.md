@@ -247,6 +247,10 @@ refused file so a restart finds it too; no restart is involved. A model the rout
 still lacks afterwards stays in `router_pending` and sends the
 "router support is still pending" notification.
 
+An account whose model check fails three times in a row sends one desktop
+notice. A network outage (the gateway answers 502, or not in time, without
+reaching OpenAI) keeps the last list and neither counts nor notifies.
+
 **Upgrade checklist addition.** The [automatic upgrade](gateway-auto-upgrade.md)'s smoke
 test runs this check; for a manual upgrade, confirm the new release still honours `models.catalog` and `models.codex-catalog` (absolute file
 paths): POST to the refresh endpoint above with the management key and check that

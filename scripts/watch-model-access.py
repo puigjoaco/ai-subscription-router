@@ -195,8 +195,14 @@ def as_user(command, timeout=60):
 
 def notify(title, message):
     try:
-        result = as_user(['/usr/bin/notify-send', '--app-name=Codex models',
-                          '--urgency=normal', '--', title, message], timeout=10)
+        # gdbus, not notify-send: Ubuntu's notify-send AppArmor profile denies the
+        # session bus from this unit's private mount namespace ("disconnected path").
+        result = as_user(['/usr/bin/gdbus', 'call', '--session', '--dest', 'org.freedesktop.Notifications',
+                          '--object-path', '/org/freedesktop/Notifications',
+                          '--method', 'org.freedesktop.Notifications.Notify',
+                          '"Codex models"', '0', '""', json.dumps(title, ensure_ascii=False),
+                          json.dumps(message, ensure_ascii=False), '[]', "{'urgency': <byte 1>}", '15000'],
+                         timeout=10)
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -295,8 +301,11 @@ def fetch_accounts(cache, version):
                 etag = etag[0] if etag else None
             entry.update(models=models, etag=etag, checked_at=time.time(), failures=0,
                          status='current')
-        except Exception:
-            failures = previous.get('failures', 0) + 1
+        except Exception as error:
+            # The gateway answers 502, or not in time, when it could not reach OpenAI. That says
+            # nothing about the account, so a network outage neither counts nor notifies.
+            unreachable = isinstance(error, TimeoutError) or (isinstance(error, HTTPError) and error.code == 502)
+            failures = previous.get('failures', 0) + (not unreachable)
             entry.update(models=previous.get('models', []),
                          checked_at=previous.get('checked_at'), etag=previous.get('etag'),
                          failures=failures, status='stale')

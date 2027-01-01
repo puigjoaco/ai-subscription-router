@@ -8,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('watch_model_access', ROOT / 'scripts/watch-model-access.py')
@@ -75,6 +76,26 @@ class OverlayTests(unittest.TestCase):
             self.assertFalse(watch.dashboard_access([stale])[key]['current'])
             partial = dict(account, models=[visible, account_entry('invalid slug')])
             self.assertFalse(watch.dashboard_access([partial])[key]['current'])
+
+    def test_a_network_outage_neither_counts_nor_notifies_but_a_refused_account_does(self):
+        row = dict(type='codex', name='a.json', email='a@example.test', auth_index='a')
+        offline = HTTPError('http://127.0.0.1:8317/v0/management/api-call', 502, 'Bad Gateway', {}, None)
+        self.addCleanup(offline.close)
+        refused = dict(status_code=401)
+        as_user = Mock(return_value=SimpleNamespace(returncode=0))
+        cache, seen = {}, []
+        with tempfile.TemporaryDirectory() as directory, patch.object(watch, 'AUTH_DIR', Path(directory)), \
+                patch.object(watch, 'as_user', as_user), patch.object(watch, 'management') as call:
+            for answer in [offline, TimeoutError()] * 2 + [refused] * 4:
+                call.side_effect = [{'files': [row]}, answer]
+                account, = watch.fetch_accounts(cache, '1')
+                cache = {account['key']: account}
+                seen.append((account['status'], account['failures'], as_user.call_count))
+        self.assertEqual(seen, [('stale', 0, 0)] * 4 + [('stale', n, int(n >= 3)) for n in (1, 2, 3, 4)])
+        # gdbus avoids the notify-send AppArmor denial inside the unit's mount namespace.
+        command = as_user.call_args.args[0]
+        self.assertEqual(command[0], '/usr/bin/gdbus')
+        self.assertIn('"Codex model access check failed"', command)
 
     def test_disabled_lookup_only_for_unresolved_identity_bound_credit_reserve(self):
         row = dict(type='codex', name='a.json', email='a@example.test', auth_index='a',
